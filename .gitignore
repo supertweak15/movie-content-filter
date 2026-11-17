@@ -63,3 +63,6 @@ benchmark-results*.json
 
 # Local nudity scan results
 nudity-scan-results*.json
+
+# Local EraX scan results
+erax-scan-results*.json
