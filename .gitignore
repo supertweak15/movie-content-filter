@@ -60,3 +60,6 @@ benchmark-results*.json
 *.pth
 *.onnx
 *.engine
+
+# Local nudity scan results
+nudity-scan-results*.json
