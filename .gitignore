@@ -76,3 +76,6 @@ protected-track-results*.json
 
 # Local EraX low-light scan results
 erax-lowlight-results*.json
+
+# Local low-light track results
+lowlight-track-results*.json
