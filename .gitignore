@@ -51,3 +51,12 @@ config.local.yaml
 build/
 dist/
 *.spec
+
+# Local benchmark results
+benchmark-results*.json
+
+# Downloaded AI model weights
+*.pt
+*.pth
+*.onnx
+*.engine
