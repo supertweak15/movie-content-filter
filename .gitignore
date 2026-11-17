@@ -73,3 +73,6 @@ track-consolidation-results*.json
 
 # Local temporal protection results
 protected-track-results*.json
+
+# Local EraX low-light scan results
+erax-lowlight-results*.json
