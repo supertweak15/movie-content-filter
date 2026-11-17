@@ -1,0 +1,53 @@
+﻿# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Application data
+logs/
+reports/
+output/
+backups/
+cache/
+temp/
+tmp/
+
+# AI models
+models/*.pt
+models/*.pth
+models/*.onnx
+models/*.engine
+
+# Media - never commit movies or extracted frames
+*.mkv
+*.mp4
+*.avi
+*.mov
+*.wmv
+*.webm
+*.m4v
+*.jpg
+*.jpeg
+*.png
+
+# Local configuration / secrets
+.env
+.env.*
+config.local.yaml
+*.key
+*.pem
+
+# Build artifacts
+build/
+dist/
+*.spec
