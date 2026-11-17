@@ -66,3 +66,7 @@ nudity-scan-results*.json
 
 # Local EraX scan results
 erax-scan-results*.json
+
+# Local detector analysis results
+detector-agreement-results*.json
+track-consolidation-results*.json
