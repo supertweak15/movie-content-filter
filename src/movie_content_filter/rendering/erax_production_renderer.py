@@ -539,7 +539,7 @@ def main() -> None:
     parser.add_argument("--prompt-shrink", type=float, default=0.05)
     parser.add_argument("--max-flow-seconds", type=float, default=4.0)
     parser.add_argument("--flow-scale", type=float, default=0.375)
-    parser.add_argument("--safety-dilation", type=int, default=44)
+    parser.add_argument("--safety-dilation", type=int, default=28)
     parser.add_argument("--blur-kernel", type=int, default=401)
     parser.add_argument("--feather", type=int, default=12)
     parser.add_argument("--late-failsafe-start", type=float, default=24.5)
@@ -640,5 +640,9 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+
+
+
 
 
