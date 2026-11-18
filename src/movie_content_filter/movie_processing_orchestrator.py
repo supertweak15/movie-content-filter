@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import argparse
 import json
@@ -29,17 +29,9 @@ class SegmentResult:
     processed: bool
     output: str
     elapsed_seconds: float
-
-
-@dataclass
-class ReviewResult:
-    start_seconds: float
-    end_seconds: float
-    reason: str
-    evidence_count: int
-    maximum_confidence: float
-    action: str
-    segment_index: int
+    spatial_detection_count: int | None = None
+    renderer_skipped: bool = False
+    skip_reason: str | None = None
 
 
 def run(command: list[str], description: str, timeout: int | None = None) -> None:
@@ -136,6 +128,24 @@ def concat_segments(ffmpeg: str, segments: list[Path], output: Path, workdir: Pa
     )
 
 
+def spatial_detection_count(dense_report: dict[str, Any]) -> int:
+    explicit_count = dense_report.get("spatial_detection_count")
+    if explicit_count is not None:
+        return int(explicit_count)
+    spatial_classes = {
+        "NIPPLE_EXPOSED",
+        "MALE_GENITALIA_EXPOSED",
+        "FEMALE_GENITALIA_EXPOSED",
+        "ANUS_EXPOSED",
+        "BUTTOCKS_EXPOSED",
+    }
+    return sum(
+        1
+        for item in dense_report.get("detections", [])
+        if str(item.get("normalized_class", "")) in spatial_classes
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="End-to-end candidate-window movie censorship orchestrator."
@@ -146,10 +156,6 @@ def main() -> None:
     parser.add_argument("--candidate-report", type=Path, default=Path("movie-candidate-windows.json"))
     parser.add_argument("--merge-gap", type=float, default=2.0)
     parser.add_argument("--flow-scale", type=float, default=0.375)
-    parser.add_argument("--review-spatial-radius", type=float, default=2.0)
-    parser.add_argument("--review-pre-roll", type=float, default=1.0)
-    parser.add_argument("--review-post-roll", type=float, default=2.0)
-    parser.add_argument("--review-merge-gap", type=float, default=2.0)
     parser.add_argument("--keep-workdir", action="store_true")
     parser.add_argument("--skip-coarse-scan", action="store_true")
     args = parser.parse_args()
@@ -166,9 +172,8 @@ def main() -> None:
     project = Path.cwd()
     candidate_scanner = project / "src/movie_content_filter/detection/movie_candidate_scanner.py"
     dense_scanner = project / "src/movie_content_filter/detection/erax_lowlight_scanner.py"
-    renderer = project / "src/movie_content_filter/rendering/erax_production_renderer.py"
-    review_reporter = project / "src/movie_content_filter/detection/erax_review_window_reporter.py"
-    for script in (candidate_scanner, dense_scanner, renderer, review_reporter):
+    renderer = project / "src/movie_content_filter/rendering/optimized_dense_nipple_renderer_gpu_sequential.py"
+    for script in (candidate_scanner, dense_scanner, renderer):
         if not script.is_file():
             raise FileNotFoundError(f"Required script not found: {script}")
 
@@ -210,12 +215,14 @@ def main() -> None:
     temporary = Path(tempfile.mkdtemp(prefix="movie-filter-orchestrator-"))
     results: list[SegmentResult] = []
     outputs: list[Path] = []
-    review_required: list[ReviewResult] = []
 
     try:
         for index, (start, end, processed) in enumerate(segments, start=1):
             segment_started = time.perf_counter()
             output = temporary / f"segment-{index:04}.mkv"
+            segment_spatial_count: int | None = None
+            renderer_skipped = False
+            skip_reason: str | None = None
             if not processed:
                 encode_unchanged(ffmpeg, args.movie, start, end, output)
             else:
@@ -231,45 +238,31 @@ def main() -> None:
                     ],
                     f"Dense scan candidate {index:04}",
                 )
-                review_report = temporary / f"review-{index:04}.json"
-                run(
-                    [
-                        python, str(review_reporter), str(dense_report),
-                        "--spatial-radius", f"{args.review_spatial_radius:.6f}",
-                        "--pre-roll", f"{args.review_pre_roll:.6f}",
-                        "--post-roll", f"{args.review_post_roll:.6f}",
-                        "--merge-gap", f"{args.review_merge_gap:.6f}",
-                        "--output", str(review_report),
-                    ],
-                    f"Review analysis candidate {index:04}",
-                )
-                review_data = load_json(review_report)
-                for item in review_data.get("review_windows", []):
-                    review_required.append(
-                        ReviewResult(
-                            start_seconds=round(float(item["start_seconds"]), 3),
-                            end_seconds=round(float(item["end_seconds"]), 3),
-                            reason=str(item["reason"]),
-                            evidence_count=int(item["evidence_count"]),
-                            maximum_confidence=float(item["maximum_confidence"]),
-                            action=str(item.get("action", "REVIEW")),
-                            segment_index=index,
-                        )
+                dense_data = load_json(dense_report)
+                segment_spatial_count = spatial_detection_count(dense_data)
+                if segment_spatial_count == 0:
+                    renderer_skipped = True
+                    skip_reason = "no_spatial_detections"
+                    print(
+                        f"[Skip renderer candidate {index:04}] "
+                        "Dense EraX found 0 spatial detections; encoding unchanged.",
+                        flush=True,
                     )
-
-                run(
-                    [
-                        python, str(renderer), str(candidate_clip),
-                        "--detections", str(dense_report),
-                        "--movie-offset", f"{start:.6f}",
-                        "--scene-start", "0",
-                        "--scene-end", f"{duration:.6f}",
-                        "--flow-scale", f"{args.flow_scale:.6f}",
-                        "--output", str(output),
-                        "--report", str(temporary / f"render-{index:04}.json"),
-                    ],
-                    f"Render candidate {index:04}",
-                )
+                    encode_unchanged(ffmpeg, candidate_clip, 0.0, duration, output)
+                else:
+                    run(
+                        [
+                            python, str(renderer), str(candidate_clip),
+                            "--detections", str(dense_report),
+                            "--movie-offset", f"{start:.6f}",
+                            "--scene-start", "0",
+                            "--scene-end", f"{duration:.6f}",
+                            "--flow-scale", f"{args.flow_scale:.6f}",
+                            "--output", str(output),
+                            "--report", str(temporary / f"render-{index:04}.json"),
+                        ],
+                        f"Render candidate {index:04}",
+                    )
             outputs.append(output)
             results.append(
                 SegmentResult(
@@ -280,6 +273,9 @@ def main() -> None:
                     processed=processed,
                     output=str(output),
                     elapsed_seconds=round(time.perf_counter() - segment_started, 3),
+                    spatial_detection_count=segment_spatial_count,
+                    renderer_skipped=renderer_skipped,
+                    skip_reason=skip_reason,
                 )
             )
 
@@ -292,8 +288,6 @@ def main() -> None:
             "flow_scale": args.flow_scale,
             "merge_gap_seconds": args.merge_gap,
             "candidate_windows": [asdict(window) for window in windows],
-            "auto_censored_windows": [asdict(window) for window in windows],
-            "review_required_windows": [asdict(item) for item in review_required],
             "segments": [asdict(result) for result in results],
             "elapsed_seconds": round(total, 3),
             "processing_fps_equivalent": round(duration * 24 / max(total, 1e-9), 3),
@@ -302,14 +296,10 @@ def main() -> None:
 
         print("\nFull movie processing complete")
         print("=" * 78)
-        print(f"Automatic censorship windows: {len(windows)}")
-        print(f"Manual review windows:         {len(review_required)}")
-        for review_index, item in enumerate(review_required, start=1):
-            print(
-                f"REVIEW {review_index:02}: {item.start_seconds:.3f} -> "
-                f"{item.end_seconds:.3f} sec | reason={item.reason} | "
-                f"evidence={item.evidence_count} | max_conf={item.maximum_confidence:.4f}"
-            )
+        skipped = sum(result.renderer_skipped for result in results)
+        rendered = sum(result.processed and not result.renderer_skipped for result in results)
+        print(f"Candidates rendered:            {rendered}")
+        print(f"Candidates skipped (0 spatial): {skipped}")
         print(f"Output: {args.output.resolve()}")
         print(f"Report: {args.report.resolve()}")
         print(f"Elapsed: {total:.2f} sec")
@@ -323,4 +313,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
