@@ -1,0 +1,451 @@
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import subprocess
+import tempfile
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+import torch
+from ultralytics import SAM
+
+
+@dataclass
+class Detection:
+    frame_number: int
+    confidence: float
+    box: list[int]
+
+
+@dataclass
+class Keyframe:
+    local_index: int
+    confidence: float
+    box: list[int]
+    mask: np.ndarray
+
+
+@dataclass
+class Timings:
+    keyframes_seconds: float
+    flow_seconds: float
+    render_seconds: float
+    mux_seconds: float
+    total_seconds: float
+
+
+def load_json(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        raise FileNotFoundError(f"Report not found: {path}")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def elapsed_text(seconds: float) -> str:
+    seconds = max(0, round(seconds))
+    return f"{seconds // 60:02d}:{seconds % 60:02d}"
+
+
+def progress(stage: str, done: int, total: int, started: float, source_fps: float | None = None) -> None:
+    elapsed = max(time.perf_counter() - started, 1e-9)
+    fps = done / elapsed
+    remaining = (total - done) / fps if fps > 0 else 0.0
+    realtime = fps / source_fps if source_fps else 0.0
+    extra = f" | {realtime:.3f}x realtime" if source_fps else ""
+    print(f"{stage}: {done}/{total} | {fps:.2f} FPS{extra} | ETA {elapsed_text(remaining)}", flush=True)
+
+
+def clamp_box(box: list[int], width: int, height: int) -> list[int]:
+    x1, y1, x2, y2 = box
+    x1 = max(0, min(x1, width - 1))
+    y1 = max(0, min(y1, height - 1))
+    x2 = max(x1 + 1, min(x2, width))
+    y2 = max(y1 + 1, min(y2, height))
+    return [x1, y1, x2, y2]
+
+
+def shrink_box(box: list[int], fraction: float) -> list[int]:
+    x1, y1, x2, y2 = box
+    dx = int((x2 - x1) * fraction)
+    dy = int((y2 - y1) * fraction)
+    return [x1 + dx, y1 + dy, x2 - dx, y2 - dy]
+
+
+def box_mask(height: int, width: int, box: list[int]) -> np.ndarray:
+    mask = np.zeros((height, width), dtype=np.bool_)
+    x1, y1, x2, y2 = box
+    mask[y1:y2, x1:x2] = True
+    return mask
+
+
+def select_mask(results) -> np.ndarray:
+    if not results or results[0].masks is None:
+        raise RuntimeError("SAM returned no mask")
+    masks = results[0].masks.data
+    index = int(torch.argmax(masks.sum(dim=(1, 2))).item())
+    return masks[index].detach().float().cpu().numpy() > 0.5
+
+
+def valid_mask(mask: np.ndarray, box: list[int]) -> bool:
+    pixels = int(np.count_nonzero(mask))
+    x1, y1, x2, y2 = box
+    coverage = pixels / max(1, (x2 - x1) * (y2 - y1)) * 100.0
+    return pixels >= 100 and 10.0 <= coverage <= 220.0
+
+
+def dilate(mask: np.ndarray, pixels: int) -> np.ndarray:
+    size = pixels * 2 + 1
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size))
+    return cv2.dilate(mask.astype(np.uint8), kernel, iterations=1) > 0
+
+
+def blur_frame(frame: np.ndarray, mask: np.ndarray, kernel: int, feather: int) -> np.ndarray:
+    if kernel % 2 == 0:
+        kernel += 1
+
+    ys, xs = np.nonzero(mask)
+    if len(xs) == 0:
+        return frame
+
+    height, width = mask.shape
+    # A Gaussian pixel can depend on neighbors up to half the kernel width away.
+    # Include that radius plus feathering so ROI processing closely matches the
+    # previous full-frame result without blurring unrelated 1080p pixels.
+    padding = kernel // 2 + feather + 2
+    x1 = max(0, int(xs.min()) - padding)
+    y1 = max(0, int(ys.min()) - padding)
+    x2 = min(width, int(xs.max()) + 1 + padding)
+    y2 = min(height, int(ys.max()) + 1 + padding)
+
+    frame_roi = frame[y1:y2, x1:x2]
+    mask_roi = mask[y1:y2, x1:x2]
+    blurred_roi = cv2.GaussianBlur(frame_roi, (kernel, kernel), 0)
+
+    soft = max(3, feather * 2 + 1)
+    if soft % 2 == 0:
+        soft += 1
+    alpha = cv2.GaussianBlur(mask_roi.astype(np.float32), (soft, soft), 0)
+    alpha = np.repeat(alpha[:, :, None], 3, axis=2)
+    composited_roi = (
+        frame_roi.astype(np.float32) * (1.0 - alpha)
+        + blurred_roi.astype(np.float32) * alpha
+    )
+
+    output = frame.copy()
+    output[y1:y2, x1:x2] = np.clip(composited_roi, 0, 255).astype(np.uint8)
+    return output
+
+
+def box_iou(first: list[int], second: list[int]) -> float:
+    ix1, iy1 = max(first[0], second[0]), max(first[1], second[1])
+    ix2, iy2 = min(first[2], second[2]), min(first[3], second[3])
+    inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
+    aa = max(0, first[2] - first[0]) * max(0, first[3] - first[1])
+    ab = max(0, second[2] - second[0]) * max(0, second[3] - second[1])
+    union = aa + ab - inter
+    return inter / union if union else 0.0
+
+
+def load_detections(report: dict[str, Any], start_frame: int, end_frame: int, confidence: float) -> list[Detection]:
+    raw = []
+    for item in report.get("detections", []):
+        if item.get("normalized_class") != "NIPPLE_EXPOSED":
+            continue
+        frame = int(item["frame_number"])
+        conf = float(item.get("confidence", 0.0))
+        if start_frame <= frame <= end_frame and conf >= confidence:
+            raw.append(Detection(frame, conf, [int(v) for v in item["box"]]))
+    raw.sort(key=lambda d: (d.frame_number, -d.confidence))
+    kept: list[Detection] = []
+    for detection in raw:
+        same_frame = [d for d in kept if d.frame_number == detection.frame_number]
+        if not any(box_iou(detection.box, other.box) >= 0.20 for other in same_frame):
+            kept.append(detection)
+    return kept
+
+
+def load_frames(source: Path, start_frame: int, end_frame: int) -> tuple[list[np.ndarray], float, int, int]:
+    capture = cv2.VideoCapture(str(source))
+    if not capture.isOpened():
+        raise RuntimeError(f"Could not open {source}")
+    fps = capture.get(cv2.CAP_PROP_FPS)
+    width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH))
+    height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    capture.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
+    frames = []
+    for _ in range(start_frame, end_frame + 1):
+        ok, frame = capture.read()
+        if not ok:
+            break
+        frames.append(frame)
+    capture.release()
+    return frames, fps, width, height
+
+
+def create_keyframes(frames: list[np.ndarray], detections: list[Detection], start_frame: int,
+                     model_name: str, width: int, height: int, prompt_shrink: float) -> tuple[list[Keyframe], int, float]:
+    model = SAM(model_name)
+    keyframes = []
+    failures = 0
+    started = time.perf_counter()
+    total = len(detections)
+    for index, detection in enumerate(detections, 1):
+        local = detection.frame_number - start_frame
+        if not 0 <= local < len(frames):
+            continue
+        box = clamp_box(detection.box, width, height)
+        prompt = clamp_box(shrink_box(box, prompt_shrink), width, height)
+        try:
+            results = model.predict(source=frames[local], bboxes=[prompt], device=0, verbose=False, save=False)
+            mask = select_mask(results)
+            if not valid_mask(mask, prompt):
+                raise ValueError("SAM geometry rejected")
+        except Exception:
+            failures += 1
+            expanded = clamp_box([box[0] - 12, box[1] - 12, box[2] + 12, box[3] + 12], width, height)
+            mask = box_mask(height, width, expanded)
+        keyframes.append(Keyframe(local, detection.confidence, box, mask))
+        if index % 10 == 0 or index == total:
+            progress("SAM keyframes", index, total, started)
+    return keyframes, failures, time.perf_counter() - started
+
+
+def farneback(current_gray: np.ndarray, source_gray: np.ndarray) -> np.ndarray:
+    return cv2.calcOpticalFlowFarneback(
+        current_gray, source_gray, None,
+        pyr_scale=0.5, levels=3, winsize=21, iterations=3,
+        poly_n=5, poly_sigma=1.2, flags=0,
+    )
+
+
+def precompute_flows(frames: list[np.ndarray], fps: float) -> tuple[list[np.ndarray], list[np.ndarray], list[bool], float]:
+    grays = [cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) for frame in frames]
+    forward = []
+    backward = []
+    cuts = []
+    started = time.perf_counter()
+    total = len(grays) - 1
+    for index in range(total):
+        first = grays[index]
+        second = grays[index + 1]
+        small_a = cv2.resize(first, (160, 90), interpolation=cv2.INTER_AREA)
+        small_b = cv2.resize(second, (160, 90), interpolation=cv2.INTER_AREA)
+        cuts.append(float(np.mean(cv2.absdiff(small_a, small_b))) >= 35.0)
+        forward.append(farneback(second, first))
+        backward.append(farneback(first, second))
+        done = index + 1
+        if done % 25 == 0 or done == total:
+            progress("Optical flow", done, total, started, fps)
+    return forward, backward, cuts, time.perf_counter() - started
+
+
+def warp(mask: np.ndarray, flow: np.ndarray) -> np.ndarray:
+    height, width = mask.shape
+    gx, gy = np.meshgrid(np.arange(width, dtype=np.float32), np.arange(height, dtype=np.float32))
+    warped = cv2.remap(mask.astype(np.uint8), gx + flow[..., 0], gy + flow[..., 1], cv2.INTER_NEAREST,
+                       borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+    return cv2.morphologyEx(warped, cv2.MORPH_CLOSE,
+                            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))) > 0
+
+
+def propagate(keyframe: Keyframe, target: int, forward: list[np.ndarray], backward: list[np.ndarray],
+              cuts: list[bool]) -> np.ndarray | None:
+    mask = keyframe.mask.copy()
+    initial = max(1, int(np.count_nonzero(mask)))
+    if target > keyframe.local_index:
+        for index in range(keyframe.local_index, target):
+            if cuts[index]:
+                return None
+            mask = warp(mask, forward[index])
+    elif target < keyframe.local_index:
+        for index in range(keyframe.local_index - 1, target - 1, -1):
+            if cuts[index]:
+                return None
+            mask = warp(mask, backward[index])
+    area = int(np.count_nonzero(mask))
+    return mask if area >= 100 and 0.30 <= area / initial <= 3.0 else None
+
+
+def nearest(keyframes: list[Keyframe], index: int, max_distance: int) -> tuple[Keyframe | None, Keyframe | None]:
+    before = [k for k in keyframes if k.local_index <= index and index - k.local_index <= max_distance]
+    after = [k for k in keyframes if k.local_index >= index and k.local_index - index <= max_distance]
+    return (max(before, key=lambda k: k.local_index) if before else None,
+            min(after, key=lambda k: k.local_index) if after else None)
+
+
+def torso_mask(height: int, width: int) -> np.ndarray:
+    return box_mask(height, width, [width // 5, height // 4, width * 4 // 5, height * 4 // 5])
+
+
+def render(frames: list[np.ndarray], fps: float, keyframes: list[Keyframe], forward: list[np.ndarray],
+           backward: list[np.ndarray], cuts: list[bool], silent: Path, width: int, height: int,
+           max_flow_seconds: float, dilation: int, blur_kernel: int, feather: int,
+           failsafe_start: float) -> tuple[int, int, int, int, int, float]:
+    writer = cv2.VideoWriter(str(silent), cv2.VideoWriter_fourcc(*"MJPG"), fps, (width, height))
+    if not writer.isOpened():
+        raise RuntimeError("Could not create intermediate video")
+    max_distance = round(max_flow_seconds * fps)
+    started = time.perf_counter()
+    blurred = forward_uses = backward_uses = failsafe = 0
+    total = len(frames)
+    exact_by_frame: dict[int, list[Keyframe]] = {}
+    for keyframe in keyframes:
+        exact_by_frame.setdefault(keyframe.local_index, []).append(keyframe)
+    try:
+        for index, frame in enumerate(frames):
+            masks = [k.mask for k in exact_by_frame.get(index, [])]
+            if not masks:
+                before, after = nearest(keyframes, index, max_distance)
+                if before is not None:
+                    mask = propagate(before, index, forward, backward, cuts)
+                    if mask is not None:
+                        masks.append(mask)
+                        forward_uses += 1
+                if after is not None and (before is None or after.local_index != before.local_index):
+                    mask = propagate(after, index, forward, backward, cuts)
+                    if mask is not None:
+                        masks.append(mask)
+                        backward_uses += 1
+            if index / fps >= failsafe_start and not masks:
+                masks.append(torso_mask(height, width))
+                failsafe += 1
+            output = frame
+            if masks:
+                combined = np.zeros((height, width), dtype=np.bool_)
+                for mask in masks:
+                    combined |= dilate(mask, dilation)
+                output = blur_frame(frame, combined, blur_kernel, feather)
+                blurred += 1
+            writer.write(output)
+            done = index + 1
+            if done % 25 == 0 or done == total:
+                progress("Render", done, total, started, fps)
+    finally:
+        writer.release()
+    return total, blurred, forward_uses, backward_uses, failsafe, time.perf_counter() - started
+
+
+def run_command(command: list[str], description: str) -> subprocess.CompletedProcess:
+    result = subprocess.run(command, check=False, capture_output=True, text=True, timeout=600)
+    if result.returncode != 0:
+        raise RuntimeError(f"{description} failed:\n{result.stderr}")
+    return result
+
+
+def mux(source: Path, silent: Path, output: Path, start: float, end: float) -> tuple[dict[str, Any], float]:
+    ffmpeg = shutil.which("ffmpeg")
+    ffprobe = shutil.which("ffprobe")
+    if not ffmpeg or not ffprobe:
+        raise RuntimeError("ffmpeg and ffprobe must be on PATH")
+    duration = end - start
+    output.parent.mkdir(parents=True, exist_ok=True)
+    started = time.perf_counter()
+    run_command([
+        ffmpeg, "-hide_banner", "-loglevel", "warning", "-y", "-i", str(silent),
+        "-ss", f"{start:.6f}", "-t", f"{duration:.6f}", "-i", str(source),
+        "-map", "0:v:0", "-map", "1:a:0", "-c:v", "hevc_nvenc", "-preset", "p6",
+        "-cq", "20", "-pix_fmt", "yuv420p", "-af", "asetpts=PTS-STARTPTS",
+        "-c:a", "aac", "-b:a", "640k", "-shortest", str(output),
+    ], "NVENC output")
+    probe = run_command([ffprobe, "-v", "error", "-print_format", "json", "-show_streams",
+                         "-show_format", str(output)], "ffprobe")
+    return json.loads(probe.stdout), time.perf_counter() - started
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="ROI-optimized cached-flow dense nipple renderer with FPS metrics.")
+    parser.add_argument("source_video", type=Path)
+    parser.add_argument("--detections", type=Path, default=Path("erax-lowlight-results.json"))
+    parser.add_argument("--movie-offset", type=float, default=170.0)
+    parser.add_argument("--scene-start", type=float, default=8.0)
+    parser.add_argument("--scene-end", type=float, default=38.0)
+    parser.add_argument("--model", default="sam2.1_t.pt")
+    parser.add_argument("--minimum-keyframe-confidence", type=float, default=0.12)
+    parser.add_argument("--prompt-shrink", type=float, default=0.05)
+    parser.add_argument("--max-flow-seconds", type=float, default=4.0)
+    parser.add_argument("--safety-dilation", type=int, default=40)
+    parser.add_argument("--blur-kernel", type=int, default=401)
+    parser.add_argument("--feather", type=int, default=12)
+    parser.add_argument("--late-failsafe-start", type=float, default=24.5)
+    parser.add_argument("--output", type=Path,
+                        default=Path("reports/lowlight-scene/optimized-keyframe-flow-roi-401-d40.mkv"))
+    parser.add_argument("--report", type=Path,
+                        default=Path("reports/lowlight-scene/optimized-keyframe-flow-roi-401-d40-report.json"))
+    args = parser.parse_args()
+
+    if not torch.cuda.is_available():
+        raise RuntimeError("CUDA is required")
+    overall_started = time.perf_counter()
+    capture = cv2.VideoCapture(str(args.source_video))
+    if not capture.isOpened():
+        raise RuntimeError(f"Could not open {args.source_video}")
+    fps = capture.get(cv2.CAP_PROP_FPS)
+    capture.release()
+    start_frame = round(args.scene_start * fps)
+    end_frame = round(args.scene_end * fps)
+    frames, fps, width, height = load_frames(args.source_video, start_frame, end_frame)
+    detections = load_detections(load_json(args.detections), start_frame, end_frame,
+                                 args.minimum_keyframe_confidence)
+
+    print("ROI-optimized dense nipple renderer")
+    print("=" * 78)
+    print(f"Frames: {len(frames)} | Source FPS: {fps:.2f} | Keyframes: {len(detections)}")
+    keyframes, failures, keyframe_seconds = create_keyframes(
+        frames, detections, start_frame, args.model, width, height, args.prompt_shrink
+    )
+    forward, backward, cuts, flow_seconds = precompute_flows(frames, fps)
+
+    with tempfile.TemporaryDirectory(prefix="optimized-flow-") as temporary:
+        silent = Path(temporary) / "silent.avi"
+        written, blurred, forward_uses, backward_uses, failsafe, render_seconds = render(
+            frames, fps, keyframes, forward, backward, cuts, silent, width, height,
+            args.max_flow_seconds, args.safety_dilation, args.blur_kernel, args.feather,
+            args.late_failsafe_start,
+        )
+        probe, mux_seconds = mux(args.source_video, silent, args.output,
+                                 args.scene_start, args.scene_end)
+
+    total_seconds = time.perf_counter() - overall_started
+    processing_fps = written / total_seconds
+    realtime = processing_fps / fps
+    timings = Timings(keyframe_seconds, flow_seconds, render_seconds, mux_seconds, total_seconds)
+    payload = {
+        "source_fps": fps,
+        "processing_fps": round(processing_fps, 3),
+        "realtime_factor": round(realtime, 4),
+        "frames_written": written,
+        "frames_blurred": blurred,
+        "keyframes": len(keyframes),
+        "keyframe_failures": failures,
+        "forward_flow_uses": forward_uses,
+        "backward_flow_uses": backward_uses,
+        "torso_failsafe_frames": failsafe,
+        "estimated_two_hour_seconds": round(7200 / max(realtime, 1e-9), 1),
+        "timings": asdict(timings),
+        "ffprobe": probe,
+    }
+    args.report.parent.mkdir(parents=True, exist_ok=True)
+    args.report.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    print("\nROI-optimized render complete")
+    print("=" * 78)
+    print(f"Source FPS:             {fps:.2f}")
+    print(f"Overall processing FPS: {processing_fps:.2f}")
+    print(f"Realtime factor:        {realtime:.3f}x")
+    print(f"Elapsed wall time:      {total_seconds:.2f} sec")
+    print(f"SAM keyframes:          {keyframe_seconds:.2f} sec")
+    print(f"Optical-flow cache:     {flow_seconds:.2f} sec")
+    print(f"Render/composite:       {render_seconds:.2f} sec")
+    print(f"NVENC mux:              {mux_seconds:.2f} sec")
+    print(f"Estimated 2-hour movie: {elapsed_text(7200 / max(realtime, 1e-9))}")
+    print(f"Output: {args.output.resolve()}")
+    print(f"Report: {args.report.resolve()}")
+
+
+if __name__ == "__main__":
+    main()
