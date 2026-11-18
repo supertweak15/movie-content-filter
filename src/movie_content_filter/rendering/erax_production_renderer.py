@@ -586,7 +586,7 @@ def main() -> None:
     parser.add_argument("--keyframe-match-iou", type=float, default=0.20)
     parser.add_argument("--prompt-shrink", type=float, default=0.05)
     parser.add_argument("--max-flow-seconds", type=float, default=4.0)
-    parser.add_argument("--flow-scale", type=float, default=0.375)
+    parser.add_argument("--flow-scale", type=float, default=0.333)
     parser.add_argument("--safety-dilation", type=int, default=18)
     parser.add_argument("--blur-kernel", type=int, default=401)
     parser.add_argument("--feather", type=int, default=12)
@@ -710,6 +710,7 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
 
 
 
