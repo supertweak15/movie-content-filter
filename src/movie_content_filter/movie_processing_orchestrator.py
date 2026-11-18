@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import argparse
 import json
@@ -166,7 +166,7 @@ def main() -> None:
     project = Path.cwd()
     candidate_scanner = project / "src/movie_content_filter/detection/movie_candidate_scanner.py"
     dense_scanner = project / "src/movie_content_filter/detection/erax_lowlight_scanner.py"
-    renderer = project / "src/movie_content_filter/rendering/optimized_dense_nipple_renderer_gpu_sequential.py"
+    renderer = project / "src/movie_content_filter/rendering/erax_production_renderer.py"
     review_reporter = project / "src/movie_content_filter/detection/erax_review_window_reporter.py"
     for script in (candidate_scanner, dense_scanner, renderer, review_reporter):
         if not script.is_file():
@@ -323,3 +323,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+

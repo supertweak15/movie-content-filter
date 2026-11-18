@@ -1,0 +1,644 @@
+﻿from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import subprocess
+import tempfile
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+import torch
+import torch.nn.functional as F
+from ultralytics import SAM
+
+
+@dataclass
+class Detection:
+    frame_number: int
+    confidence: float
+    box: list[int]
+    class_name: str
+
+
+@dataclass
+class Keyframe:
+    local_index: int
+    confidence: float
+    box: list[int]
+    mask: np.ndarray
+    class_name: str
+
+
+@dataclass
+class Timings:
+    keyframes_seconds: float
+    flow_seconds: float
+    render_seconds: float
+    mux_seconds: float
+    total_seconds: float
+
+
+def load_json(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        raise FileNotFoundError(f"Report not found: {path}")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def elapsed_text(seconds: float) -> str:
+    seconds = max(0, round(seconds))
+    return f"{seconds // 60:02d}:{seconds % 60:02d}"
+
+
+def progress(stage: str, done: int, total: int, started: float, source_fps: float | None = None) -> None:
+    elapsed = max(time.perf_counter() - started, 1e-9)
+    fps = done / elapsed
+    remaining = (total - done) / fps if fps > 0 else 0.0
+    realtime = fps / source_fps if source_fps else 0.0
+    extra = f" | {realtime:.3f}x realtime" if source_fps else ""
+    print(f"{stage}: {done}/{total} | {fps:.2f} FPS{extra} | ETA {elapsed_text(remaining)}", flush=True)
+
+
+def clamp_box(box: list[int], width: int, height: int) -> list[int]:
+    x1, y1, x2, y2 = box
+    x1 = max(0, min(x1, width - 1))
+    y1 = max(0, min(y1, height - 1))
+    x2 = max(x1 + 1, min(x2, width))
+    y2 = max(y1 + 1, min(y2, height))
+    return [x1, y1, x2, y2]
+
+
+def shrink_box(box: list[int], fraction: float) -> list[int]:
+    x1, y1, x2, y2 = box
+    dx = int((x2 - x1) * fraction)
+    dy = int((y2 - y1) * fraction)
+    return [x1 + dx, y1 + dy, x2 - dx, y2 - dy]
+
+
+def expand_box_fraction(box: list[int], fraction: float, width: int, height: int) -> list[int]:
+    x1, y1, x2, y2 = box
+    dx = round((x2 - x1) * fraction / 2.0)
+    dy = round((y2 - y1) * fraction / 2.0)
+    return clamp_box([x1 - dx, y1 - dy, x2 + dx, y2 + dy], width, height)
+
+
+def box_mask(height: int, width: int, box: list[int]) -> np.ndarray:
+    mask = np.zeros((height, width), dtype=np.bool_)
+    x1, y1, x2, y2 = box
+    mask[y1:y2, x1:x2] = True
+    return mask
+
+
+def select_mask(results) -> np.ndarray:
+    if not results or results[0].masks is None:
+        raise RuntimeError("SAM returned no mask")
+    masks = results[0].masks.data
+    index = int(torch.argmax(masks.sum(dim=(1, 2))).item())
+    return masks[index].detach().float().cpu().numpy() > 0.5
+
+
+def valid_mask(mask: np.ndarray, box: list[int]) -> bool:
+    pixels = int(np.count_nonzero(mask))
+    x1, y1, x2, y2 = box
+    coverage = pixels / max(1, (x2 - x1) * (y2 - y1)) * 100.0
+    return pixels >= 100 and 10.0 <= coverage <= 220.0
+
+
+def gaussian_kernel_1d(size: int, device: torch.device) -> torch.Tensor:
+    if size % 2 == 0:
+        size += 1
+    sigma = 0.3 * (((size - 1) * 0.5) - 1) + 0.8
+    coordinates = torch.arange(size, device=device, dtype=torch.float32) - size // 2
+    kernel = torch.exp(-(coordinates * coordinates) / (2.0 * sigma * sigma))
+    return kernel / kernel.sum()
+
+
+def separable_gaussian(tensor: torch.Tensor, size: int) -> torch.Tensor:
+    if size % 2 == 0:
+        size += 1
+    channels = tensor.shape[1]
+    kernel = gaussian_kernel_1d(size, tensor.device)
+    horizontal = kernel.view(1, 1, 1, size).repeat(channels, 1, 1, 1)
+    vertical = kernel.view(1, 1, size, 1).repeat(channels, 1, 1, 1)
+    tensor = F.conv2d(tensor, horizontal, padding=(0, size // 2), groups=channels)
+    return F.conv2d(tensor, vertical, padding=(size // 2, 0), groups=channels)
+
+
+def gpu_blur_frame(
+    frame: np.ndarray,
+    mask: np.ndarray,
+    kernel: int,
+    feather: int,
+    dilation: int,
+    device: torch.device,
+) -> np.ndarray:
+    if kernel % 2 == 0:
+        kernel += 1
+    ys, xs = np.nonzero(mask)
+    if len(xs) == 0:
+        return frame
+
+    height, width = mask.shape
+    padding = dilation + kernel // 2 + feather + 2
+    x1 = max(0, int(xs.min()) - padding)
+    y1 = max(0, int(ys.min()) - padding)
+    x2 = min(width, int(xs.max()) + 1 + padding)
+    y2 = min(height, int(ys.max()) + 1 + padding)
+
+    frame_roi = np.ascontiguousarray(frame[y1:y2, x1:x2])
+    mask_roi = np.ascontiguousarray(mask[y1:y2, x1:x2].astype(np.float32))
+
+    with torch.inference_mode():
+        image = (
+            torch.from_numpy(frame_roi)
+            .to(device=device, dtype=torch.float32, non_blocking=True)
+            .permute(2, 0, 1)
+            .unsqueeze(0)
+            / 255.0
+        )
+        alpha = (
+            torch.from_numpy(mask_roi)
+            .to(device=device, dtype=torch.float32, non_blocking=True)
+            .unsqueeze(0)
+            .unsqueeze(0)
+        )
+
+        if dilation > 0:
+            dilation_size = dilation * 2 + 1
+            alpha = F.max_pool2d(alpha, dilation_size, stride=1, padding=dilation)
+
+        blurred = separable_gaussian(image, kernel)
+        feather_size = max(3, feather * 2 + 1)
+        alpha = separable_gaussian(alpha, feather_size).clamp_(0.0, 1.0)
+        composited = image * (1.0 - alpha) + blurred * alpha
+        composited_roi = (
+            composited.squeeze(0)
+            .permute(1, 2, 0)
+            .mul_(255.0)
+            .clamp_(0.0, 255.0)
+            .to(dtype=torch.uint8)
+            .cpu()
+            .numpy()
+        )
+
+    output = frame.copy()
+    output[y1:y2, x1:x2] = composited_roi
+    return output
+
+def box_iou(first: list[int], second: list[int]) -> float:
+    ix1, iy1 = max(first[0], second[0]), max(first[1], second[1])
+    ix2, iy2 = min(first[2], second[2]), min(first[3], second[3])
+    inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
+    aa = max(0, first[2] - first[0]) * max(0, first[3] - first[1])
+    ab = max(0, second[2] - second[0]) * max(0, second[3] - second[1])
+    union = aa + ab - inter
+    return inter / union if union else 0.0
+
+
+def load_detections(report: dict[str, Any], start_frame: int, end_frame: int, confidence: float) -> list[Detection]:
+    raw = []
+    for item in report.get("detections", []):
+        class_name = str(item.get("normalized_class", ""))
+        if class_name not in {
+            "NIPPLE_EXPOSED",
+            "MALE_GENITALIA_EXPOSED",
+            "FEMALE_GENITALIA_EXPOSED",
+            "ANUS_EXPOSED",
+            "BUTTOCKS_EXPOSED",
+        }:
+            continue
+        frame = int(item["frame_number"])
+        conf = float(item.get("confidence", 0.0))
+        if start_frame <= frame <= end_frame and conf >= confidence:
+            raw.append(Detection(frame, conf, [int(v) for v in item["box"]], class_name))
+    raw.sort(key=lambda d: (d.frame_number, -d.confidence))
+    kept: list[Detection] = []
+    for detection in raw:
+        same_frame = [
+            d for d in kept
+            if d.frame_number == detection.frame_number and d.class_name == detection.class_name
+        ]
+        if not any(box_iou(detection.box, other.box) >= 0.20 for other in same_frame):
+            kept.append(detection)
+    return kept
+
+
+def load_frames(source: Path, start_frame: int, end_frame: int) -> tuple[list[np.ndarray], float, int, int]:
+    capture = cv2.VideoCapture(str(source))
+    if not capture.isOpened():
+        raise RuntimeError(f"Could not open {source}")
+    fps = capture.get(cv2.CAP_PROP_FPS)
+    width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH))
+    height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    capture.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
+    frames = []
+    for _ in range(start_frame, end_frame + 1):
+        ok, frame = capture.read()
+        if not ok:
+            break
+        frames.append(frame)
+    capture.release()
+    return frames, fps, width, height
+
+
+def create_keyframes(frames: list[np.ndarray], detections: list[Detection], start_frame: int,
+                     model_name: str, width: int, height: int, prompt_shrink: float) -> tuple[list[Keyframe], int, float]:
+    model = SAM(model_name)
+    keyframes = []
+    failures = 0
+    started = time.perf_counter()
+    total = len(detections)
+    for index, detection in enumerate(detections, 1):
+        local = detection.frame_number - start_frame
+        if not 0 <= local < len(frames):
+            continue
+        box = clamp_box(detection.box, width, height)
+        if detection.class_name in {"ANUS_EXPOSED", "BUTTOCKS_EXPOSED"}:
+            box = expand_box_fraction(box, 0.15, width, height)
+        prompt = clamp_box(shrink_box(box, prompt_shrink), width, height)
+        try:
+            results = model.predict(source=frames[local], bboxes=[prompt], device=0, verbose=False, save=False)
+            mask = select_mask(results)
+            if not valid_mask(mask, prompt):
+                raise ValueError("SAM geometry rejected")
+        except Exception:
+            failures += 1
+            expanded = clamp_box([box[0] - 12, box[1] - 12, box[2] + 12, box[3] + 12], width, height)
+            mask = box_mask(height, width, expanded)
+        keyframes.append(Keyframe(local, detection.confidence, box, mask, detection.class_name))
+        if index % 10 == 0 or index == total:
+            progress("SAM keyframes", index, total, started)
+    return keyframes, failures, time.perf_counter() - started
+
+
+def farneback(current_gray: np.ndarray, source_gray: np.ndarray) -> np.ndarray:
+    return cv2.calcOpticalFlowFarneback(
+        current_gray, source_gray, None,
+        pyr_scale=0.5, levels=3, winsize=21, iterations=3,
+        poly_n=5, poly_sigma=1.2, flags=0,
+    )
+
+
+def precompute_flows(
+    frames: list[np.ndarray],
+    fps: float,
+    flow_scale: float,
+) -> tuple[list[np.ndarray], list[np.ndarray], list[bool], float]:
+    if not 0.25 <= flow_scale <= 1.0:
+        raise ValueError("--flow-scale must be between 0.25 and 1.0")
+    grays = [cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) for frame in frames]
+    full_height, full_width = grays[0].shape
+    flow_width = max(16, round(full_width * flow_scale))
+    flow_height = max(16, round(full_height * flow_scale))
+    scaled_grays = [
+        cv2.resize(gray, (flow_width, flow_height), interpolation=cv2.INTER_AREA)
+        for gray in grays
+    ]
+    forward = []
+    backward = []
+    cuts = []
+    started = time.perf_counter()
+    total = len(grays) - 1
+    for index in range(total):
+        first_full = grays[index]
+        second_full = grays[index + 1]
+        small_a = cv2.resize(first_full, (160, 90), interpolation=cv2.INTER_AREA)
+        small_b = cv2.resize(second_full, (160, 90), interpolation=cv2.INTER_AREA)
+        cuts.append(float(np.mean(cv2.absdiff(small_a, small_b))) >= 35.0)
+        first = scaled_grays[index]
+        second = scaled_grays[index + 1]
+        forward.append(farneback(second, first))
+        backward.append(farneback(first, second))
+        done = index + 1
+        if done % 25 == 0 or done == total:
+            progress("Optical flow", done, total, started, fps)
+    return forward, backward, cuts, time.perf_counter() - started
+
+def warp(mask: np.ndarray, flow: np.ndarray) -> np.ndarray:
+    full_height, full_width = mask.shape
+    flow_height, flow_width = flow.shape[:2]
+    working_mask = (
+        cv2.resize(mask.astype(np.uint8), (flow_width, flow_height), interpolation=cv2.INTER_NEAREST)
+        if (flow_width, flow_height) != (full_width, full_height)
+        else mask.astype(np.uint8)
+    )
+    gx, gy = np.meshgrid(np.arange(flow_width, dtype=np.float32), np.arange(flow_height, dtype=np.float32))
+    warped = cv2.remap(
+        working_mask, gx + flow[..., 0], gy + flow[..., 1], cv2.INTER_NEAREST,
+        borderMode=cv2.BORDER_CONSTANT, borderValue=0,
+    )
+    warped = cv2.morphologyEx(
+        warped, cv2.MORPH_CLOSE,
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)),
+    )
+    if (flow_width, flow_height) != (full_width, full_height):
+        warped = cv2.resize(warped, (full_width, full_height), interpolation=cv2.INTER_NEAREST)
+    return warped > 0
+
+def propagate(keyframe: Keyframe, target: int, forward: list[np.ndarray], backward: list[np.ndarray],
+              cuts: list[bool]) -> np.ndarray | None:
+    mask = keyframe.mask.copy()
+    initial = max(1, int(np.count_nonzero(mask)))
+    if target > keyframe.local_index:
+        for index in range(keyframe.local_index, target):
+            if cuts[index]:
+                return None
+            mask = warp(mask, forward[index])
+    elif target < keyframe.local_index:
+        for index in range(keyframe.local_index - 1, target - 1, -1):
+            if cuts[index]:
+                return None
+            mask = warp(mask, backward[index])
+    area = int(np.count_nonzero(mask))
+    return mask if area >= 100 and 0.30 <= area / initial <= 3.0 else None
+
+
+def nearest(keyframes: list[Keyframe], index: int, max_distance: int) -> tuple[Keyframe | None, Keyframe | None]:
+    before = [k for k in keyframes if k.local_index <= index and index - k.local_index <= max_distance]
+    after = [k for k in keyframes if k.local_index >= index and k.local_index - index <= max_distance]
+    return (max(before, key=lambda k: k.local_index) if before else None,
+            min(after, key=lambda k: k.local_index) if after else None)
+
+
+def torso_mask(height: int, width: int) -> np.ndarray:
+    return box_mask(height, width, [width // 5, height // 4, width * 4 // 5, height * 4 // 5])
+
+
+def render(
+    frames: list[np.ndarray],
+    fps: float,
+    keyframes: list[Keyframe],
+    forward: list[np.ndarray],
+    backward: list[np.ndarray],
+    cuts: list[bool],
+    silent: Path,
+    width: int,
+    height: int,
+    max_flow_seconds: float,
+    dilation: int,
+    blur_kernel: int,
+    feather: int,
+    failsafe_start: float,
+    device: torch.device,
+) -> tuple[int, int, int, int, int, float]:
+    writer = cv2.VideoWriter(
+        str(silent), cv2.VideoWriter_fourcc(*"MJPG"), fps, (width, height)
+    )
+    if not writer.isOpened():
+        raise RuntimeError("Could not create intermediate video")
+
+    max_distance = round(max_flow_seconds * fps)
+    total = len(frames)
+    started = time.perf_counter()
+    blurred = forward_uses = backward_uses = failsafe = 0
+
+    exact_by_frame: dict[int, list[Keyframe]] = {}
+    for keyframe in keyframes:
+        exact_by_frame.setdefault(keyframe.local_index, []).append(keyframe)
+
+    # Forward sweep: each propagated mask advances by exactly one cached flow.
+    forward_masks: list[np.ndarray | None] = [None] * total
+    current_mask: np.ndarray | None = None
+    last_seed = -10**9
+    for index in range(total):
+        seeds = exact_by_frame.get(index, [])
+        if seeds:
+            current_mask = np.zeros((height, width), dtype=np.bool_)
+            for seed in seeds:
+                current_mask |= seed.mask
+            last_seed = index
+            forward_masks[index] = current_mask.copy()
+            continue
+        if (
+            current_mask is not None
+            and index - last_seed <= max_distance
+            and index > 0
+            and not cuts[index - 1]
+        ):
+            current_mask = warp(current_mask, forward[index - 1])
+            if np.count_nonzero(current_mask) >= 100:
+                forward_masks[index] = current_mask.copy()
+            else:
+                current_mask = None
+        else:
+            current_mask = None
+
+    # Reverse sweep: same idea, but each mask moves backward only one frame at a time.
+    backward_masks: list[np.ndarray | None] = [None] * total
+    current_mask = None
+    next_seed = 10**9
+    for index in range(total - 1, -1, -1):
+        seeds = exact_by_frame.get(index, [])
+        if seeds:
+            current_mask = np.zeros((height, width), dtype=np.bool_)
+            for seed in seeds:
+                current_mask |= seed.mask
+            next_seed = index
+            backward_masks[index] = current_mask.copy()
+            continue
+        if (
+            current_mask is not None
+            and next_seed - index <= max_distance
+            and index < total - 1
+            and not cuts[index]
+        ):
+            current_mask = warp(current_mask, backward[index])
+            if np.count_nonzero(current_mask) >= 100:
+                backward_masks[index] = current_mask.copy()
+            else:
+                current_mask = None
+        else:
+            current_mask = None
+
+    mask_history: list[np.ndarray] = []
+    try:
+        for index, frame in enumerate(frames):
+            masks = [keyframe.mask for keyframe in exact_by_frame.get(index, [])]
+            if not masks:
+                if forward_masks[index] is not None:
+                    masks.append(forward_masks[index])
+                    forward_uses += 1
+                if backward_masks[index] is not None:
+                    masks.append(backward_masks[index])
+                    backward_uses += 1
+            if index / fps >= failsafe_start and not masks:
+                masks.append(torso_mask(height, width))
+                failsafe += 1
+
+            output = frame
+            if not masks:
+                mask_history.clear()
+            if masks:
+                combined = np.zeros((height, width), dtype=np.bool_)
+                for mask in masks:
+                    combined |= mask
+                for previous_mask in mask_history[-2:]:
+                    combined |= previous_mask
+                combined = cv2.morphologyEx(
+                    combined.astype(np.uint8),
+                    cv2.MORPH_CLOSE,
+                    cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)),
+                ) > 0
+                mask_history.append(combined.copy())
+                if len(mask_history) > 3:
+                    mask_history.pop(0)
+                output = gpu_blur_frame(
+                    frame, combined, blur_kernel, feather, dilation, device
+                )
+                blurred += 1
+            writer.write(output)
+
+            done = index + 1
+            if done % 25 == 0 or done == total:
+                progress("Render", done, total, started, fps)
+    finally:
+        writer.release()
+
+    return total, blurred, forward_uses, backward_uses, failsafe, time.perf_counter() - started
+
+def run_command(command: list[str], description: str) -> subprocess.CompletedProcess:
+    result = subprocess.run(command, check=False, capture_output=True, text=True, timeout=600)
+    if result.returncode != 0:
+        raise RuntimeError(f"{description} failed:\n{result.stderr}")
+    return result
+
+
+def mux(source: Path, silent: Path, output: Path, start: float, end: float) -> tuple[dict[str, Any], float]:
+    ffmpeg = shutil.which("ffmpeg")
+    ffprobe = shutil.which("ffprobe")
+    if not ffmpeg or not ffprobe:
+        raise RuntimeError("ffmpeg and ffprobe must be on PATH")
+    duration = end - start
+    output.parent.mkdir(parents=True, exist_ok=True)
+    started = time.perf_counter()
+    run_command([
+        ffmpeg, "-hide_banner", "-loglevel", "warning", "-y", "-i", str(silent),
+        "-ss", f"{start:.6f}", "-t", f"{duration:.6f}", "-i", str(source),
+        "-map", "0:v:0", "-map", "1:a:0", "-c:v", "hevc_nvenc", "-preset", "p6",
+        "-cq", "20", "-pix_fmt", "yuv420p", "-af", "asetpts=PTS-STARTPTS",
+        "-c:a", "aac", "-b:a", "640k", "-shortest", str(output),
+    ], "NVENC output")
+    probe = run_command([ffprobe, "-v", "error", "-print_format", "json", "-show_streams",
+                         "-show_format", str(output)], "ffprobe")
+    return json.loads(probe.stdout), time.perf_counter() - started
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="GPU render + Sequential propagation + GPU render + ROI + half-resolution-flow renderer with FPS metrics.")
+    parser.add_argument("source_video", type=Path)
+    parser.add_argument("--detections", type=Path, default=Path("erax-lowlight-results.json"))
+    parser.add_argument("--movie-offset", type=float, default=170.0)
+    parser.add_argument("--scene-start", type=float, default=8.0)
+    parser.add_argument("--scene-end", type=float, default=38.0)
+    parser.add_argument("--model", default="sam2.1_t.pt")
+    parser.add_argument("--minimum-keyframe-confidence", type=float, default=0.12)
+    parser.add_argument("--prompt-shrink", type=float, default=0.05)
+    parser.add_argument("--max-flow-seconds", type=float, default=4.0)
+    parser.add_argument("--flow-scale", type=float, default=0.375)
+    parser.add_argument("--safety-dilation", type=int, default=44)
+    parser.add_argument("--blur-kernel", type=int, default=401)
+    parser.add_argument("--feather", type=int, default=12)
+    parser.add_argument("--late-failsafe-start", type=float, default=24.5)
+    parser.add_argument("--output", type=Path,
+                        default=Path("reports/lowlight-scene/erax-production-401-d44.mkv"))
+    parser.add_argument("--report", type=Path,
+                        default=Path("reports/lowlight-scene/erax-production-401-d44-report.json"))
+    args = parser.parse_args()
+
+    if not torch.cuda.is_available():
+        raise RuntimeError("CUDA is required")
+    device = torch.device("cuda:0")
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats()
+    overall_started = time.perf_counter()
+    capture = cv2.VideoCapture(str(args.source_video))
+    if not capture.isOpened():
+        raise RuntimeError(f"Could not open {args.source_video}")
+    fps = capture.get(cv2.CAP_PROP_FPS)
+    capture.release()
+    start_frame = round(args.scene_start * fps)
+    end_frame = round(args.scene_end * fps)
+    frames, fps, width, height = load_frames(args.source_video, start_frame, end_frame)
+    detections = load_detections(load_json(args.detections), start_frame, end_frame,
+                                 args.minimum_keyframe_confidence)
+
+    print("EraX production GPU renderer")
+    print("=" * 78)
+    print(f"Frames: {len(frames)} | Source FPS: {fps:.2f} | Keyframes: {len(detections)}")
+    keyframes, failures, keyframe_seconds = create_keyframes(
+        frames, detections, start_frame, args.model, width, height, args.prompt_shrink
+    )
+    print(f"Optical-flow scale:      {args.flow_scale:.2f} ({round(width * args.flow_scale)}x{round(height * args.flow_scale)})")
+    forward, backward, cuts, flow_seconds = precompute_flows(frames, fps, args.flow_scale)
+
+    with tempfile.TemporaryDirectory(prefix="optimized-flow-") as temporary:
+        silent = Path(temporary) / "silent.avi"
+        written, blurred, forward_uses, backward_uses, failsafe, render_seconds = render(
+            frames, fps, keyframes, forward, backward, cuts, silent, width, height,
+            args.max_flow_seconds, args.safety_dilation, args.blur_kernel, args.feather,
+            args.late_failsafe_start, device,
+        )
+        probe, mux_seconds = mux(args.source_video, silent, args.output,
+                                 args.scene_start, args.scene_end)
+
+    total_seconds = time.perf_counter() - overall_started
+    processing_fps = written / total_seconds
+    realtime = processing_fps / fps
+    timings = Timings(keyframe_seconds, flow_seconds, render_seconds, mux_seconds, total_seconds)
+    payload = {
+        "source_fps": fps,
+        "production_profile": "erax_sam_sequential_cuda",
+        "supported_spatial_classes": [
+            "NIPPLE_EXPOSED",
+            "MALE_GENITALIA_EXPOSED",
+            "FEMALE_GENITALIA_EXPOSED",
+            "ANUS_EXPOSED",
+            "BUTTOCKS_EXPOSED",
+        ],
+        "temporal_smoothing_frames": 3,
+        "context_guessing": False,
+        "supplemental_detectors": [],
+        "flow_scale": args.flow_scale,
+        "render_device": torch.cuda.get_device_name(0),
+        "peak_gpu_memory_mib": round(torch.cuda.max_memory_allocated() / 1024**2, 1),
+        "processing_fps": round(processing_fps, 3),
+        "realtime_factor": round(realtime, 4),
+        "frames_written": written,
+        "frames_blurred": blurred,
+        "keyframes": len(keyframes),
+        "keyframe_failures": failures,
+        "forward_flow_uses": forward_uses,
+        "backward_flow_uses": backward_uses,
+        "torso_failsafe_frames": failsafe,
+        "estimated_two_hour_seconds": round(7200 / max(realtime, 1e-9), 1),
+        "timings": asdict(timings),
+        "ffprobe": probe,
+    }
+    args.report.parent.mkdir(parents=True, exist_ok=True)
+    args.report.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    print("\nSequential propagation + GPU render complete")
+    print("=" * 78)
+    print(f"Source FPS:             {fps:.2f}")
+    print(f"Render device:          {torch.cuda.get_device_name(0)}")
+    print(f"Peak GPU memory:        {torch.cuda.max_memory_allocated() / 1024**2:.1f} MiB")
+    print(f"Overall processing FPS: {processing_fps:.2f}")
+    print(f"Realtime factor:        {realtime:.3f}x")
+    print(f"Elapsed wall time:      {total_seconds:.2f} sec")
+    print(f"SAM keyframes:          {keyframe_seconds:.2f} sec")
+    print(f"Optical-flow cache:     {flow_seconds:.2f} sec")
+    print(f"Render/composite:       {render_seconds:.2f} sec")
+    print(f"NVENC mux:              {mux_seconds:.2f} sec")
+    print(f"Estimated 2-hour movie: {elapsed_text(7200 / max(realtime, 1e-9))}")
+    print(f"Output: {args.output.resolve()}")
+    print(f"Report: {args.report.resolve()}")
+
+
+if __name__ == "__main__":
+    main()
+
+
