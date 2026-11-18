@@ -31,6 +31,17 @@ class SegmentResult:
     elapsed_seconds: float
 
 
+@dataclass
+class ReviewResult:
+    start_seconds: float
+    end_seconds: float
+    reason: str
+    evidence_count: int
+    maximum_confidence: float
+    action: str
+    segment_index: int
+
+
 def run(command: list[str], description: str, timeout: int | None = None) -> None:
     print(f"\n[{description}]", flush=True)
     result = subprocess.run(command, check=False, timeout=timeout)
@@ -135,6 +146,10 @@ def main() -> None:
     parser.add_argument("--candidate-report", type=Path, default=Path("movie-candidate-windows.json"))
     parser.add_argument("--merge-gap", type=float, default=2.0)
     parser.add_argument("--flow-scale", type=float, default=0.375)
+    parser.add_argument("--review-spatial-radius", type=float, default=2.0)
+    parser.add_argument("--review-pre-roll", type=float, default=1.0)
+    parser.add_argument("--review-post-roll", type=float, default=2.0)
+    parser.add_argument("--review-merge-gap", type=float, default=2.0)
     parser.add_argument("--keep-workdir", action="store_true")
     parser.add_argument("--skip-coarse-scan", action="store_true")
     args = parser.parse_args()
@@ -152,7 +167,8 @@ def main() -> None:
     candidate_scanner = project / "src/movie_content_filter/detection/movie_candidate_scanner.py"
     dense_scanner = project / "src/movie_content_filter/detection/erax_lowlight_scanner.py"
     renderer = project / "src/movie_content_filter/rendering/optimized_dense_nipple_renderer_gpu_sequential.py"
-    for script in (candidate_scanner, dense_scanner, renderer):
+    review_reporter = project / "src/movie_content_filter/detection/erax_review_window_reporter.py"
+    for script in (candidate_scanner, dense_scanner, renderer, review_reporter):
         if not script.is_file():
             raise FileNotFoundError(f"Required script not found: {script}")
 
@@ -194,6 +210,7 @@ def main() -> None:
     temporary = Path(tempfile.mkdtemp(prefix="movie-filter-orchestrator-"))
     results: list[SegmentResult] = []
     outputs: list[Path] = []
+    review_required: list[ReviewResult] = []
 
     try:
         for index, (start, end, processed) in enumerate(segments, start=1):
@@ -214,6 +231,32 @@ def main() -> None:
                     ],
                     f"Dense scan candidate {index:04}",
                 )
+                review_report = temporary / f"review-{index:04}.json"
+                run(
+                    [
+                        python, str(review_reporter), str(dense_report),
+                        "--spatial-radius", f"{args.review_spatial_radius:.6f}",
+                        "--pre-roll", f"{args.review_pre_roll:.6f}",
+                        "--post-roll", f"{args.review_post_roll:.6f}",
+                        "--merge-gap", f"{args.review_merge_gap:.6f}",
+                        "--output", str(review_report),
+                    ],
+                    f"Review analysis candidate {index:04}",
+                )
+                review_data = load_json(review_report)
+                for item in review_data.get("review_windows", []):
+                    review_required.append(
+                        ReviewResult(
+                            start_seconds=round(float(item["start_seconds"]), 3),
+                            end_seconds=round(float(item["end_seconds"]), 3),
+                            reason=str(item["reason"]),
+                            evidence_count=int(item["evidence_count"]),
+                            maximum_confidence=float(item["maximum_confidence"]),
+                            action=str(item.get("action", "REVIEW")),
+                            segment_index=index,
+                        )
+                    )
+
                 run(
                     [
                         python, str(renderer), str(candidate_clip),
@@ -249,6 +292,8 @@ def main() -> None:
             "flow_scale": args.flow_scale,
             "merge_gap_seconds": args.merge_gap,
             "candidate_windows": [asdict(window) for window in windows],
+            "auto_censored_windows": [asdict(window) for window in windows],
+            "review_required_windows": [asdict(item) for item in review_required],
             "segments": [asdict(result) for result in results],
             "elapsed_seconds": round(total, 3),
             "processing_fps_equivalent": round(duration * 24 / max(total, 1e-9), 3),
@@ -257,6 +302,14 @@ def main() -> None:
 
         print("\nFull movie processing complete")
         print("=" * 78)
+        print(f"Automatic censorship windows: {len(windows)}")
+        print(f"Manual review windows:         {len(review_required)}")
+        for review_index, item in enumerate(review_required, start=1):
+            print(
+                f"REVIEW {review_index:02}: {item.start_seconds:.3f} -> "
+                f"{item.end_seconds:.3f} sec | reason={item.reason} | "
+                f"evidence={item.evidence_count} | max_conf={item.maximum_confidence:.4f}"
+            )
         print(f"Output: {args.output.resolve()}")
         print(f"Report: {args.report.resolve()}")
         print(f"Elapsed: {total:.2f} sec")
