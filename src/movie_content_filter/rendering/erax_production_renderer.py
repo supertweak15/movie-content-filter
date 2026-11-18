@@ -227,6 +227,50 @@ def load_detections(report: dict[str, Any], start_frame: int, end_frame: int, co
     return kept
 
 
+def box_center_distance(first: list[int], second: list[int]) -> float:
+    first_center = ((first[0] + first[2]) / 2.0, (first[1] + first[3]) / 2.0)
+    second_center = ((second[0] + second[2]) / 2.0, (second[1] + second[3]) / 2.0)
+    dx = first_center[0] - second_center[0]
+    dy = first_center[1] - second_center[1]
+    return (dx * dx + dy * dy) ** 0.5
+
+
+def thin_detections(
+    detections: list[Detection],
+    minimum_frame_gap: int,
+    movement_pixels: float,
+    confidence_gain: float,
+    match_iou: float,
+) -> list[Detection]:
+    if minimum_frame_gap <= 1 or not detections:
+        return detections
+
+    selected: list[Detection] = []
+    tracks: list[Detection] = []
+    for detection in detections:
+        candidates = [
+            previous for previous in tracks
+            if previous.class_name == detection.class_name
+            and box_iou(previous.box, detection.box) >= match_iou
+        ]
+        previous = (
+            max(candidates, key=lambda item: box_iou(item.box, detection.box))
+            if candidates else None
+        )
+        keep = previous is None
+        if previous is not None:
+            frame_gap = detection.frame_number - previous.frame_number
+            moved = box_center_distance(previous.box, detection.box) >= movement_pixels
+            improved = detection.confidence >= previous.confidence + confidence_gain
+            keep = frame_gap >= minimum_frame_gap or moved or improved
+        if keep:
+            selected.append(detection)
+            if previous is not None:
+                tracks.remove(previous)
+            tracks.append(detection)
+    return selected
+
+
 def load_frames(source: Path, start_frame: int, end_frame: int) -> tuple[list[np.ndarray], float, int, int]:
     capture = cv2.VideoCapture(str(source))
     if not capture.isOpened():
@@ -536,6 +580,10 @@ def main() -> None:
     parser.add_argument("--scene-end", type=float, default=38.0)
     parser.add_argument("--model", default="sam2.1_t.pt")
     parser.add_argument("--minimum-keyframe-confidence", type=float, default=0.12)
+    parser.add_argument("--keyframe-min-gap", type=int, default=3)
+    parser.add_argument("--keyframe-movement-pixels", type=float, default=48.0)
+    parser.add_argument("--keyframe-confidence-gain", type=float, default=0.08)
+    parser.add_argument("--keyframe-match-iou", type=float, default=0.20)
     parser.add_argument("--prompt-shrink", type=float, default=0.05)
     parser.add_argument("--max-flow-seconds", type=float, default=4.0)
     parser.add_argument("--flow-scale", type=float, default=0.375)
@@ -544,9 +592,9 @@ def main() -> None:
     parser.add_argument("--feather", type=int, default=12)
     parser.add_argument("--late-failsafe-start", type=float, default=24.5)
     parser.add_argument("--output", type=Path,
-                        default=Path("reports/lowlight-scene/erax-production-401-d44.mkv"))
+                        default=Path("reports/lowlight-scene/erax-production-thinned-401-d18.mkv"))
     parser.add_argument("--report", type=Path,
-                        default=Path("reports/lowlight-scene/erax-production-401-d44-report.json"))
+                        default=Path("reports/lowlight-scene/erax-production-thinned-401-d18-report.json"))
     args = parser.parse_args()
 
     if not torch.cuda.is_available():
@@ -563,12 +611,25 @@ def main() -> None:
     start_frame = round(args.scene_start * fps)
     end_frame = round(args.scene_end * fps)
     frames, fps, width, height = load_frames(args.source_video, start_frame, end_frame)
-    detections = load_detections(load_json(args.detections), start_frame, end_frame,
-                                 args.minimum_keyframe_confidence)
+    raw_detections = load_detections(
+        load_json(args.detections), start_frame, end_frame,
+        args.minimum_keyframe_confidence,
+    )
+    detections = thin_detections(
+        raw_detections,
+        args.keyframe_min_gap,
+        args.keyframe_movement_pixels,
+        args.keyframe_confidence_gain,
+        args.keyframe_match_iou,
+    )
 
-    print("EraX production GPU renderer")
+    print("EraX production GPU renderer - thinned keyframe prototype")
     print("=" * 78)
-    print(f"Frames: {len(frames)} | Source FPS: {fps:.2f} | Keyframes: {len(detections)}")
+    print(
+        f"Frames: {len(frames)} | Source FPS: {fps:.2f} | "
+        f"Raw keyframes: {len(raw_detections)} | Retained: {len(detections)} | "
+        f"Removed: {len(raw_detections) - len(detections)}"
+    )
     keyframes, failures, keyframe_seconds = create_keyframes(
         frames, detections, start_frame, args.model, width, height, args.prompt_shrink
     )
@@ -600,6 +661,15 @@ def main() -> None:
             "BUTTOCKS_EXPOSED",
         ],
         "temporal_smoothing_frames": 3,
+        "keyframe_thinning": {
+            "raw_detections": len(raw_detections),
+            "retained_detections": len(detections),
+            "removed_detections": len(raw_detections) - len(detections),
+            "minimum_frame_gap": args.keyframe_min_gap,
+            "movement_pixels": args.keyframe_movement_pixels,
+            "confidence_gain": args.keyframe_confidence_gain,
+            "match_iou": args.keyframe_match_iou,
+        },
         "context_guessing": False,
         "supplemental_detectors": [],
         "flow_scale": args.flow_scale,
