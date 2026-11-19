@@ -551,6 +551,20 @@ def run_command(command: list[str], description: str) -> subprocess.CompletedPro
     return result
 
 
+def validate_media(ffprobe: str, path: Path) -> dict[str, Any]:
+    probe = run_command([
+        ffprobe, "-v", "error", "-print_format", "json", "-show_streams",
+        "-show_format", str(path),
+    ], "ffprobe")
+    payload = json.loads(probe.stdout)
+    streams = payload.get("streams", [])
+    if not any(stream.get("codec_type") == "video" for stream in streams):
+        raise RuntimeError(f"Validated media has no video stream: {path}")
+    if path.stat().st_size <= 0:
+        raise RuntimeError(f"Validated media is empty: {path}")
+    return payload
+
+
 def mux(source: Path, silent: Path, output: Path, start: float, end: float) -> tuple[dict[str, Any], float]:
     ffmpeg = shutil.which("ffmpeg")
     ffprobe = shutil.which("ffprobe")
@@ -558,17 +572,30 @@ def mux(source: Path, silent: Path, output: Path, start: float, end: float) -> t
         raise RuntimeError("ffmpeg and ffprobe must be on PATH")
     duration = end - start
     output.parent.mkdir(parents=True, exist_ok=True)
+    partial = output.with_name(output.name + ".partial.mkv")
+    partial.unlink(missing_ok=True)
     started = time.perf_counter()
-    run_command([
-        ffmpeg, "-hide_banner", "-loglevel", "warning", "-y", "-i", str(silent),
-        "-ss", f"{start:.6f}", "-t", f"{duration:.6f}", "-i", str(source),
-        "-map", "0:v:0", "-map", "1:a:0", "-c:v", "hevc_nvenc", "-preset", "p6",
-        "-cq", "20", "-pix_fmt", "yuv420p", "-af", "asetpts=PTS-STARTPTS",
-        "-c:a", "aac", "-b:a", "640k", "-shortest", str(output),
-    ], "NVENC output")
-    probe = run_command([ffprobe, "-v", "error", "-print_format", "json", "-show_streams",
-                         "-show_format", str(output)], "ffprobe")
-    return json.loads(probe.stdout), time.perf_counter() - started
+    last_error: Exception | None = None
+    for attempt in range(1, 3):
+        partial.unlink(missing_ok=True)
+        try:
+            run_command([
+                ffmpeg, "-hide_banner", "-loglevel", "warning", "-y", "-i", str(silent),
+                "-ss", f"{start:.6f}", "-t", f"{duration:.6f}", "-i", str(source),
+                "-map", "0:v:0", "-map", "1:a:0?", "-c:v", "hevc_nvenc", "-preset", "p6",
+                "-cq", "20", "-pix_fmt", "yuv420p", "-af", "asetpts=PTS-STARTPTS",
+                "-c:a", "aac", "-b:a", "640k", "-shortest", str(partial),
+            ], f"NVENC output attempt {attempt}")
+            probe = validate_media(ffprobe, partial)
+            output.unlink(missing_ok=True)
+            partial.replace(output)
+            return probe, time.perf_counter() - started
+        except Exception as error:
+            last_error = error
+            partial.unlink(missing_ok=True)
+            if attempt < 2:
+                print(f"Mux validation failed on attempt {attempt}; retrying once: {error}", flush=True)
+    raise RuntimeError(f"Atomic mux failed after 2 attempts: {last_error}")
 
 
 def main() -> None:

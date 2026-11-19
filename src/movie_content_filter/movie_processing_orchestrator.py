@@ -183,6 +183,32 @@ def spatial_detection_count(dense_report: dict[str, Any]) -> int:
     )
 
 
+def probe_media(ffprobe: str, path: Path) -> dict[str, Any] | None:
+    if not path.is_file() or path.stat().st_size <= 0:
+        return None
+    result = subprocess.run(
+        [ffprobe, "-v", "error", "-print_format", "json", "-show_streams", "-show_format", str(path)],
+        check=False, capture_output=True, text=True, timeout=120,
+    )
+    if result.returncode != 0:
+        return None
+    try:
+        payload = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        return None
+    return payload if any(x.get("codec_type") == "video" for x in payload.get("streams", [])) else None
+
+
+def write_checkpoint(path: Path, result: SegmentResult) -> None:
+    partial = path.with_suffix(path.suffix + ".tmp")
+    partial.write_text(json.dumps(asdict(result), indent=2), encoding="utf-8")
+    partial.replace(path)
+
+
+def load_checkpoint(path: Path) -> SegmentResult:
+    return SegmentResult(**load_json(path))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="End-to-end candidate-window movie censorship orchestrator."
@@ -194,6 +220,8 @@ def main() -> None:
     parser.add_argument("--merge-gap", type=float, default=2.0)
     parser.add_argument("--flow-scale", type=float, default=0.333)
     parser.add_argument("--keep-workdir", action="store_true")
+    parser.add_argument("--workdir", type=Path)
+    parser.add_argument("--resume", action="store_true")
     parser.add_argument("--skip-coarse-scan", action="store_true")
     parser.add_argument("--reuse-candidate-report", action="store_true")
     parser.add_argument("--candidate-duration-tolerance", type=float, default=1.0)
@@ -257,7 +285,26 @@ def main() -> None:
             f"hits={window.hit_count} | classes={','.join(window.classes)}"
         )
 
-    temporary = Path(tempfile.mkdtemp(prefix="movie-filter-orchestrator-"))
+    if args.workdir:
+        temporary = args.workdir.resolve()
+        temporary.mkdir(parents=True, exist_ok=True)
+        persistent_workdir = True
+    else:
+        temporary = Path(tempfile.mkdtemp(prefix="movie-filter-orchestrator-"))
+        persistent_workdir = False
+    manifest = {
+        "movie": str(args.movie.resolve()),
+        "duration_seconds": duration,
+        "candidate_report": str(args.candidate_report.resolve()),
+        "merge_gap_seconds": args.merge_gap,
+        "flow_scale": args.flow_scale,
+    }
+    manifest_path = temporary / "manifest.json"
+    if args.resume and manifest_path.exists():
+        if load_json(manifest_path) != manifest:
+            raise RuntimeError("Resume workdir manifest does not match this movie/configuration")
+    else:
+        manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     results: list[SegmentResult] = []
     outputs: list[Path] = []
 
@@ -265,6 +312,15 @@ def main() -> None:
         for index, (start, end, processed) in enumerate(segments, start=1):
             segment_started = time.perf_counter()
             output = temporary / f"segment-{index:04}.mkv"
+            checkpoint = temporary / f"segment-{index:04}.complete.json"
+            if args.resume and checkpoint.is_file() and probe_media(ffprobe, output):
+                saved = load_checkpoint(checkpoint)
+                print(f"[Resume segment {index:04}] Reusing validated output: {output.name}", flush=True)
+                outputs.append(output)
+                results.append(saved)
+                continue
+            checkpoint.unlink(missing_ok=True)
+            output.unlink(missing_ok=True)
             segment_spatial_count: int | None = None
             renderer_skipped = False
             skip_reason: str | None = None
@@ -274,15 +330,22 @@ def main() -> None:
                 duration = end - start
                 candidate_clip = temporary / f"candidate-{index:04}.mkv"
                 dense_report = temporary / f"dense-{index:04}.json"
-                extract_candidate(ffmpeg, args.movie, start, end, candidate_clip)
-                run(
-                    [
-                        python, str(dense_scanner), str(candidate_clip),
-                        "--movie-offset", f"{start:.6f}",
-                        "--output", str(dense_report),
-                    ],
-                    f"Dense scan candidate {index:04}",
-                )
+                if not (args.resume and probe_media(ffprobe, candidate_clip)):
+                    candidate_clip.unlink(missing_ok=True)
+                    extract_candidate(ffmpeg, args.movie, start, end, candidate_clip)
+                else:
+                    print(f"[Resume candidate {index:04}] Reusing extracted clip", flush=True)
+                if not (args.resume and dense_report.is_file()):
+                    run(
+                        [
+                            python, str(dense_scanner), str(candidate_clip),
+                            "--movie-offset", f"{start:.6f}",
+                            "--output", str(dense_report),
+                        ],
+                        f"Dense scan candidate {index:04}",
+                    )
+                else:
+                    print(f"[Resume candidate {index:04}] Reusing dense report", flush=True)
                 dense_data = load_json(dense_report)
                 segment_spatial_count = spatial_detection_count(dense_data)
                 if segment_spatial_count == 0:
@@ -308,21 +371,23 @@ def main() -> None:
                         ],
                         f"Render candidate {index:04}",
                     )
-            outputs.append(output)
-            results.append(
-                SegmentResult(
-                    index=index,
-                    start=round(start, 3),
-                    end=round(end, 3),
-                    duration=round(end - start, 3),
-                    processed=processed,
-                    output=str(output),
-                    elapsed_seconds=round(time.perf_counter() - segment_started, 3),
-                    spatial_detection_count=segment_spatial_count,
-                    renderer_skipped=renderer_skipped,
-                    skip_reason=skip_reason,
-                )
+            if not probe_media(ffprobe, output):
+                raise RuntimeError(f"Segment validation failed: {output}")
+            segment_result = SegmentResult(
+                index=index,
+                start=round(start, 3),
+                end=round(end, 3),
+                duration=round(end - start, 3),
+                processed=processed,
+                output=str(output),
+                elapsed_seconds=round(time.perf_counter() - segment_started, 3),
+                spatial_detection_count=segment_spatial_count,
+                renderer_skipped=renderer_skipped,
+                skip_reason=skip_reason,
             )
+            write_checkpoint(checkpoint, segment_result)
+            outputs.append(output)
+            results.append(segment_result)
 
         concat_segments(ffmpeg, outputs, args.output, temporary)
         total = time.perf_counter() - started
@@ -333,6 +398,8 @@ def main() -> None:
             "flow_scale": args.flow_scale,
             "candidate_report_reused": reuse_candidate_report,
             "candidate_report": str(args.candidate_report.resolve()),
+            "workdir": str(temporary),
+            "resume_enabled": args.resume,
             "merge_gap_seconds": args.merge_gap,
             "candidate_windows": [asdict(window) for window in windows],
             "segments": [asdict(result) for result in results],
@@ -352,7 +419,7 @@ def main() -> None:
         print(f"Elapsed: {total:.2f} sec")
         print(f"Equivalent 24 FPS throughput: {payload['processing_fps_equivalent']:.2f} FPS")
     finally:
-        if args.keep_workdir:
+        if persistent_workdir or args.keep_workdir:
             print(f"Work directory retained: {temporary}")
         else:
             shutil.rmtree(temporary, ignore_errors=True)
