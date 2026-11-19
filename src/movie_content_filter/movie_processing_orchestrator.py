@@ -128,6 +128,43 @@ def concat_segments(ffmpeg: str, segments: list[Path], output: Path, workdir: Pa
     )
 
 
+def probe_duration(ffprobe: str, movie: Path) -> float:
+    result = subprocess.run(
+        [
+            ffprobe, "-v", "error", "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1", str(movie),
+        ],
+        check=False, capture_output=True, text=True, timeout=120,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(f"ffprobe duration check failed:\n{result.stderr}")
+    return float(result.stdout.strip())
+
+
+def validate_candidate_report(
+    candidate_data: dict[str, Any], movie: Path, ffprobe: str, tolerance: float
+) -> None:
+    report_duration = float(candidate_data["duration_seconds"])
+    actual_duration = probe_duration(ffprobe, movie)
+    delta = abs(report_duration - actual_duration)
+    if delta > tolerance:
+        raise RuntimeError(
+            "Candidate report does not match this movie duration: "
+            f"report={report_duration:.3f}s, movie={actual_duration:.3f}s, "
+            f"difference={delta:.3f}s, tolerance={tolerance:.3f}s"
+        )
+    report_video = candidate_data.get("video")
+    if report_video and Path(str(report_video)).name.lower() != movie.name.lower():
+        raise RuntimeError(
+            "Candidate report source filename does not match this movie: "
+            f"report={Path(str(report_video)).name!r}, movie={movie.name!r}"
+        )
+    print(
+        f"Reusing candidate report: {report_duration:.3f}s report vs "
+        f"{actual_duration:.3f}s movie (delta {delta:.3f}s)", flush=True,
+    )
+
+
 def spatial_detection_count(dense_report: dict[str, Any]) -> int:
     explicit_count = dense_report.get("spatial_detection_count")
     if explicit_count is not None:
@@ -155,9 +192,11 @@ def main() -> None:
     parser.add_argument("--report", type=Path, default=Path("reports/movie-output/censored-movie-report.json"))
     parser.add_argument("--candidate-report", type=Path, default=Path("movie-candidate-windows.json"))
     parser.add_argument("--merge-gap", type=float, default=2.0)
-    parser.add_argument("--flow-scale", type=float, default=0.375)
+    parser.add_argument("--flow-scale", type=float, default=0.333)
     parser.add_argument("--keep-workdir", action="store_true")
     parser.add_argument("--skip-coarse-scan", action="store_true")
+    parser.add_argument("--reuse-candidate-report", action="store_true")
+    parser.add_argument("--candidate-duration-tolerance", type=float, default=1.0)
     args = parser.parse_args()
 
     if not args.movie.is_file():
@@ -172,7 +211,7 @@ def main() -> None:
     project = Path.cwd()
     candidate_scanner = project / "src/movie_content_filter/detection/movie_candidate_scanner.py"
     dense_scanner = project / "src/movie_content_filter/detection/erax_progressive_scanner_v2.py"
-    renderer = project / "src/movie_content_filter/rendering/optimized_dense_nipple_renderer_gpu_sequential.py"
+    renderer = project / "src/movie_content_filter/rendering/erax_production_renderer.py"
     for script in (candidate_scanner, dense_scanner, renderer):
         if not script.is_file():
             raise FileNotFoundError(f"Required script not found: {script}")
@@ -182,7 +221,13 @@ def main() -> None:
     args.candidate_report.parent.mkdir(parents=True, exist_ok=True)
 
     started = time.perf_counter()
-    if not args.skip_coarse_scan:
+    reuse_candidate_report = args.reuse_candidate_report or args.skip_coarse_scan
+    if reuse_candidate_report:
+        candidate_data = load_json(args.candidate_report)
+        validate_candidate_report(
+            candidate_data, args.movie, ffprobe, args.candidate_duration_tolerance
+        )
+    else:
         run(
             [
                 python, str(candidate_scanner), str(args.movie),
@@ -190,8 +235,8 @@ def main() -> None:
             ],
             "Coarse full-movie scan",
         )
+        candidate_data = load_json(args.candidate_report)
 
-    candidate_data = load_json(args.candidate_report)
     duration = float(candidate_data["duration_seconds"])
     windows = merge_windows(
         candidate_data.get("candidate_windows", []),
@@ -286,6 +331,8 @@ def main() -> None:
             "output": str(args.output.resolve()),
             "duration_seconds": duration,
             "flow_scale": args.flow_scale,
+            "candidate_report_reused": reuse_candidate_report,
+            "candidate_report": str(args.candidate_report.resolve()),
             "merge_gap_seconds": args.merge_gap,
             "candidate_windows": [asdict(window) for window in windows],
             "segments": [asdict(result) for result in results],
