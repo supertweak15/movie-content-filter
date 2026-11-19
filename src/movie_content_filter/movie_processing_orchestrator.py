@@ -112,10 +112,27 @@ def encode_unchanged(ffmpeg: str, source: Path, start: float, end: float, output
     )
 
 
-def concat_segments(ffmpeg: str, segments: list[Path], output: Path, workdir: Path) -> None:
-    concat_file = workdir / "concat.txt"
+def concat_segments(
+    ffmpeg: str,
+    segments: list[Path],
+    results: list[SegmentResult],
+    output: Path,
+    workdir: Path,
+) -> None:
+    if len(segments) != len(results):
+        raise RuntimeError(
+            "Segment output count does not match checkpoint result count."
+        )
+
+    concat_file = workdir / "concat-duration-fixed.txt"
+    concat_lines: list[str] = []
+
+    for path, result in zip(segments, results, strict=True):
+        concat_lines.append(f"file '{path.as_posix()}'\n")
+        concat_lines.append(f"duration {result.duration:.6f}\n")
+
     concat_file.write_text(
-        "".join(f"file '{path.as_posix()}'\n" for path in segments),
+        "".join(concat_lines),
         encoding="utf-8",
     )
     run(
@@ -389,7 +406,13 @@ def main() -> None:
             outputs.append(output)
             results.append(segment_result)
 
-        concat_segments(ffmpeg, outputs, args.output, temporary)
+        concat_segments(
+            ffmpeg,
+            outputs,
+            results,
+            args.output,
+            temporary,
+        )
         total = time.perf_counter() - started
         payload = {
             "movie": str(args.movie.resolve()),
