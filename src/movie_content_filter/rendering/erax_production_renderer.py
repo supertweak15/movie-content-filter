@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import argparse
 import json
@@ -580,7 +580,7 @@ def main() -> None:
     parser.add_argument("--scene-end", type=float, default=38.0)
     parser.add_argument("--model", default="sam2.1_t.pt")
     parser.add_argument("--minimum-keyframe-confidence", type=float, default=0.12)
-    parser.add_argument("--keyframe-min-gap", type=int, default=3)
+    parser.add_argument("--keyframe-min-gap", type=int, default=2)
     parser.add_argument("--keyframe-movement-pixels", type=float, default=48.0)
     parser.add_argument("--keyframe-confidence-gain", type=float, default=0.08)
     parser.add_argument("--keyframe-match-iou", type=float, default=0.20)
@@ -710,6 +710,7 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
 
 
 
