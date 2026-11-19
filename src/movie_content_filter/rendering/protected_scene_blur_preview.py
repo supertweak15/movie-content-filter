@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import argparse
 import json
@@ -16,6 +16,13 @@ from ultralytics import SAM
 
 
 @dataclass
+class SpatialKeyframe:
+    movie_seconds: float
+    clip_seconds: float
+    boxes: list[list[int]]
+
+
+@dataclass
 class SceneTrack:
     track_id: int
     class_name: str
@@ -24,11 +31,14 @@ class SceneTrack:
     end_movie_seconds: float
     start_clip_seconds: float
     end_clip_seconds: float
+    original_start_clip_seconds: float
+    original_end_clip_seconds: float
     first_box: list[int]
     last_box: list[int]
     median_box: list[int]
     maximum_confidence: float
     maximum_evidence_score: float
+    spatial_keyframes: list[SpatialKeyframe]
 
 
 @dataclass
@@ -75,6 +85,7 @@ def load_json(
 
 def load_scene_tracks(
     report: dict[str, Any],
+    source_track_report: dict[str, Any],
     movie_offset_seconds: float,
     include_review: bool,
 ) -> list[SceneTrack]:
@@ -88,6 +99,14 @@ def load_scene_tracks(
         )
 
     tracks: list[SceneTrack] = []
+
+    source_tracks_by_id = {
+        int(item["track_id"]): item
+        for item in source_track_report.get(
+            "tracks",
+            [],
+        )
+    }
 
     for item in report.get(
         "protected_tracks",
@@ -115,6 +134,52 @@ def load_scene_tracks(
             ]
         )
 
+        grouped_boxes: dict[float, list[list[int]]] = {}
+
+        for source_track_id in item.get(
+            "source_track_ids",
+            [item["track_id"]],
+        ):
+            source_track = source_tracks_by_id.get(
+                int(source_track_id)
+            )
+
+            if source_track is None:
+                continue
+
+            samples = [
+                (
+                    float(source_track["start_movie_seconds"]),
+                    source_track["first_box"],
+                ),
+                (
+                    float(source_track["end_movie_seconds"]),
+                    source_track["last_box"],
+                ),
+            ]
+
+            for movie_seconds, raw_box in samples:
+                timestamp = round(movie_seconds, 3)
+                box = [int(value) for value in raw_box]
+                boxes = grouped_boxes.setdefault(timestamp, [])
+
+                if box not in boxes:
+                    boxes.append(box)
+
+        spatial_keyframes = [
+            SpatialKeyframe(
+                movie_seconds=movie_seconds,
+                clip_seconds=round(
+                    movie_seconds - movie_offset_seconds,
+                    3,
+                ),
+                boxes=boxes,
+            )
+            for movie_seconds, boxes in sorted(
+                grouped_boxes.items()
+            )
+        ]
+
         tracks.append(
             SceneTrack(
                 track_id=int(
@@ -141,6 +206,16 @@ def load_scene_tracks(
                 ),
                 end_clip_seconds=round(
                     protected_end_movie
+                    - movie_offset_seconds,
+                    3,
+                ),
+                original_start_clip_seconds=round(
+                    float(item["start_movie_seconds"])
+                    - movie_offset_seconds,
+                    3,
+                ),
+                original_end_clip_seconds=round(
+                    float(item["end_movie_seconds"])
                     - movie_offset_seconds,
                     3,
                 ),
@@ -172,6 +247,7 @@ def load_scene_tracks(
                         "maximum_evidence_score"
                     ]
                 ),
+                spatial_keyframes=spatial_keyframes,
             )
         )
 
@@ -260,8 +336,8 @@ def interpolate_box(
     clip_seconds: float,
 ) -> list[int]:
     duration = (
-        track.end_clip_seconds
-        - track.start_clip_seconds
+        track.original_end_clip_seconds
+        - track.original_start_clip_seconds
     )
 
     if duration <= 0:
@@ -269,7 +345,7 @@ def interpolate_box(
 
     progress = (
         clip_seconds
-        - track.start_clip_seconds
+        - track.original_start_clip_seconds
     ) / duration
 
     progress = max(
@@ -296,6 +372,45 @@ def interpolate_box(
             track.last_box,
         )
     ]
+
+
+def spatial_boxes(
+    track: SceneTrack,
+    clip_seconds: float,
+) -> list[list[int]]:
+    keyframes = track.spatial_keyframes
+
+    if not keyframes:
+        return [
+            interpolate_box(
+                track,
+                clip_seconds,
+            )
+        ]
+
+    if clip_seconds <= keyframes[0].clip_seconds:
+        return [box.copy() for box in keyframes[0].boxes]
+
+    if clip_seconds >= keyframes[-1].clip_seconds:
+        return [box.copy() for box in keyframes[-1].boxes]
+
+    previous = keyframes[0]
+
+    for following in keyframes[1:]:
+        if clip_seconds <= following.clip_seconds:
+            boxes: list[list[int]] = []
+
+            for box in previous.boxes + following.boxes:
+                candidate = box.copy()
+
+                if candidate not in boxes:
+                    boxes.append(candidate)
+
+            return boxes
+
+        previous = following
+
+    return [box.copy() for box in keyframes[-1].boxes]
 
 
 def active_tracks(
@@ -527,6 +642,123 @@ def apply_combined_blur(
     ).astype(np.uint8)
 
 
+def farneback(
+    current_gray: np.ndarray,
+    source_gray: np.ndarray,
+) -> np.ndarray:
+    return cv2.calcOpticalFlowFarneback(
+        current_gray,
+        source_gray,
+        None,
+        pyr_scale=0.5,
+        levels=3,
+        winsize=21,
+        iterations=3,
+        poly_n=5,
+        poly_sigma=1.2,
+        flags=0,
+    )
+
+
+def precompute_flows(
+    frames: list[np.ndarray],
+    flow_scale: float,
+) -> tuple[list[np.ndarray], list[np.ndarray], list[bool]]:
+    if not 0.25 <= flow_scale <= 1.0:
+        raise ValueError(
+            "--flow-scale must be between 0.25 and 1.0."
+        )
+
+    grays = [
+        cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        for frame in frames
+    ]
+    height, width = grays[0].shape
+    flow_width = max(16, round(width * flow_scale))
+    flow_height = max(16, round(height * flow_scale))
+    scaled = [
+        cv2.resize(
+            gray,
+            (flow_width, flow_height),
+            interpolation=cv2.INTER_AREA,
+        )
+        for gray in grays
+    ]
+
+    forward: list[np.ndarray] = []
+    backward: list[np.ndarray] = []
+    cuts: list[bool] = []
+
+    for index in range(len(frames) - 1):
+        small_a = cv2.resize(
+            grays[index],
+            (160, 90),
+            interpolation=cv2.INTER_AREA,
+        )
+        small_b = cv2.resize(
+            grays[index + 1],
+            (160, 90),
+            interpolation=cv2.INTER_AREA,
+        )
+        cuts.append(
+            float(np.mean(cv2.absdiff(small_a, small_b)))
+            >= 35.0
+        )
+        forward.append(
+            farneback(scaled[index + 1], scaled[index])
+        )
+        backward.append(
+            farneback(scaled[index], scaled[index + 1])
+        )
+
+    return forward, backward, cuts
+
+
+def warp_mask(
+    mask: np.ndarray,
+    flow: np.ndarray,
+) -> np.ndarray:
+    full_height, full_width = mask.shape
+    flow_height, flow_width = flow.shape[:2]
+    working = (
+        cv2.resize(
+            mask.astype(np.uint8),
+            (flow_width, flow_height),
+            interpolation=cv2.INTER_NEAREST,
+        )
+        if (flow_width, flow_height)
+        != (full_width, full_height)
+        else mask.astype(np.uint8)
+    )
+    grid_x, grid_y = np.meshgrid(
+        np.arange(flow_width, dtype=np.float32),
+        np.arange(flow_height, dtype=np.float32),
+    )
+    warped = cv2.remap(
+        working,
+        grid_x + flow[..., 0],
+        grid_y + flow[..., 1],
+        cv2.INTER_NEAREST,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=0,
+    )
+    warped = cv2.morphologyEx(
+        warped,
+        cv2.MORPH_CLOSE,
+        cv2.getStructuringElement(
+            cv2.MORPH_ELLIPSE,
+            (5, 5),
+        ),
+    )
+    if (flow_width, flow_height) != (full_width, full_height):
+        warped = cv2.resize(
+            warped,
+            (full_width, full_height),
+            interpolation=cv2.INTER_NEAREST,
+        )
+    return warped > 0
+
+
 def create_scene_frames(
     source_video: Path,
     tracks: list[SceneTrack],
@@ -538,6 +770,7 @@ def create_scene_frames(
     safety_dilation: int,
     feather_pixels: int,
     blur_kernel: int,
+    flow_scale: float,
 ) -> tuple[
     float,
     int,
@@ -546,288 +779,242 @@ def create_scene_frames(
 ]:
     if not source_video.is_file():
         raise FileNotFoundError(
-            f"Source video not found: "
-            f"{source_video}"
+            f"Source video not found: {source_video}"
         )
-
     if not torch.cuda.is_available():
         raise RuntimeError(
-            "CUDA is required for "
-            "the multi-track preview."
+            "CUDA is required for the multi-track preview."
         )
 
-    capture = cv2.VideoCapture(
-        str(source_video)
-    )
-
+    capture = cv2.VideoCapture(str(source_video))
     if not capture.isOpened():
         raise RuntimeError(
-            f"Could not open source video: "
-            f"{source_video}"
+            f"Could not open source video: {source_video}"
         )
 
-    fps = capture.get(
-        cv2.CAP_PROP_FPS
-    )
-
+    fps = capture.get(cv2.CAP_PROP_FPS)
     if not fps or fps <= 0:
         capture.release()
-        raise RuntimeError(
-            "Could not determine video FPS."
-        )
+        raise RuntimeError("Could not determine video FPS.")
 
-    width = int(
-        capture.get(
-            cv2.CAP_PROP_FRAME_WIDTH
-        )
-    )
-
-    height = int(
-        capture.get(
-            cv2.CAP_PROP_FRAME_HEIGHT
-        )
-    )
-
-    start_frame = max(
-        0,
-        int(round(
-            scene_start * fps
-        )),
-    )
-
+    width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH))
+    height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    start_frame = max(0, int(round(scene_start * fps)))
     end_frame = max(
         start_frame + 1,
-        int(round(
-            scene_end * fps
-        )),
+        int(round(scene_end * fps)),
     )
+    capture.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
 
-    capture.set(
-        cv2.CAP_PROP_POS_FRAMES,
-        start_frame,
-    )
+    frames: list[np.ndarray] = []
+    for _ in range(start_frame, end_frame + 1):
+        success, frame = capture.read()
+        if not success:
+            break
+        frames.append(frame)
+    capture.release()
 
-    output_path.parent.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
-
-    writer = cv2.VideoWriter(
-        str(output_path),
-        cv2.VideoWriter_fourcc(
-            *"MJPG"
-        ),
-        fps,
-        (
-            width,
-            height,
-        ),
-    )
-
-    if not writer.isOpened():
-        capture.release()
-
-        raise RuntimeError(
-            f"Could not create "
-            f"{output_path}"
-        )
+    if not frames:
+        raise RuntimeError("No scene frames were decoded.")
 
     print(
         f"Loading {model_name} on "
         f"{torch.cuda.get_device_name(0)}..."
     )
+    model = SAM(model_name)
 
-    model = SAM(
-        model_name
+    exact_masks: dict[int, list[np.ndarray]] = {}
+    seed_failures = 0
+
+    for track in tracks:
+        for keyframe in track.spatial_keyframes:
+            local_index = int(round(
+                keyframe.clip_seconds * fps
+            )) - start_frame
+            if not 0 <= local_index < len(frames):
+                continue
+
+            for raw_box in keyframe.boxes:
+                box = clamp_box(raw_box, width, height)
+                prompt = clamp_box(
+                    shrink_box(box, prompt_shrink),
+                    width,
+                    height,
+                )
+                try:
+                    mask = run_sam_mask(
+                        model=model,
+                        frame=frames[local_index],
+                        box=prompt,
+                    )
+                    if not validate_mask(mask, prompt):
+                        raise ValueError(
+                            "SAM mask failed geometry validation."
+                        )
+                except Exception:
+                    seed_failures += 1
+                    expanded = clamp_box(
+                        [
+                            box[0] - 12,
+                            box[1] - 12,
+                            box[2] + 12,
+                            box[3] + 12,
+                        ],
+                        width,
+                        height,
+                    )
+                    mask = box_mask(height, width, expanded)
+
+                exact_masks.setdefault(local_index, []).append(mask)
+
+    print(
+        f"SAM keyframes: {sum(len(v) for v in exact_masks.values())} "
+        f"masks across {len(exact_masks)} frames "
+        f"({seed_failures} fallbacks)"
+    )
+    print(
+        f"Precomputing bidirectional optical flow at "
+        f"{flow_scale:.3f} scale..."
+    )
+    forward, backward, cuts = precompute_flows(
+        frames,
+        flow_scale,
     )
 
-    track_stats: dict[
-        int,
-        dict[str, int],
-    ] = {
-        track.track_id: {
-            "frames_active": 0,
-            "sam_frames": 0,
-            "fallback_frames": 0,
-        }
-        for track in tracks
-    }
+    total = len(frames)
+    forward_masks: list[np.ndarray | None] = [None] * total
+    current_mask: np.ndarray | None = None
 
-    frames_written = 0
+    for index in range(total):
+        seeds = exact_masks.get(index, [])
+        if seeds:
+            current_mask = np.zeros(
+                (height, width),
+                dtype=np.bool_,
+            )
+            for seed in seeds:
+                current_mask |= seed
+            forward_masks[index] = current_mask.copy()
+        elif (
+            current_mask is not None
+            and index > 0
+            and not cuts[index - 1]
+        ):
+            current_mask = warp_mask(
+                current_mask,
+                forward[index - 1],
+            )
+            if np.count_nonzero(current_mask) >= 100:
+                forward_masks[index] = current_mask.copy()
+            else:
+                current_mask = None
+        else:
+            current_mask = None
+
+    backward_masks: list[np.ndarray | None] = [None] * total
+    current_mask = None
+
+    for index in range(total - 1, -1, -1):
+        seeds = exact_masks.get(index, [])
+        if seeds:
+            current_mask = np.zeros(
+                (height, width),
+                dtype=np.bool_,
+            )
+            for seed in seeds:
+                current_mask |= seed
+            backward_masks[index] = current_mask.copy()
+        elif (
+            current_mask is not None
+            and index < total - 1
+            and not cuts[index]
+        ):
+            current_mask = warp_mask(
+                current_mask,
+                backward[index],
+            )
+            if np.count_nonzero(current_mask) >= 100:
+                backward_masks[index] = current_mask.copy()
+            else:
+                current_mask = None
+        else:
+            current_mask = None
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    writer = cv2.VideoWriter(
+        str(output_path),
+        cv2.VideoWriter_fourcc(*"MJPG"),
+        fps,
+        (width, height),
+    )
+    if not writer.isOpened():
+        raise RuntimeError(f"Could not create {output_path}")
+
     frames_blurred = 0
-    current_frame = start_frame
+    active_counts = {track.track_id: 0 for track in tracks}
+    propagated_counts = {track.track_id: 0 for track in tracks}
 
     try:
-        while current_frame <= end_frame:
-            success, frame = (
-                capture.read()
-            )
-
-            if not success:
-                break
-
-            clip_seconds = (
-                current_frame / fps
-            )
-
-            current_tracks = (
-                active_tracks(
-                    tracks,
-                    clip_seconds,
-                )
-            )
-
+        for index, frame in enumerate(frames):
+            absolute_frame = start_frame + index
+            clip_seconds = absolute_frame / fps
+            current_tracks = active_tracks(tracks, clip_seconds)
             output_frame = frame
 
             if current_tracks:
-                combined_mask = np.zeros(
-                    (
-                        height,
-                        width,
-                    ),
+                combined = np.zeros(
+                    (height, width),
                     dtype=np.bool_,
                 )
+                for mask in (
+                    forward_masks[index],
+                    backward_masks[index],
+                ):
+                    if mask is not None:
+                        combined |= mask
 
-                for track in current_tracks:
-                    track_stats[
-                        track.track_id
-                    ][
-                        "frames_active"
-                    ] += 1
-
-                    interpolated = (
-                        interpolate_box(
-                            track,
-                            clip_seconds,
-                        )
-                    )
-
-                    interpolated = clamp_box(
-                        interpolated,
-                        width,
-                        height,
-                    )
-
-                    prompt_box = clamp_box(
-                        shrink_box(
-                            interpolated,
-                            prompt_shrink,
-                        ),
-                        width,
-                        height,
-                    )
-
-                    try:
-                        mask = run_sam_mask(
-                            model=model,
-                            frame=frame,
-                            box=prompt_box,
-                        )
-
-                        if not validate_mask(
-                            mask,
-                            prompt_box,
-                        ):
-                            raise ValueError(
-                                "SAM mask failed "
-                                "geometry validation."
-                            )
-
-                        track_stats[
-                            track.track_id
-                        ][
-                            "sam_frames"
-                        ] += 1
-
-                    except Exception:
-                        mask = box_mask(
-                            height,
-                            width,
-                            interpolated,
-                        )
-
-                        track_stats[
-                            track.track_id
-                        ][
-                            "fallback_frames"
-                        ] += 1
-
-                    mask = dilate_mask(
-                        mask,
+                if np.count_nonzero(combined) >= 100:
+                    combined = dilate_mask(
+                        combined,
                         safety_dilation,
                     )
-
-                    combined_mask = (
-                        combined_mask
-                        | mask
-                    )
-
-                output_frame = (
-                    apply_combined_blur(
+                    output_frame = apply_combined_blur(
                         frame=frame,
-                        mask=combined_mask,
-                        blur_kernel=(
-                            blur_kernel
-                        ),
-                        feather_pixels=(
-                            feather_pixels
-                        ),
+                        mask=combined,
+                        blur_kernel=blur_kernel,
+                        feather_pixels=feather_pixels,
                     )
-                )
+                    frames_blurred += 1
 
-                frames_blurred += 1
+                for track in current_tracks:
+                    active_counts[track.track_id] += 1
+                    if np.count_nonzero(combined) >= 100:
+                        propagated_counts[track.track_id] += 1
 
-            writer.write(
-                output_frame
-            )
-
-            frames_written += 1
-            current_frame += 1
-
-            if (
-                frames_written % 50
-                == 0
-            ):
+            writer.write(output_frame)
+            if (index + 1) % 50 == 0:
                 print(
-                    f"Rendered "
-                    f"{frames_written} frames...",
+                    f"Rendered {index + 1} frames...",
                     flush=True,
                 )
-
     finally:
         writer.release()
-        capture.release()
 
     metrics = [
         TrackMetric(
             track_id=track.track_id,
             class_name=track.class_name,
-            frames_active=track_stats[
-                track.track_id
-            ][
-                "frames_active"
-            ],
-            sam_frames=track_stats[
-                track.track_id
-            ][
-                "sam_frames"
-            ],
-            fallback_frames=track_stats[
-                track.track_id
-            ][
-                "fallback_frames"
-            ],
+            frames_active=active_counts[track.track_id],
+            sam_frames=propagated_counts[track.track_id],
+            fallback_frames=(
+                active_counts[track.track_id]
+                - propagated_counts[track.track_id]
+            ),
         )
         for track in tracks
     ]
 
-    return (
-        fps,
-        frames_written,
-        frames_blurred,
-        metrics,
-    )
-
+    return fps, total, frames_blurred, metrics
 
 def run_command(
     command: list[str],
@@ -1060,6 +1247,18 @@ def main() -> None:
     )
 
     parser.add_argument(
+        "--source-tracks",
+        type=Path,
+        default=Path(
+            "track-consolidation-results.json"
+        ),
+        help=(
+            "Original consolidated tracks used to "
+            "preserve constituent spatial geometry."
+        ),
+    )
+
+    parser.add_argument(
         "--movie-offset",
         type=float,
         default=170.0,
@@ -1129,6 +1328,16 @@ def main() -> None:
     )
 
     parser.add_argument(
+        "--flow-scale",
+        type=float,
+        default=0.375,
+        help=(
+            "Optical-flow resolution scale between "
+            "0.25 and 1.0."
+        ),
+    )
+
+    parser.add_argument(
         "--output",
         type=Path,
         default=Path(
@@ -1184,8 +1393,13 @@ def main() -> None:
         args.tracks
     )
 
+    source_track_report = load_json(
+        args.source_tracks
+    )
+
     tracks = load_scene_tracks(
         report=source_report,
+        source_track_report=source_track_report,
         movie_offset_seconds=args.movie_offset,
         include_review=args.include_review,
     )
@@ -1295,6 +1509,7 @@ def main() -> None:
             safety_dilation=args.safety_dilation,
             feather_pixels=args.feather_pixels,
             blur_kernel=args.blur_kernel,
+            flow_scale=args.flow_scale,
         )
 
         print()
