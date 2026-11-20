@@ -224,6 +224,57 @@ def box_iou(first: list[int], second: list[int]) -> float:
     return inter / union if union else 0.0
 
 
+def box_size_similarity(first: list[int], second: list[int]) -> float:
+    first_width = max(1, first[2] - first[0])
+    first_height = max(1, first[3] - first[1])
+    second_width = max(1, second[2] - second[0])
+    second_height = max(1, second[3] - second[1])
+    width_ratio = min(first_width, second_width) / max(first_width, second_width)
+    height_ratio = min(first_height, second_height) / max(first_height, second_height)
+    return min(width_ratio, height_ratio)
+
+
+def consolidate_same_frame_nipples(
+    detections: list[Detection],
+    maximum_center_distance: float = 60.0,
+    minimum_size_similarity: float = 0.70,
+) -> tuple[list[Detection], int]:
+    by_frame: dict[int, list[Detection]] = {}
+    passthrough: list[Detection] = []
+    for detection in detections:
+        if detection.class_name == "NIPPLE_EXPOSED":
+            by_frame.setdefault(detection.frame_number, []).append(detection)
+        else:
+            passthrough.append(detection)
+
+    consolidated: list[Detection] = []
+    removed = 0
+    for frame_number in sorted(by_frame):
+        frame_detections = sorted(
+            by_frame[frame_number],
+            key=lambda item: item.confidence,
+            reverse=True,
+        )
+        representatives: list[Detection] = []
+        for detection in frame_detections:
+            duplicate = any(
+                box_center_distance(detection.box, representative.box)
+                <= maximum_center_distance
+                and box_size_similarity(detection.box, representative.box)
+                >= minimum_size_similarity
+                for representative in representatives
+            )
+            if duplicate:
+                removed += 1
+            else:
+                representatives.append(detection)
+        consolidated.extend(representatives)
+
+    result = passthrough + consolidated
+    result.sort(key=lambda item: (item.frame_number, -item.confidence))
+    return result, removed
+
+
 def load_detections(report: dict[str, Any], start_frame: int, end_frame: int, confidence: float) -> list[Detection]:
     raw = []
     for item in report.get("detections", []):
@@ -515,6 +566,40 @@ def build_spatial_tracks(
     return tracks
 
 
+def mask_geometry(mask: np.ndarray) -> tuple[float, float, int]:
+    ys, xs = np.nonzero(mask)
+    if len(xs) == 0:
+        return 0.0, 0.0, 0
+    return float(xs.mean()), float(ys.mean()), int(len(xs))
+
+
+def mask_iou(first: np.ndarray, second: np.ndarray) -> float:
+    intersection = int(np.count_nonzero(first & second))
+    union = int(np.count_nonzero(first | second))
+    return intersection / union if union else 0.0
+
+
+def mask_transition_valid(
+    previous: np.ndarray,
+    candidate: np.ndarray,
+    maximum_centroid_jump: float = 45.0,
+    minimum_area_ratio: float = 0.55,
+    maximum_area_ratio: float = 1.80,
+) -> bool:
+    previous_x, previous_y, previous_area = mask_geometry(previous)
+    candidate_x, candidate_y, candidate_area = mask_geometry(candidate)
+    if previous_area < 100 or candidate_area < 100:
+        return False
+    dx = candidate_x - previous_x
+    dy = candidate_y - previous_y
+    distance = (dx * dx + dy * dy) ** 0.5
+    area_ratio = candidate_area / previous_area
+    return (
+        distance <= maximum_centroid_jump
+        and minimum_area_ratio <= area_ratio <= maximum_area_ratio
+    )
+
+
 def propagate_track_masks(
     track: list[Keyframe],
     total: int,
@@ -534,7 +619,19 @@ def propagate_track_masks(
     for index in range(total):
         seed = exact.get(index)
         if seed is not None:
-            current_mask = seed.copy()
+            selected_seed = seed.copy()
+            if (
+                current_mask is not None
+                and index > 0
+                and not cuts[index - 1]
+            ):
+                predicted = warp(current_mask, forward[index - 1])
+                if (
+                    mask_transition_valid(current_mask, predicted)
+                    and mask_iou(predicted, selected_seed) < 0.15
+                ):
+                    selected_seed = predicted
+            current_mask = selected_seed
             last_seed = index
             forward_masks[index] = current_mask.copy()
             continue
@@ -544,8 +641,10 @@ def propagate_track_masks(
             and index > 0
             and not cuts[index - 1]
         ):
-            current_mask = warp(current_mask, forward[index - 1])
-            if np.count_nonzero(current_mask) >= 100:
+            previous_mask = current_mask
+            candidate_mask = warp(previous_mask, forward[index - 1])
+            if mask_transition_valid(previous_mask, candidate_mask):
+                current_mask = candidate_mask
                 forward_masks[index] = current_mask.copy()
             else:
                 current_mask = None
@@ -559,7 +658,19 @@ def propagate_track_masks(
     for index in range(total - 1, -1, -1):
         seed = exact.get(index)
         if seed is not None:
-            current_mask = seed.copy()
+            selected_seed = seed.copy()
+            if (
+                current_mask is not None
+                and index < total - 1
+                and not cuts[index]
+            ):
+                predicted = warp(current_mask, backward[index])
+                if (
+                    mask_transition_valid(current_mask, predicted)
+                    and mask_iou(predicted, selected_seed) < 0.15
+                ):
+                    selected_seed = predicted
+            current_mask = selected_seed
             next_seed = index
             backward_masks[index] = current_mask.copy()
             continue
@@ -569,8 +680,10 @@ def propagate_track_masks(
             and index < total - 1
             and not cuts[index]
         ):
-            current_mask = warp(current_mask, backward[index])
-            if np.count_nonzero(current_mask) >= 100:
+            previous_mask = current_mask
+            candidate_mask = warp(previous_mask, backward[index])
+            if mask_transition_valid(previous_mask, candidate_mask):
+                current_mask = candidate_mask
                 backward_masks[index] = current_mask.copy()
             else:
                 current_mask = None
@@ -626,11 +739,8 @@ def render(
     propagated_tracks = []
     for track in spatial_tracks:
         track_max_distance = max_distance
-        if track and track[0].class_name == "NIPPLE_EXPOSED":
-            track_max_distance = max(
-                max_distance,
-                round(2.25 * fps),
-            )
+        # Controlled short-propagation experiment: every anatomy class,
+        # including nipples, uses the CLI maximum flow distance.
         propagated_tracks.append(
             propagate_track_masks(
                 track=track,
@@ -782,7 +892,7 @@ def main() -> None:
     )
     parser.add_argument("--model", default="sam2.1_t.pt")
     parser.add_argument("--minimum-keyframe-confidence", type=float, default=0.12)
-    parser.add_argument("--keyframe-min-gap", type=int, default=2)
+    parser.add_argument("--keyframe-min-gap", type=int, default=6)
     parser.add_argument("--keyframe-movement-pixels", type=float, default=48.0)
     parser.add_argument("--keyframe-confidence-gain", type=float, default=0.08)
     parser.add_argument("--keyframe-match-iou", type=float, default=0.20)
@@ -790,10 +900,10 @@ def main() -> None:
     parser.add_argument(
         "--max-flow-seconds",
         type=float,
-        default=2.0,
+        default=0.5,
         help=(
             "Maximum propagation distance from an exact SAM keyframe. "
-            "The clustered profile defaults to 2.0 seconds."
+            "Short-propagation test profile defaults to 0.5 seconds."
         ),
     )
     parser.add_argument("--flow-scale", type=float, default=0.333)
@@ -841,6 +951,10 @@ def main() -> None:
     )
     raw_detections.extend(manual_overrides)
     raw_detections.sort(key=lambda item: (item.frame_number, -item.confidence))
+    raw_detection_count_before_consolidation = len(raw_detections)
+    raw_detections, same_frame_nipple_duplicates_removed = (
+        consolidate_same_frame_nipples(raw_detections)
+    )
 
     detections = thin_detections(
         raw_detections,
@@ -850,7 +964,7 @@ def main() -> None:
         args.keyframe_match_iou,
     )
 
-    print("EraX production GPU renderer - thinned keyframe prototype")
+    print("EraX production GPU renderer - flow050 + anchor stabilization")
     print("=" * 78)
     print(
         f"Frames: {len(frames)} | Source FPS: {fps:.2f} | "
@@ -888,6 +1002,15 @@ def main() -> None:
             "BUTTOCKS_EXPOSED",
         ],
         "temporal_smoothing_frames": 0,
+        "same_frame_nipple_consolidation": {
+            "enabled": True,
+            "input_detections": raw_detection_count_before_consolidation,
+            "duplicates_removed": same_frame_nipple_duplicates_removed,
+            "minimum_iou": None,
+            "maximum_center_distance_pixels": 60.0,
+            "minimum_size_similarity": 0.70,
+            "representative": "highest_confidence",
+        },
         "keyframe_thinning": {
             "raw_detections": len(raw_detections),
             "retained_detections": len(detections),
@@ -908,13 +1031,27 @@ def main() -> None:
             "minimum_confidence": 0.18,
             "scene_evidence_frame_radius": 12,
             "minimum_scene_evidence_confidence": 0.12,
-            "maximum_flow_seconds": 2.25,
+            "maximum_flow_seconds": args.max_flow_seconds,
         },
         "spatial_track_maximum_frame_gap": 12,
         "spatial_track_minimum_iou": 0.10,
         "spatial_track_maximum_center_distance": 220.0,
         "broad_torso_failsafe_enabled": args.late_failsafe_start >= 0.0,
         "maximum_flow_seconds": args.max_flow_seconds,
+        "short_propagation_test_profile": True,
+        "exact_anchor_stabilization": {
+            "enabled": True,
+            "minimum_predicted_vs_sam_iou": 0.15,
+            "disagreement_action": "keep_flow_prediction",
+            "default_anchor_gap_frames": args.keyframe_min_gap,
+        },
+        "mask_transition_stabilization": {
+            "enabled": True,
+            "maximum_centroid_jump_pixels": 45.0,
+            "minimum_area_ratio": 0.55,
+            "maximum_area_ratio": 1.80,
+            "extends_mask_lifetime": False,
+        },
         "supplemental_detectors": [],
         "manual_overrides": {
             "path": str(args.manual_overrides) if args.manual_overrides else None,
