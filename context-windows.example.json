@@ -1,0 +1,9 @@
+{
+  "windows": [
+    {
+      "start_seconds": 10.0,
+      "end_seconds": 20.0,
+      "reliability": 1.0
+    }
+  ]
+}
