@@ -1,5 +1,6 @@
 param(
-    [switch]$Status
+    [switch]$Status,
+    [switch]$LibraryStatus
 )
 
 $ErrorActionPreference = "Stop"
@@ -8,6 +9,59 @@ $ProjectRoot = "E:\movie-content-filter"
 $MovieRoot = "D:\Movies"
 $QuarantineRoot = "D:\_DuplicateSourceQuarantine"
 $Python = Join-Path $ProjectRoot ".venv\Scripts\python.exe"
+$extensions = ".mkv",".mp4",".avi",".mov",".m4v",".webm"
+
+function Get-MovieFiles {
+    @(
+        Get-ChildItem $MovieRoot -Recurse -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Extension.ToLowerInvariant() -in $extensions }
+    )
+}
+
+if ($LibraryStatus) {
+    Write-Host ""
+    Write-Host "Movie Library Status" -ForegroundColor Cyan
+    Write-Host "====================" -ForegroundColor Cyan
+
+    $movies = Get-MovieFiles
+    $bytes = ($movies | Measure-Object Length -Sum).Sum
+    $censored = @($movies | Where-Object { $_.Name -match '(?i)censored' })
+    $drive = Get-PSDrive D
+
+    Write-Host "`nLibrary"
+    Write-Host "  Root:              $MovieRoot"
+    Write-Host "  Video files:       $($movies.Count)"
+    Write-Host "  Library size GB:   $([math]::Round($bytes / 1GB,2))"
+    Write-Host "  Censored filenames:$($censored.Count)"
+    Write-Host "  D: free GB:        $([math]::Round($drive.Free / 1GB,2))"
+
+    Write-Host "`n10 Largest Video Files"
+
+    $movies |
+        Sort-Object Length -Descending |
+        Select-Object -First 10 `
+            @{N="SizeGB";E={[math]::Round($_.Length / 1GB,2)}},
+            Name,
+            DirectoryName |
+        Format-Table -Wrap
+
+    Write-Host "`nQuarantine"
+
+    if (Test-Path $QuarantineRoot) {
+        $q = @(Get-ChildItem $QuarantineRoot -File -ErrorAction SilentlyContinue)
+        $qBytes = ($q | Measure-Object Length -Sum).Sum
+
+        Write-Host "  Files:             $($q.Count)"
+        Write-Host "  Size GB:           $([math]::Round($qBytes / 1GB,2))"
+    }
+    else {
+        Write-Host "  Not present"
+    }
+
+    Write-Host ""
+    Write-Host "Library status complete." -ForegroundColor Green
+    exit 0
+}
 
 Write-Host ""
 Write-Host "Movie Content Filter - System Status" -ForegroundColor Cyan
@@ -21,12 +75,7 @@ Write-Host "`nMovie Library"
 Write-Host "  Root:        $MovieRoot"
 Write-Host "  Exists:      $(Test-Path $MovieRoot)"
 
-$extensions = ".mkv",".mp4",".avi",".mov",".m4v",".webm"
-
-$movies = @(
-    Get-ChildItem $MovieRoot -Recurse -File -ErrorAction SilentlyContinue |
-    Where-Object { $_.Extension.ToLowerInvariant() -in $extensions }
-)
+$movies = Get-MovieFiles
 
 Write-Host "  Video files: $($movies.Count)"
 
@@ -41,6 +90,7 @@ if (Test-Path $Python) {
 Write-Host "`nFFmpeg"
 $ffmpeg = Get-Command ffmpeg -ErrorAction SilentlyContinue
 $ffprobe = Get-Command ffprobe -ErrorAction SilentlyContinue
+
 Write-Host "  ffmpeg:      $([bool]$ffmpeg)"
 Write-Host "  ffprobe:     $([bool]$ffprobe)"
 
@@ -49,7 +99,8 @@ $nvidia = Get-Command nvidia-smi -ErrorAction SilentlyContinue
 
 if ($nvidia) {
     nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader
-} else {
+}
+else {
     Write-Host "  nvidia-smi not found" -ForegroundColor Yellow
 }
 
@@ -65,7 +116,8 @@ if (Test-Path $QuarantineRoot) {
 
     Write-Host "  Files:       $($q.Count)"
     Write-Host "  Size GB:     $([math]::Round($qBytes / 1GB,2))"
-} else {
+}
+else {
     Write-Host "  Not present"
 }
 
