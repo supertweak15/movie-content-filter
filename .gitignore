@@ -102,3 +102,8 @@ src/movie_content_filter/rendering/optimized_all_anatomy_renderer_gpu_smoothed.p
 
 # Abandoned local review UI prototype
 src/movie_content_filter/review_app/
+
+# Additional local detector experiments
+src/movie_content_filter/detection/erax_progressive_scanner.py
+src/movie_content_filter/detection/nudenet_dense_scanner.py
+src/movie_content_filter/detection/nudenet_target_probe.py
