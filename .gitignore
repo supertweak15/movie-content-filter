@@ -79,3 +79,26 @@ erax-lowlight-results*.json
 
 # Local low-light track results
 lowlight-track-results*.json
+
+# Local development experiments and backups
+manual_override_picker.py
+movie_candidate_scanner.py
+movie_processing_orchestrator.py
+optimized_dense_nipple_renderer*.py
+
+src/movie_content_filter/detection/*_backup.py
+src/movie_content_filter/movie_processing_orchestrator_*backup.py
+src/movie_content_filter/movie_processing_orchestrator_subwindows.py
+
+src/movie_content_filter/rendering/*_backup.py
+src/movie_content_filter/rendering/*.before-*
+src/movie_content_filter/rendering/*.pre-*
+src/movie_content_filter/rendering/erax_context_failsafe_renderer.py
+src/movie_content_filter/rendering/erax_production_renderer_flow*.py
+src/movie_content_filter/rendering/erax_production_renderer_thinned.py
+src/movie_content_filter/rendering/lowlight_scene_blur_preview*.py
+src/movie_content_filter/rendering/dense_nipple_bidirectional_renderer.py
+src/movie_content_filter/rendering/optimized_all_anatomy_renderer_gpu_smoothed.py
+
+# Abandoned local review UI prototype
+src/movie_content_filter/review_app/
