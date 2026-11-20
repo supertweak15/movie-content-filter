@@ -49,6 +49,31 @@ def load_json(path: Path) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def load_manual_overrides(
+    path: Path | None,
+    fps: float,
+    start_frame: int,
+    end_frame: int,
+) -> list[Detection]:
+    if path is None:
+        return []
+    payload = load_json(path)
+    detections: list[Detection] = []
+    for item in payload.get("overrides", []):
+        frame = round(float(item["clip_seconds"]) * fps)
+        if not start_frame <= frame <= end_frame:
+            continue
+        detections.append(
+            Detection(
+                frame_number=frame,
+                confidence=1.0,
+                box=[int(value) for value in item["box"]],
+                class_name=str(item.get("class_name", "NIPPLE_EXPOSED")),
+            )
+        )
+    return detections
+
+
 def elapsed_text(seconds: float) -> str:
     seconds = max(0, round(seconds))
     return f"{seconds // 60:02d}:{seconds % 60:02d}"
@@ -215,7 +240,49 @@ def load_detections(report: dict[str, Any], start_frame: int, end_frame: int, co
         conf = float(item.get("confidence", 0.0))
         if start_frame <= frame <= end_frame and conf >= confidence:
             raw.append(Detection(frame, conf, [int(v) for v in item["box"]], class_name))
+    scene_evidence_frames = [
+        int(item["frame_number"])
+        for item in report.get("detections", [])
+        if item.get("normalized_class") == "SEXUAL_ACTIVITY_EVIDENCE"
+        and float(item.get("confidence", 0.0)) >= 0.12
+    ]
+    recovered_nipple_frames = {
+        detection.frame_number
+        for detection in raw
+        if detection.class_name == "NIPPLE_EXPOSED"
+        and detection.confidence >= 0.18
+        and any(
+            abs(frame - detection.frame_number) <= 12
+            for frame in scene_evidence_frames
+        )
+    }
+
     raw.sort(key=lambda d: (d.frame_number, -d.confidence))
+
+    strong_confidence = max(confidence, 0.25)
+    support_frame_gap = 12
+    support_iou = 0.10
+    filtered: list[Detection] = []
+
+    for detection in raw:
+        if (
+            detection.confidence >= strong_confidence
+            or detection.frame_number in recovered_nipple_frames
+        ):
+            filtered.append(detection)
+            continue
+
+        supported = any(
+            other is not detection
+            and other.class_name == detection.class_name
+            and abs(other.frame_number - detection.frame_number) <= support_frame_gap
+            and box_iou(other.box, detection.box) >= support_iou
+            for other in raw
+        )
+        if supported:
+            filtered.append(detection)
+
+    raw = filtered
     kept: list[Detection] = []
     for detection in raw:
         same_frame = [
@@ -412,6 +479,121 @@ def torso_mask(height: int, width: int) -> np.ndarray:
     return box_mask(height, width, [width // 5, height // 4, width * 4 // 5, height * 4 // 5])
 
 
+def build_spatial_tracks(
+    keyframes: list[Keyframe],
+    maximum_frame_gap: int = 12,
+    minimum_iou: float = 0.10,
+    maximum_center_distance: float = 220.0,
+) -> list[list[Keyframe]]:
+    tracks: list[list[Keyframe]] = []
+
+    for keyframe in sorted(keyframes, key=lambda item: item.local_index):
+        candidates: list[tuple[float, float, list[Keyframe]]] = []
+
+        for track in tracks:
+            previous = track[-1]
+            frame_gap = keyframe.local_index - previous.local_index
+            if frame_gap < 0 or frame_gap > maximum_frame_gap:
+                continue
+            if previous.class_name != keyframe.class_name:
+                continue
+
+            overlap = box_iou(previous.box, keyframe.box)
+            distance = box_center_distance(previous.box, keyframe.box)
+            if overlap >= minimum_iou or distance <= maximum_center_distance:
+                candidates.append((overlap, -distance, track))
+
+        if candidates:
+            _, _, best_track = max(
+                candidates,
+                key=lambda item: (item[0], item[1]),
+            )
+            best_track.append(keyframe)
+        else:
+            tracks.append([keyframe])
+
+    return tracks
+
+
+def propagate_track_masks(
+    track: list[Keyframe],
+    total: int,
+    forward: list[np.ndarray],
+    backward: list[np.ndarray],
+    cuts: list[bool],
+    height: int,
+    width: int,
+    max_distance: int,
+) -> list[np.ndarray | None]:
+    exact = {keyframe.local_index: keyframe.mask for keyframe in track}
+
+    forward_masks: list[np.ndarray | None] = [None] * total
+    current_mask: np.ndarray | None = None
+    last_seed = -10**9
+
+    for index in range(total):
+        seed = exact.get(index)
+        if seed is not None:
+            current_mask = seed.copy()
+            last_seed = index
+            forward_masks[index] = current_mask.copy()
+            continue
+        if (
+            current_mask is not None
+            and index - last_seed <= max_distance
+            and index > 0
+            and not cuts[index - 1]
+        ):
+            current_mask = warp(current_mask, forward[index - 1])
+            if np.count_nonzero(current_mask) >= 100:
+                forward_masks[index] = current_mask.copy()
+            else:
+                current_mask = None
+        else:
+            current_mask = None
+
+    backward_masks: list[np.ndarray | None] = [None] * total
+    current_mask = None
+    next_seed = 10**9
+
+    for index in range(total - 1, -1, -1):
+        seed = exact.get(index)
+        if seed is not None:
+            current_mask = seed.copy()
+            next_seed = index
+            backward_masks[index] = current_mask.copy()
+            continue
+        if (
+            current_mask is not None
+            and next_seed - index <= max_distance
+            and index < total - 1
+            and not cuts[index]
+        ):
+            current_mask = warp(current_mask, backward[index])
+            if np.count_nonzero(current_mask) >= 100:
+                backward_masks[index] = current_mask.copy()
+            else:
+                current_mask = None
+        else:
+            current_mask = None
+
+    result: list[np.ndarray | None] = [None] * total
+    for index in range(total):
+        masks = [
+            mask
+            for mask in (forward_masks[index], backward_masks[index])
+            if mask is not None
+        ]
+        if not masks:
+            continue
+        combined = np.zeros((height, width), dtype=np.bool_)
+        for mask in masks:
+            combined |= mask
+        result[index] = combined
+
+    return result
+
+
 def render(
     frames: list[np.ndarray],
     fps: float,
@@ -440,100 +622,65 @@ def render(
     started = time.perf_counter()
     blurred = forward_uses = backward_uses = failsafe = 0
 
-    exact_by_frame: dict[int, list[Keyframe]] = {}
-    for keyframe in keyframes:
-        exact_by_frame.setdefault(keyframe.local_index, []).append(keyframe)
+    spatial_tracks = build_spatial_tracks(keyframes)
+    propagated_tracks = []
+    for track in spatial_tracks:
+        track_max_distance = max_distance
+        if track and track[0].class_name == "NIPPLE_EXPOSED":
+            track_max_distance = max(
+                max_distance,
+                round(2.25 * fps),
+            )
+        propagated_tracks.append(
+            propagate_track_masks(
+                track=track,
+                total=total,
+                forward=forward,
+                backward=backward,
+                cuts=cuts,
+                height=height,
+                width=width,
+                max_distance=track_max_distance,
+            )
+        )
 
-    # Forward sweep: each propagated mask advances by exactly one cached flow.
-    forward_masks: list[np.ndarray | None] = [None] * total
-    current_mask: np.ndarray | None = None
-    last_seed = -10**9
-    for index in range(total):
-        seeds = exact_by_frame.get(index, [])
-        if seeds:
-            current_mask = np.zeros((height, width), dtype=np.bool_)
-            for seed in seeds:
-                current_mask |= seed.mask
-            last_seed = index
-            forward_masks[index] = current_mask.copy()
-            continue
-        if (
-            current_mask is not None
-            and index - last_seed <= max_distance
-            and index > 0
-            and not cuts[index - 1]
-        ):
-            current_mask = warp(current_mask, forward[index - 1])
-            if np.count_nonzero(current_mask) >= 100:
-                forward_masks[index] = current_mask.copy()
-            else:
-                current_mask = None
-        else:
-            current_mask = None
+    print(
+        f"Spatial mask tracks: {len(spatial_tracks)} "
+        f"from {len(keyframes)} retained keyframes",
+        flush=True,
+    )
 
-    # Reverse sweep: same idea, but each mask moves backward only one frame at a time.
-    backward_masks: list[np.ndarray | None] = [None] * total
-    current_mask = None
-    next_seed = 10**9
-    for index in range(total - 1, -1, -1):
-        seeds = exact_by_frame.get(index, [])
-        if seeds:
-            current_mask = np.zeros((height, width), dtype=np.bool_)
-            for seed in seeds:
-                current_mask |= seed.mask
-            next_seed = index
-            backward_masks[index] = current_mask.copy()
-            continue
-        if (
-            current_mask is not None
-            and next_seed - index <= max_distance
-            and index < total - 1
-            and not cuts[index]
-        ):
-            current_mask = warp(current_mask, backward[index])
-            if np.count_nonzero(current_mask) >= 100:
-                backward_masks[index] = current_mask.copy()
-            else:
-                current_mask = None
-        else:
-            current_mask = None
-
-    mask_history: list[np.ndarray] = []
     try:
         for index, frame in enumerate(frames):
-            masks = [keyframe.mask for keyframe in exact_by_frame.get(index, [])]
-            if not masks:
-                if forward_masks[index] is not None:
-                    masks.append(forward_masks[index])
-                    forward_uses += 1
-                if backward_masks[index] is not None:
-                    masks.append(backward_masks[index])
-                    backward_uses += 1
-            if index / fps >= failsafe_start and not masks:
+            masks = [
+                track_masks[index]
+                for track_masks in propagated_tracks
+                if track_masks[index] is not None
+            ]
+
+            if (
+                failsafe_start >= 0.0
+                and index / fps >= failsafe_start
+                and not masks
+            ):
                 masks.append(torso_mask(height, width))
                 failsafe += 1
 
             output = frame
-            if not masks:
-                mask_history.clear()
             if masks:
                 combined = np.zeros((height, width), dtype=np.bool_)
                 for mask in masks:
                     combined |= mask
-                for previous_mask in mask_history[-2:]:
-                    combined |= previous_mask
                 combined = cv2.morphologyEx(
                     combined.astype(np.uint8),
                     cv2.MORPH_CLOSE,
-                    cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)),
+                    cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)),
                 ) > 0
-                mask_history.append(combined.copy())
-                if len(mask_history) > 3:
-                    mask_history.pop(0)
                 output = gpu_blur_frame(
                     frame, combined, blur_kernel, feather, dilation, device
                 )
                 blurred += 1
+
             writer.write(output)
 
             done = index + 1
@@ -573,29 +720,48 @@ def mux(source: Path, silent: Path, output: Path, start: float, end: float) -> t
     duration = end - start
     output.parent.mkdir(parents=True, exist_ok=True)
     partial = output.with_name(output.name + ".partial.mkv")
-    partial.unlink(missing_ok=True)
     started = time.perf_counter()
     last_error: Exception | None = None
-    for attempt in range(1, 3):
-        partial.unlink(missing_ok=True)
-        try:
-            run_command([
-                ffmpeg, "-hide_banner", "-loglevel", "warning", "-y", "-i", str(silent),
-                "-ss", f"{start:.6f}", "-t", f"{duration:.6f}", "-i", str(source),
-                "-map", "0:v:0", "-map", "1:a:0?", "-c:v", "hevc_nvenc", "-preset", "p6",
-                "-cq", "20", "-pix_fmt", "yuv420p", "-af", "asetpts=PTS-STARTPTS",
-                "-c:a", "aac", "-b:a", "640k", "-shortest", str(partial),
-            ], f"NVENC output attempt {attempt}")
-            probe = validate_media(ffprobe, partial)
-            output.unlink(missing_ok=True)
-            partial.replace(output)
-            return probe, time.perf_counter() - started
-        except Exception as error:
-            last_error = error
+    with tempfile.TemporaryDirectory(prefix="clean-audio-mux-") as temporary:
+        clean_audio = Path(temporary) / "clean-audio.m4a"
+        run_command([
+            ffmpeg, "-hide_banner", "-loglevel", "warning", "-y",
+            "-i", str(source), "-t", f"{duration:.6f}",
+            "-map", "0:a:0?", "-map_metadata", "-1", "-map_chapters", "-1",
+            "-af", "asetpts=PTS-STARTPTS", "-c:a", "aac", "-b:a", "640k",
+            str(clean_audio),
+        ], "Clean audio extraction")
+        audio_probe = run_command([
+            ffprobe, "-v", "error", "-print_format", "json", "-show_streams",
+            "-show_format", str(clean_audio),
+        ], "clean audio ffprobe")
+        audio_payload = json.loads(audio_probe.stdout)
+        if not any(stream.get("codec_type") == "audio" for stream in audio_payload.get("streams", [])):
+            raise RuntimeError("Clean audio extraction produced no audio stream")
+        for attempt in range(1, 3):
             partial.unlink(missing_ok=True)
-            if attempt < 2:
-                print(f"Mux validation failed on attempt {attempt}; retrying once: {error}", flush=True)
-    raise RuntimeError(f"Atomic mux failed after 2 attempts: {last_error}")
+            try:
+                run_command([
+                    ffmpeg, "-hide_banner", "-loglevel", "warning", "-y",
+                    "-i", str(silent), "-i", str(clean_audio),
+                    "-map", "0:v:0", "-map", "1:a:0?",
+                    "-map_metadata", "-1", "-map_chapters", "-1",
+                    "-c:v", "hevc_nvenc", "-preset", "p6", "-cq", "20",
+                    "-pix_fmt", "yuv420p", "-c:a", "copy", "-shortest", str(partial),
+                ], f"Clean-audio NVENC output attempt {attempt}")
+                probe = validate_media(ffprobe, partial)
+                output.unlink(missing_ok=True)
+                partial.replace(output)
+                return probe, time.perf_counter() - started
+            except Exception as error:
+                last_error = error
+                partial.unlink(missing_ok=True)
+                if attempt < 2:
+                    print(
+                        f"Clean-audio mux validation failed on attempt {attempt}; "
+                        f"retrying once: {error}", flush=True,
+                    )
+    raise RuntimeError(f"Clean-audio atomic mux failed after 2 attempts: {last_error}")
 
 
 def main() -> None:
@@ -605,6 +771,15 @@ def main() -> None:
     parser.add_argument("--movie-offset", type=float, default=170.0)
     parser.add_argument("--scene-start", type=float, default=8.0)
     parser.add_argument("--scene-end", type=float, default=38.0)
+    parser.add_argument(
+        "--manual-overrides",
+        type=Path,
+        default=None,
+        help=(
+            "Optional JSON containing narrow manual spatial keyframes "
+            "for known detector blind spots."
+        ),
+    )
     parser.add_argument("--model", default="sam2.1_t.pt")
     parser.add_argument("--minimum-keyframe-confidence", type=float, default=0.12)
     parser.add_argument("--keyframe-min-gap", type=int, default=2)
@@ -612,12 +787,28 @@ def main() -> None:
     parser.add_argument("--keyframe-confidence-gain", type=float, default=0.08)
     parser.add_argument("--keyframe-match-iou", type=float, default=0.20)
     parser.add_argument("--prompt-shrink", type=float, default=0.05)
-    parser.add_argument("--max-flow-seconds", type=float, default=4.0)
+    parser.add_argument(
+        "--max-flow-seconds",
+        type=float,
+        default=2.0,
+        help=(
+            "Maximum propagation distance from an exact SAM keyframe. "
+            "The clustered profile defaults to 2.0 seconds."
+        ),
+    )
     parser.add_argument("--flow-scale", type=float, default=0.333)
     parser.add_argument("--safety-dilation", type=int, default=18)
     parser.add_argument("--blur-kernel", type=int, default=401)
     parser.add_argument("--feather", type=int, default=12)
-    parser.add_argument("--late-failsafe-start", type=float, default=24.5)
+    parser.add_argument(
+        "--late-failsafe-start",
+        type=float,
+        default=-1.0,
+        help=(
+            "Enable broad torso fallback at this scene-relative second. "
+            "Disabled by default; pass a non-negative value explicitly."
+        ),
+    )
     parser.add_argument("--output", type=Path,
                         default=Path("reports/lowlight-scene/erax-production-thinned-401-d18.mkv"))
     parser.add_argument("--report", type=Path,
@@ -642,6 +833,15 @@ def main() -> None:
         load_json(args.detections), start_frame, end_frame,
         args.minimum_keyframe_confidence,
     )
+    manual_overrides = load_manual_overrides(
+        args.manual_overrides,
+        fps,
+        start_frame,
+        end_frame,
+    )
+    raw_detections.extend(manual_overrides)
+    raw_detections.sort(key=lambda item: (item.frame_number, -item.confidence))
+
     detections = thin_detections(
         raw_detections,
         args.keyframe_min_gap,
@@ -687,7 +887,7 @@ def main() -> None:
             "ANUS_EXPOSED",
             "BUTTOCKS_EXPOSED",
         ],
-        "temporal_smoothing_frames": 3,
+        "temporal_smoothing_frames": 0,
         "keyframe_thinning": {
             "raw_detections": len(raw_detections),
             "retained_detections": len(detections),
@@ -698,7 +898,28 @@ def main() -> None:
             "match_iou": args.keyframe_match_iou,
         },
         "context_guessing": False,
+        "seed_filter": {
+            "strong_confidence": 0.25,
+            "weak_support_frame_gap": 12,
+            "weak_support_iou": 0.10,
+        },
+        "propagation_mode": "independent_spatial_tracks",
+        "nipple_scene_evidence_recovery": {
+            "minimum_confidence": 0.18,
+            "scene_evidence_frame_radius": 12,
+            "minimum_scene_evidence_confidence": 0.12,
+            "maximum_flow_seconds": 2.25,
+        },
+        "spatial_track_maximum_frame_gap": 12,
+        "spatial_track_minimum_iou": 0.10,
+        "spatial_track_maximum_center_distance": 220.0,
+        "broad_torso_failsafe_enabled": args.late_failsafe_start >= 0.0,
+        "maximum_flow_seconds": args.max_flow_seconds,
         "supplemental_detectors": [],
+        "manual_overrides": {
+            "path": str(args.manual_overrides) if args.manual_overrides else None,
+            "count": len(manual_overrides),
+        },
         "flow_scale": args.flow_scale,
         "render_device": torch.cuda.get_device_name(0),
         "peak_gpu_memory_mib": round(torch.cuda.max_memory_allocated() / 1024**2, 1),
