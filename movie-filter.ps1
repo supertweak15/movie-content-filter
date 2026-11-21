@@ -1,7 +1,8 @@
 param(
     [switch]$Status,
     [switch]$LibraryStatus,
-    [switch]$SuspiciousFiles
+    [switch]$SuspiciousFiles,
+    [switch]$QueueStatus
 )
 
 $ErrorActionPreference = "Stop"
@@ -19,6 +20,55 @@ function Get-MovieFiles {
     )
 }
 
+if ($QueueStatus) {
+    Write-Host ""
+    Write-Host "Collection Queue Status" -ForegroundColor Cyan
+    Write-Host "=======================" -ForegroundColor Cyan
+
+    $auditPath = Join-Path $ProjectRoot "reports\collection-processor-queue-audit.csv"
+
+    if (-not (Test-Path -LiteralPath $auditPath)) {
+        Write-Host ""
+        Write-Host "Queue audit not found:" -ForegroundColor Yellow
+        Write-Host "  $auditPath"
+        exit 1
+    }
+
+    $queue = @(Import-Csv -LiteralPath $auditPath)
+
+    $existing = @(
+        $queue | Where-Object { $_.Exists -eq "True" }
+    )
+
+    $missing = @(
+        $queue | Where-Object { $_.Exists -ne "True" }
+    )
+
+    $totalGB = (
+        $queue |
+        Measure-Object -Property SizeGB -Sum
+    ).Sum
+
+    Write-Host ""
+    Write-Host "Queue"
+    Write-Host "  Entries:          $($queue.Count)"
+    Write-Host "  Sources present:  $($existing.Count)"
+    Write-Host "  Sources missing:  $($missing.Count)"
+    Write-Host "  Source GB:        $([math]::Round([double]$totalGB,2))"
+
+    if ($missing.Count -gt 0) {
+        Write-Host ""
+        Write-Host "Missing Sources" -ForegroundColor Yellow
+
+        $missing |
+            Select-Object Title,Year,Path |
+            Format-Table -Wrap
+    }
+
+    Write-Host ""
+    Write-Host "Read-only queue status complete." -ForegroundColor Green
+    exit 0
+}
 if ($SuspiciousFiles) {
     Write-Host ""
     Write-Host "Suspicious Movie Files" -ForegroundColor Cyan
@@ -178,5 +228,6 @@ else {
 
 Write-Host ""
 Write-Host "Status check complete." -ForegroundColor Green
+
 
 
