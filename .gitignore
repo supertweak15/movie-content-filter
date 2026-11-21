@@ -107,3 +107,6 @@ src/movie_content_filter/review_app/
 src/movie_content_filter/detection/erax_progressive_scanner.py
 src/movie_content_filter/detection/nudenet_dense_scanner.py
 src/movie_content_filter/detection/nudenet_target_probe.py
+
+processable-movies.txt
+source-integrity-audit.csv
