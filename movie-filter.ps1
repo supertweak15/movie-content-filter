@@ -1,6 +1,7 @@
 param(
     [switch]$Status,
-    [switch]$LibraryStatus
+    [switch]$LibraryStatus,
+    [switch]$SuspiciousFiles
 )
 
 $ErrorActionPreference = "Stop"
@@ -18,6 +19,60 @@ function Get-MovieFiles {
     )
 }
 
+if ($SuspiciousFiles) {
+    Write-Host ""
+    Write-Host "Suspicious Movie Files" -ForegroundColor Cyan
+    Write-Host "======================" -ForegroundColor Cyan
+
+    $movies = Get-MovieFiles
+
+    $patterns = @(
+        "prob4",
+        "temp",
+        "preview",
+        "sample",
+        "test"
+    )
+
+    $patternRegex = "(?i)(" + (($patterns | ForEach-Object {
+        [regex]::Escape($_)
+    }) -join "|") + ")"
+
+    $suspicious = @(
+        $movies | Where-Object {
+            $_.Name -match $patternRegex
+        }
+    )
+
+    $suspiciousBytes = ($suspicious | Measure-Object Length -Sum).Sum
+
+    Write-Host ""
+    Write-Host "Summary"
+    Write-Host "  Files:       $($suspicious.Count)"
+    Write-Host "  Size GB:     $([math]::Round($suspiciousBytes / 1GB,2))"
+    Write-Host "  Patterns:    $($patterns -join ', ')"
+
+    if ($suspicious.Count -gt 0) {
+        Write-Host ""
+        Write-Host "Files"
+
+        $suspicious |
+            Sort-Object Length -Descending |
+            Select-Object `
+                @{N="SizeGB";E={[math]::Round($_.Length / 1GB,2)}},
+                Name,
+                FullName |
+            Format-Table -Wrap
+    }
+    else {
+        Write-Host ""
+        Write-Host "No suspicious filenames found." -ForegroundColor Green
+    }
+
+    Write-Host ""
+    Write-Host "Read-only scan complete. No files were modified." -ForegroundColor Green
+    exit 0
+}
 if ($LibraryStatus) {
     Write-Host ""
     Write-Host "Movie Library Status" -ForegroundColor Cyan
@@ -123,3 +178,4 @@ else {
 
 Write-Host ""
 Write-Host "Status check complete." -ForegroundColor Green
+
