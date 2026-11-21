@@ -2,7 +2,8 @@ param(
     [switch]$Status,
     [switch]$LibraryStatus,
     [switch]$SuspiciousFiles,
-    [switch]$QueueStatus
+    [switch]$QueueStatus,
+    [switch]$MediaAudit
 )
 
 $ErrorActionPreference = "Stop"
@@ -20,6 +21,89 @@ function Get-MovieFiles {
     )
 }
 
+if ($MediaAudit) {
+    Write-Host ""
+    Write-Host "Queued Media Integrity Audit" -ForegroundColor Cyan
+    Write-Host "============================" -ForegroundColor Cyan
+
+    $auditPath = Join-Path $ProjectRoot "reports\collection-processor-queue-audit.csv"
+
+    if (-not (Test-Path -LiteralPath $auditPath)) {
+        Write-Host ""
+        Write-Host "Queue audit not found:" -ForegroundColor Yellow
+        Write-Host "  $auditPath"
+        exit 1
+    }
+
+    $queue = @(Import-Csv -LiteralPath $auditPath)
+    $results = @()
+
+    foreach ($item in $queue) {
+        $exists = Test-Path -LiteralPath $item.Path -PathType Leaf
+
+        if (-not $exists) {
+            $results += [PSCustomObject]@{
+                Title  = $item.Title
+                Year   = $item.Year
+                Result = "MISSING"
+                Path   = $item.Path
+            }
+            continue
+        }
+
+        & ffprobe -v error `
+            -select_streams v:0 `
+            -show_entries "format=duration:stream=codec_name,width,height" `
+            -of "default=noprint_wrappers=1" `
+            $item.Path *> $null
+
+        $probeCode = $LASTEXITCODE
+
+        $results += [PSCustomObject]@{
+            Title  = $item.Title
+            Year   = $item.Year
+            Result = if ($probeCode -eq 0) { "OK" } else { "PROBE_FAILED" }
+            Path   = $item.Path
+        }
+    }
+
+    $ok = @($results | Where-Object Result -eq "OK")
+    $failed = @($results | Where-Object Result -eq "PROBE_FAILED")
+    $missing = @($results | Where-Object Result -eq "MISSING")
+
+    $totalGB = ($queue | Measure-Object -Property SizeGB -Sum).Sum
+
+    Write-Host ""
+    Write-Host "Queue"
+    Write-Host "  Entries:          $($queue.Count)"
+    Write-Host "  Files present:    $($queue.Count - $missing.Count)"
+    Write-Host "  Files missing:    $($missing.Count)"
+    Write-Host "  ffprobe OK:       $($ok.Count)"
+    Write-Host "  ffprobe failed:   $($failed.Count)"
+    Write-Host "  Source GB:        $([math]::Round([double]$totalGB,2))"
+
+    $problems = @($results | Where-Object Result -ne "OK")
+
+    if ($problems.Count -gt 0) {
+        Write-Host ""
+        Write-Host "Problems" -ForegroundColor Yellow
+
+        $problems |
+            Select-Object Title,Year,Result,Path |
+            Format-Table -Wrap
+    }
+
+    Write-Host ""
+
+    if ($problems.Count -eq 0) {
+        Write-Host "Media audit passed." -ForegroundColor Green
+    } else {
+        Write-Host "Media audit completed with warnings." -ForegroundColor Yellow
+    }
+
+    Write-Host "Read-only audit. No files were modified."
+    exit 0
+}
 if ($QueueStatus) {
     Write-Host ""
     Write-Host "Collection Queue Status" -ForegroundColor Cyan
@@ -228,6 +312,7 @@ else {
 
 Write-Host ""
 Write-Host "Status check complete." -ForegroundColor Green
+
 
 
 

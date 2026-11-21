@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -133,13 +134,22 @@ def valid_mask(mask: np.ndarray, box: list[int]) -> bool:
     return pixels >= 100 and 10.0 <= coverage <= 220.0
 
 
+_GAUSSIAN_1D_CACHE: dict[tuple[int, str], torch.Tensor] = {}
+_STRUCTURING_ELEMENT_7 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+
 def gaussian_kernel_1d(size: int, device: torch.device) -> torch.Tensor:
     if size % 2 == 0:
         size += 1
+    key = (size, str(device))
+    cached = _GAUSSIAN_1D_CACHE.get(key)
+    if cached is not None:
+        return cached
     sigma = 0.3 * (((size - 1) * 0.5) - 1) + 0.8
     coordinates = torch.arange(size, device=device, dtype=torch.float32) - size // 2
     kernel = torch.exp(-(coordinates * coordinates) / (2.0 * sigma * sigma))
-    return kernel / kernel.sum()
+    kernel = kernel / kernel.sum()
+    _GAUSSIAN_1D_CACHE[key] = kernel
+    return kernel
 
 
 def separable_gaussian(tensor: torch.Tensor, size: int) -> torch.Tensor:
@@ -175,23 +185,29 @@ def gpu_blur_frame(
     y2 = min(height, int(ys.max()) + 1 + padding)
 
     frame_roi = np.ascontiguousarray(frame[y1:y2, x1:x2])
-    mask_roi = np.ascontiguousarray(mask[y1:y2, x1:x2].astype(np.float32))
+    mask_roi = np.ascontiguousarray(mask[y1:y2, x1:x2].astype(np.uint8))
 
     with torch.inference_mode():
+        # Transfer compact uint8 image data first, then convert on GPU. This cuts
+        # host-to-device traffic versus converting the RGB ROI to float32 on CPU.
         image = (
             torch.from_numpy(frame_roi)
-            .to(device=device, dtype=torch.float32, non_blocking=True)
+            .to(device=device, non_blocking=True)
             .permute(2, 0, 1)
             .unsqueeze(0)
-            / 255.0
+            .float()
+            .div_(255.0)
         )
         alpha = (
             torch.from_numpy(mask_roi)
-            .to(device=device, dtype=torch.float32, non_blocking=True)
+            .to(device=device, non_blocking=True)
             .unsqueeze(0)
             .unsqueeze(0)
+            .float()
         )
 
+        if alpha.dtype != torch.float32:
+            alpha = alpha.float()
         if dilation > 0:
             dilation_size = dilation * 2 + 1
             alpha = F.max_pool2d(alpha, dilation_size, stride=1, padding=dilation)
@@ -449,36 +465,50 @@ def precompute_flows(
     frames: list[np.ndarray],
     fps: float,
     flow_scale: float,
+    workers: int = 1,
 ) -> tuple[list[np.ndarray], list[np.ndarray], list[bool], float]:
+    """Build chunk-local optical flow, optionally computing frame pairs in parallel."""
     if not 0.25 <= flow_scale <= 1.0:
         raise ValueError("--flow-scale must be between 0.25 and 1.0")
-    grays = [cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) for frame in frames]
-    full_height, full_width = grays[0].shape
-    flow_width = max(16, round(full_width * flow_scale))
-    flow_height = max(16, round(full_height * flow_scale))
-    scaled_grays = [
-        cv2.resize(gray, (flow_width, flow_height), interpolation=cv2.INTER_AREA)
-        for gray in grays
-    ]
-    forward = []
-    backward = []
-    cuts = []
-    started = time.perf_counter()
-    total = len(grays) - 1
-    for index in range(total):
-        first_full = grays[index]
-        second_full = grays[index + 1]
-        small_a = cv2.resize(first_full, (160, 90), interpolation=cv2.INTER_AREA)
-        small_b = cv2.resize(second_full, (160, 90), interpolation=cv2.INTER_AREA)
-        cuts.append(float(np.mean(cv2.absdiff(small_a, small_b))) >= 35.0)
-        first = scaled_grays[index]
-        second = scaled_grays[index + 1]
-        forward.append(farneback(second, first))
-        backward.append(farneback(first, second))
-        done = index + 1
-        if done % 25 == 0 or done == total:
-            progress("Optical flow", done, total, started, fps)
-    return forward, backward, cuts, time.perf_counter() - started
+    if workers < 1:
+        raise ValueError("--flow-workers must be at least 1")
+    if len(frames) < 2:
+        return [], [], [], 0.0
+    full_height, full_width = frames[0].shape[:2]
+    flow_width=max(16,round(full_width*flow_scale)); flow_height=max(16,round(full_height*flow_scale))
+    started=time.perf_counter(); total=len(frames)-1
+    # Preconvert once. At 0.25 scale this is small relative to decoded BGR frames and
+    # avoids repeating cvtColor/resize inside both flow directions.
+    scaled=[]; cut_gray=[]
+    for frame in frames:
+        gray=cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY)
+        scaled.append(cv2.resize(gray,(flow_width,flow_height),interpolation=cv2.INTER_AREA))
+        cut_gray.append(cv2.resize(gray,(160,90),interpolation=cv2.INTER_AREA))
+    cuts=[float(np.mean(cv2.absdiff(cut_gray[i],cut_gray[i+1])))>=35.0 for i in range(total)]
+    def pair(i:int):
+        return (
+            i,
+            farneback(scaled[i+1],scaled[i]).astype(np.float16),
+            farneback(scaled[i],scaled[i+1]).astype(np.float16),
+        )
+    forward=[None]*total; backward=[None]*total; done=0
+    if workers == 1:
+        iterator=map(pair,range(total))
+        pool=None
+    else:
+        # Disable OpenCV's own pool while we parallelize at the frame-pair level,
+        # preventing nested thread oversubscription.
+        old_threads=cv2.getNumThreads(); cv2.setNumThreads(1)
+        pool=ThreadPoolExecutor(max_workers=workers)
+        iterator=pool.map(pair,range(total))
+    try:
+        for i,fwd,bwd in iterator:
+            forward[i]=fwd; backward[i]=bwd; done+=1
+            if done%25==0 or done==total: progress("Optical flow",done,total,started,fps)
+    finally:
+        if pool is not None:
+            pool.shutdown(wait=True); cv2.setNumThreads(old_threads)
+    return forward,backward,cuts,time.perf_counter()-started
 
 def warp(mask: np.ndarray, flow: np.ndarray) -> np.ndarray:
     full_height, full_width = mask.shape
@@ -489,8 +519,10 @@ def warp(mask: np.ndarray, flow: np.ndarray) -> np.ndarray:
         else mask.astype(np.uint8)
     )
     gx, gy = np.meshgrid(np.arange(flow_width, dtype=np.float32), np.arange(flow_height, dtype=np.float32))
+    flow_x = flow[..., 0].astype(np.float32, copy=False)
+    flow_y = flow[..., 1].astype(np.float32, copy=False)
     warped = cv2.remap(
-        working_mask, gx + flow[..., 0], gy + flow[..., 1], cv2.INTER_NEAREST,
+        working_mask, gx + flow_x, gy + flow_y, cv2.INTER_NEAREST,
         borderMode=cv2.BORDER_CONSTANT, borderValue=0,
     )
     warped = cv2.morphologyEx(
@@ -544,7 +576,10 @@ def build_spatial_tracks(
         for track in tracks:
             previous = track[-1]
             frame_gap = keyframe.local_index - previous.local_index
-            if frame_gap < 0 or frame_gap > maximum_frame_gap:
+            # Same-frame anatomy detections must never share one spatial track.
+            # propagate_track_masks stores exact masks by frame index, so allowing
+            # frame_gap == 0 would cause one simultaneous region to overwrite another.
+            if frame_gap <= 0 or frame_gap > maximum_frame_gap:
                 continue
             if previous.class_name != keyframe.class_name:
                 continue
@@ -585,10 +620,11 @@ def mask_transition_valid(
     maximum_centroid_jump: float = 45.0,
     minimum_area_ratio: float = 0.55,
     maximum_area_ratio: float = 1.80,
+    minimum_area_pixels: int = 100,
 ) -> bool:
     previous_x, previous_y, previous_area = mask_geometry(previous)
     candidate_x, candidate_y, candidate_area = mask_geometry(candidate)
-    if previous_area < 100 or candidate_area < 100:
+    if previous_area < minimum_area_pixels or candidate_area < minimum_area_pixels:
         return False
     dx = candidate_x - previous_x
     dy = candidate_y - previous_y
@@ -609,8 +645,16 @@ def propagate_track_masks(
     height: int,
     width: int,
     max_distance: int,
+    propagation_scale: float = 1.0,
 ) -> list[np.ndarray | None]:
-    exact = {keyframe.local_index: keyframe.mask for keyframe in track}
+    exact: dict[int, np.ndarray] = {}
+    for keyframe in track:
+        if keyframe.local_index in exact:
+            raise RuntimeError(
+                "Spatial track contains duplicate frame index "
+                f"{keyframe.local_index}; simultaneous regions must be separate tracks"
+            )
+        exact[keyframe.local_index] = keyframe.mask
 
     forward_masks: list[np.ndarray | None] = [None] * total
     current_mask: np.ndarray | None = None
@@ -627,7 +671,7 @@ def propagate_track_masks(
             ):
                 predicted = warp(current_mask, forward[index - 1])
                 if (
-                    mask_transition_valid(current_mask, predicted)
+                    mask_transition_valid(current_mask, predicted, maximum_centroid_jump=max(2.0, 45.0 * propagation_scale), minimum_area_pixels=max(6, round(100 * propagation_scale * propagation_scale)))
                     and mask_iou(predicted, selected_seed) < 0.15
                 ):
                     selected_seed = predicted
@@ -643,7 +687,7 @@ def propagate_track_masks(
         ):
             previous_mask = current_mask
             candidate_mask = warp(previous_mask, forward[index - 1])
-            if mask_transition_valid(previous_mask, candidate_mask):
+            if mask_transition_valid(previous_mask, candidate_mask, maximum_centroid_jump=max(2.0, 45.0 * propagation_scale), minimum_area_pixels=max(6, round(100 * propagation_scale * propagation_scale))):
                 current_mask = candidate_mask
                 forward_masks[index] = current_mask.copy()
             else:
@@ -666,7 +710,7 @@ def propagate_track_masks(
             ):
                 predicted = warp(current_mask, backward[index])
                 if (
-                    mask_transition_valid(current_mask, predicted)
+                    mask_transition_valid(current_mask, predicted, maximum_centroid_jump=max(2.0, 45.0 * propagation_scale), minimum_area_pixels=max(6, round(100 * propagation_scale * propagation_scale)))
                     and mask_iou(predicted, selected_seed) < 0.15
                 ):
                     selected_seed = predicted
@@ -682,7 +726,7 @@ def propagate_track_masks(
         ):
             previous_mask = current_mask
             candidate_mask = warp(previous_mask, backward[index])
-            if mask_transition_valid(previous_mask, candidate_mask):
+            if mask_transition_valid(previous_mask, candidate_mask, maximum_centroid_jump=max(2.0, 45.0 * propagation_scale), minimum_area_pixels=max(6, round(100 * propagation_scale * propagation_scale))):
                 current_mask = candidate_mask
                 backward_masks[index] = current_mask.copy()
             else:
@@ -718,6 +762,7 @@ def render(
     width: int,
     height: int,
     max_flow_seconds: float,
+    nipple_max_flow_seconds: float | None,
     dilation: int,
     blur_kernel: int,
     feather: int,
@@ -737,10 +782,17 @@ def render(
 
     spatial_tracks = build_spatial_tracks(keyframes)
     propagated_tracks = []
+    nipple_max_distance = (
+        round(nipple_max_flow_seconds * fps)
+        if nipple_max_flow_seconds is not None
+        else max_distance
+    )
     for track in spatial_tracks:
-        track_max_distance = max_distance
-        # Controlled short-propagation experiment: every anatomy class,
-        # including nipples, uses the CLI maximum flow distance.
+        track_max_distance = (
+            nipple_max_distance
+            if track and track[0].class_name == "NIPPLE_EXPOSED"
+            else max_distance
+        )
         propagated_tracks.append(
             propagate_track_masks(
                 track=track,
@@ -784,7 +836,7 @@ def render(
                 combined = cv2.morphologyEx(
                     combined.astype(np.uint8),
                     cv2.MORPH_CLOSE,
-                    cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)),
+                    _STRUCTURING_ELEMENT_7,
                 ) > 0
                 output = gpu_blur_frame(
                     frame, combined, blur_kernel, feather, dilation, device
@@ -797,7 +849,8 @@ def render(
             if done % 25 == 0 or done == total:
                 progress("Render", done, total, started, fps)
     finally:
-        writer.release()
+        # Sink lifetime is owned by main so FFmpeg stderr/return code can be checked.
+        pass
 
     return total, blurred, forward_uses, backward_uses, failsafe, time.perf_counter() - started
 
@@ -822,7 +875,69 @@ def validate_media(ffprobe: str, path: Path) -> dict[str, Any]:
     return payload
 
 
+def open_rawvideo_encoder(source: Path, output: Path, start: float, end: float, fps: float, width: int, height: int):
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("ffmpeg must be on PATH")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    video_only = output.with_name(output.name + ".video-only.partial.mkv")
+    video_only.unlink(missing_ok=True)
+    command = [
+        ffmpeg, "-hide_banner", "-loglevel", "warning", "-y",
+        "-f", "rawvideo", "-pix_fmt", "bgr24", "-s:v", f"{width}x{height}",
+        "-r", f"{fps:.12f}", "-i", "pipe:0",
+        "-map", "0:v:0", "-an",
+        "-c:v", "hevc_nvenc", "-preset", "p6", "-cq", "20", "-pix_fmt", "yuv420p",
+        str(video_only),
+    ]
+    process = subprocess.Popen(command, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+    if process.stdin is None:
+        raise RuntimeError("Could not open FFmpeg rawvideo stdin")
+    return process, video_only
+
+def finish_rawvideo_encoder(
+    process, video_only: Path, output: Path, source: Path, start: float, end: float
+) -> tuple[dict[str, Any], float]:
+    ffmpeg = shutil.which("ffmpeg")
+    ffprobe = shutil.which("ffprobe")
+    if not ffmpeg or not ffprobe:
+        raise RuntimeError("ffmpeg and ffprobe must be on PATH")
+    started = time.perf_counter()
+    if process.stdin is not None and not process.stdin.closed:
+        process.stdin.close()
+    stderr_bytes = process.stderr.read() if process.stderr is not None else b""
+    returncode = process.wait(timeout=120)
+    stderr = stderr_bytes.decode("utf-8", errors="replace")
+    if returncode != 0:
+        raise RuntimeError(f"Video-only FFmpeg encoder failed with exit code {returncode}: {stderr[-2000:]}")
+    if not video_only.is_file() or video_only.stat().st_size <= 0:
+        raise RuntimeError(f"Video-only output missing or empty: {video_only}")
+    validate_media(ffprobe, video_only)
+
+    duration = end - start
+    final_partial = output.with_name(output.name + ".partial.mkv")
+    final_partial.unlink(missing_ok=True)
+    run_command([
+        ffmpeg, "-hide_banner", "-loglevel", "warning", "-y",
+        "-i", str(video_only),
+        "-ss", f"{start:.6f}", "-t", f"{duration:.6f}", "-i", str(source),
+        "-map", "0:v:0", "-map", "1:a:0?",
+        "-map_metadata", "-1", "-map_chapters", "-1",
+        "-c:v", "copy", "-c:a", "copy", "-shortest", str(final_partial),
+    ], "Video/audio stream-copy remux")
+    probe = validate_media(ffprobe, final_partial)
+    output.unlink(missing_ok=True)
+    final_partial.replace(output)
+    video_only.unlink(missing_ok=True)
+    return probe, time.perf_counter() - started
+
 def mux(source: Path, silent: Path, output: Path, start: float, end: float) -> tuple[dict[str, Any], float]:
+    """Encode processed video once while stream-copying the original audio segment.
+
+    The previous path first transcoded source audio to temporary AAC and then muxed it.
+    For this benchmark source, audio can be trimmed by input seeking and copied directly,
+    eliminating the redundant audio encode and temporary-file pass.
+    """
     ffmpeg = shutil.which("ffmpeg")
     ffprobe = shutil.which("ffprobe")
     if not ffmpeg or not ffprobe:
@@ -832,47 +947,209 @@ def mux(source: Path, silent: Path, output: Path, start: float, end: float) -> t
     partial = output.with_name(output.name + ".partial.mkv")
     started = time.perf_counter()
     last_error: Exception | None = None
-    with tempfile.TemporaryDirectory(prefix="clean-audio-mux-") as temporary:
-        clean_audio = Path(temporary) / "clean-audio.m4a"
-        run_command([
-            ffmpeg, "-hide_banner", "-loglevel", "warning", "-y",
-            "-i", str(source), "-t", f"{duration:.6f}",
-            "-map", "0:a:0?", "-map_metadata", "-1", "-map_chapters", "-1",
-            "-af", "asetpts=PTS-STARTPTS", "-c:a", "aac", "-b:a", "640k",
-            str(clean_audio),
-        ], "Clean audio extraction")
-        audio_probe = run_command([
-            ffprobe, "-v", "error", "-print_format", "json", "-show_streams",
-            "-show_format", str(clean_audio),
-        ], "clean audio ffprobe")
-        audio_payload = json.loads(audio_probe.stdout)
-        if not any(stream.get("codec_type") == "audio" for stream in audio_payload.get("streams", [])):
-            raise RuntimeError("Clean audio extraction produced no audio stream")
-        for attempt in range(1, 3):
+    for attempt in range(1, 3):
+        partial.unlink(missing_ok=True)
+        try:
+            run_command([
+                ffmpeg, "-hide_banner", "-loglevel", "warning", "-y",
+                "-i", str(silent),
+                "-ss", f"{start:.6f}", "-t", f"{duration:.6f}", "-i", str(source),
+                "-map", "0:v:0", "-map", "1:a:0?",
+                "-map_metadata", "-1", "-map_chapters", "-1",
+                "-c:v", "hevc_nvenc", "-preset", "p6", "-cq", "20",
+                "-pix_fmt", "yuv420p",
+                "-c:a", "copy", "-shortest", str(partial),
+            ], f"Direct audio-copy NVENC output attempt {attempt}")
+            probe = validate_media(ffprobe, partial)
+            output.unlink(missing_ok=True)
+            partial.replace(output)
+            return probe, time.perf_counter() - started
+        except Exception as error:
+            last_error = error
             partial.unlink(missing_ok=True)
-            try:
-                run_command([
-                    ffmpeg, "-hide_banner", "-loglevel", "warning", "-y",
-                    "-i", str(silent), "-i", str(clean_audio),
-                    "-map", "0:v:0", "-map", "1:a:0?",
-                    "-map_metadata", "-1", "-map_chapters", "-1",
-                    "-c:v", "hevc_nvenc", "-preset", "p6", "-cq", "20",
-                    "-pix_fmt", "yuv420p", "-c:a", "copy", "-shortest", str(partial),
-                ], f"Clean-audio NVENC output attempt {attempt}")
-                probe = validate_media(ffprobe, partial)
-                output.unlink(missing_ok=True)
-                partial.replace(output)
-                return probe, time.perf_counter() - started
-            except Exception as error:
-                last_error = error
-                partial.unlink(missing_ok=True)
-                if attempt < 2:
-                    print(
-                        f"Clean-audio mux validation failed on attempt {attempt}; "
-                        f"retrying once: {error}", flush=True,
-                    )
-    raise RuntimeError(f"Clean-audio atomic mux failed after 2 attempts: {last_error}")
+            if attempt < 2:
+                print(f"Direct audio-copy mux validation failed on attempt {attempt}; retrying once: {error}", flush=True)
+    raise RuntimeError(f"Direct audio-copy atomic mux failed after 2 attempts: {last_error}")
 
+def create_keyframes_from_source(
+    source: Path, detections: list[Detection], start_frame: int, end_frame: int,
+    model_name: str, width: int, height: int, prompt_shrink: float,
+    multi_box_per_frame: bool = True,
+) -> tuple[list[Keyframe], int, float]:
+    """Create SAM anchors sequentially, batching same-frame prompts when supported."""
+    model = SAM(model_name)
+    wanted: dict[int, list[Detection]] = {}
+    for detection in detections:
+        wanted.setdefault(detection.frame_number, []).append(detection)
+    capture = cv2.VideoCapture(str(source))
+    if not capture.isOpened():
+        raise RuntimeError(f"Could not open {source}")
+    capture.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
+    keyframes: list[Keyframe] = []
+    failures = processed = 0
+    total = len(detections)
+    started = time.perf_counter()
+    try:
+        for absolute_frame in range(start_frame, end_frame + 1):
+            ok, frame = capture.read()
+            if not ok: break
+            frame_detections = wanted.get(absolute_frame, [])
+            if not frame_detections: continue
+            prepared=[]
+            for detection in frame_detections:
+                box=clamp_box(detection.box,width,height)
+                if detection.class_name in {"ANUS_EXPOSED","BUTTOCKS_EXPOSED"}: box=expand_box_fraction(box,0.15,width,height)
+                prompt=clamp_box(shrink_box(box,prompt_shrink),width,height)
+                prepared.append((detection,box,prompt))
+            batch_masks=None
+            if multi_box_per_frame and len(prepared)>1:
+                try:
+                    results=model.predict(source=frame,bboxes=[x[2] for x in prepared],device=0,verbose=False,save=False)
+                    if results and results[0].masks is not None and len(results[0].masks.data)>=len(prepared):
+                        batch_masks=[m.detach().float().cpu().numpy()>0.5 for m in results[0].masks.data[:len(prepared)]]
+                except Exception:
+                    batch_masks=None
+            for idx,(detection,box,prompt) in enumerate(prepared):
+                try:
+                    if batch_masks is not None:
+                        mask=batch_masks[idx]
+                    else:
+                        results=model.predict(source=frame,bboxes=[prompt],device=0,verbose=False,save=False)
+                        mask=select_mask(results)
+                    if not valid_mask(mask,prompt): raise ValueError("SAM geometry rejected")
+                except Exception:
+                    failures+=1; expanded=clamp_box([box[0]-12,box[1]-12,box[2]+12,box[3]+12],width,height); mask=box_mask(height,width,expanded)
+                keyframes.append(Keyframe(absolute_frame-start_frame,detection.confidence,box,mask,detection.class_name)); processed+=1
+                if processed%10==0 or processed==total: progress("SAM keyframes",processed,total,started)
+    finally:
+        capture.release()
+    return keyframes, failures, time.perf_counter()-started
+
+def render_chunked(
+    source: Path, start_frame: int, end_frame: int, fps: float,
+    keyframes: list[Keyframe], frame_sink: Any, width: int, height: int,
+    flow_scale: float, flow_workers: int, chunk_seconds: float, overlap_seconds: float,
+    max_flow_seconds: float, nipple_max_flow_seconds: float | None,
+    dilation: int, blur_kernel: int, feather: int, failsafe_start: float,
+    device: torch.device,
+) -> tuple[int, int, int, int, int, float, float, int]:
+    """Bound RAM by decoding, flowing, rendering, and releasing one chunk at a time."""
+    total = end_frame - start_frame + 1
+    chunk_frames = max(2, round(chunk_seconds * fps))
+    overlap_frames = max(1, round(overlap_seconds * fps))
+    writer = frame_sink
+    tracks = build_spatial_tracks(keyframes)
+    print(f"Spatial mask tracks: {len(tracks)} from {len(keyframes)} retained keyframes", flush=True)
+    written = blurred = failsafe = 0
+    flow_seconds = render_seconds = 0.0
+    chunk_decode_seconds = propagation_seconds = chunk_cleanup_seconds = 0.0
+    mask_upscale_combine_seconds = morphology_seconds = gpu_blur_seconds = writer_seconds = 0.0
+    chunk_count = 0
+    try:
+        for core_start in range(0, total, chunk_frames):
+            core_end = min(total, core_start + chunk_frames)
+            ext_start = max(0, core_start - overlap_frames)
+            ext_end = min(total, core_end + overlap_frames)
+            _decode_t = time.perf_counter()
+            frames, _, _, _ = load_frames(
+                source, start_frame + ext_start, start_frame + ext_end - 1
+            )
+            chunk_decode_seconds += time.perf_counter() - _decode_t
+            if not frames:
+                raise RuntimeError(f"Could not decode chunk beginning at scene frame {core_start}")
+            # Clamp the final chunk to what the decoder actually returned. The
+            # requested scene end can round one frame beyond physical EOF.
+            actual_ext_end = ext_start + len(frames)
+            actual_core_end = min(core_end, actual_ext_end)
+            if actual_core_end <= core_start:
+                break
+            forward, backward, cuts, chunk_flow_seconds = precompute_flows(frames, fps, flow_scale, flow_workers)
+            flow_seconds += chunk_flow_seconds
+            _prop_t = time.perf_counter()
+            propagated_tracks: list[list[np.ndarray | None]] = []
+            normal_distance = round(max_flow_seconds * fps)
+            nipple_distance = round((nipple_max_flow_seconds if nipple_max_flow_seconds is not None else max_flow_seconds) * fps)
+            for track in tracks:
+                flow_height, flow_width = forward[0].shape[:2] if forward else (
+                    max(1, round(height * flow_scale)), max(1, round(width * flow_scale))
+                )
+                local_track = [
+                    Keyframe(
+                        k.local_index - ext_start,
+                        k.confidence,
+                        k.box,
+                        cv2.resize(
+                            k.mask.astype(np.uint8),
+                            (flow_width, flow_height),
+                            interpolation=cv2.INTER_NEAREST,
+                        ) > 0,
+                        k.class_name,
+                    )
+                    for k in track
+                    if ext_start <= k.local_index < actual_ext_end
+                ]
+                if not local_track:
+                    continue
+                distance = nipple_distance if local_track[0].class_name == "NIPPLE_EXPOSED" else normal_distance
+                propagated_tracks.append(propagate_track_masks(
+                    local_track, len(frames), forward, backward, cuts,
+                    flow_height, flow_width, distance,
+                    propagation_scale=flow_scale,
+                ))
+            propagation_seconds += time.perf_counter() - _prop_t
+            render_started = time.perf_counter()
+            for global_index in range(core_start, actual_core_end):
+                local_index = global_index - ext_start
+                frame = frames[local_index]
+                _mask_t = time.perf_counter()
+                masks = [
+                    cv2.resize(
+                        track_masks[local_index].astype(np.uint8),
+                        (width, height),
+                        interpolation=cv2.INTER_NEAREST,
+                    ) > 0
+                    for track_masks in propagated_tracks
+                    if track_masks[local_index] is not None
+                ]
+                if failsafe_start >= 0.0 and global_index / fps >= failsafe_start and not masks:
+                    masks.append(torso_mask(height, width)); failsafe += 1
+                combined = None
+                if masks:
+                    combined = np.zeros((height, width), dtype=np.bool_)
+                    for mask in masks:
+                        combined |= mask
+                mask_upscale_combine_seconds += time.perf_counter() - _mask_t
+                output = frame
+                if combined is not None:
+                    _morph_t = time.perf_counter()
+                    combined = cv2.morphologyEx(combined.astype(np.uint8), cv2.MORPH_CLOSE, _STRUCTURING_ELEMENT_7) > 0
+                    morphology_seconds += time.perf_counter() - _morph_t
+                    _blur_t = time.perf_counter()
+                    output = gpu_blur_frame(frame, combined, blur_kernel, feather, dilation, device)
+                    gpu_blur_seconds += time.perf_counter() - _blur_t
+                    blurred += 1
+                _write_t = time.perf_counter()
+                writer.write(np.ascontiguousarray(output).tobytes()); written += 1
+                writer_seconds += time.perf_counter() - _write_t
+            render_seconds += time.perf_counter() - render_started
+            chunk_count += 1
+            print(
+                f"Chunk {chunk_count}: core {core_start}:{core_end} | "
+                f"extended {ext_start}:{ext_end} | written {written}/{total}",
+                flush=True,
+            )
+            _cleanup_t = time.perf_counter()
+            del frames, forward, backward, cuts, propagated_tracks
+            chunk_cleanup_seconds += time.perf_counter() - _cleanup_t
+    finally:
+        # OpenCV VideoWriter has release(); an FFmpeg stdin BufferedWriter does not.
+        # Raw-pipe finalization is owned by finish_rawvideo_encoder().
+        release = getattr(writer, "release", None)
+        if callable(release):
+            release()
+    return (written, blurred, 0, 0, failsafe, render_seconds, flow_seconds, chunk_count,
+            chunk_decode_seconds, propagation_seconds, chunk_cleanup_seconds,
+            mask_upscale_combine_seconds, morphology_seconds, gpu_blur_seconds, writer_seconds)
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="GPU render + Sequential propagation + GPU render + ROI + half-resolution-flow renderer with FPS metrics.")
@@ -891,6 +1168,7 @@ def main() -> None:
         ),
     )
     parser.add_argument("--model", default="sam2.1_t.pt")
+    parser.add_argument("--sam-multi-box-per-frame", action=argparse.BooleanOptionalAction, default=True, help="Batch all retained SAM box prompts that occur on the same source frame into one model call.")
     parser.add_argument("--minimum-keyframe-confidence", type=float, default=0.12)
     parser.add_argument("--keyframe-min-gap", type=int, default=6)
     parser.add_argument("--keyframe-movement-pixels", type=float, default=48.0)
@@ -906,7 +1184,22 @@ def main() -> None:
             "Short-propagation test profile defaults to 0.5 seconds."
         ),
     )
-    parser.add_argument("--flow-scale", type=float, default=0.333)
+    parser.add_argument(
+        "--nipple-max-flow-seconds",
+        type=float,
+        default=None,
+        help=(
+            "Optional scene-cut-bounded propagation distance for NIPPLE_EXPOSED "
+            "tracks only. Defaults to --max-flow-seconds when omitted."
+        ),
+    )
+    parser.add_argument("--flow-scale", type=float, default=0.25)
+    parser.add_argument("--flow-workers", type=int, default=10, help="Parallel Farneback frame-pair workers. Start with 4; 1 preserves serial behavior.")
+    parser.add_argument("--flow-chunk-seconds", type=float, default=60.0)
+    parser.add_argument(
+        "--flow-overlap-seconds", type=float, default=None,
+        help="Chunk overlap; defaults to the largest configured propagation distance.",
+    )
     parser.add_argument("--safety-dilation", type=int, default=18)
     parser.add_argument("--blur-kernel", type=int, default=401)
     parser.add_argument("--feather", type=int, default=12)
@@ -925,12 +1218,23 @@ def main() -> None:
                         default=Path("reports/lowlight-scene/erax-production-thinned-401-d18-report.json"))
     args = parser.parse_args()
 
+    if args.max_flow_seconds < 0:
+        raise ValueError("--max-flow-seconds must be non-negative")
+    if args.nipple_max_flow_seconds is not None and args.nipple_max_flow_seconds < 0:
+        raise ValueError("--nipple-max-flow-seconds must be non-negative")
+    if args.flow_workers < 1:
+        raise ValueError("--flow-workers must be at least 1")
+    if args.flow_chunk_seconds <= 0:
+        raise ValueError("--flow-chunk-seconds must be greater than zero")
+    if args.flow_overlap_seconds is not None and args.flow_overlap_seconds < 0:
+        raise ValueError("--flow-overlap-seconds must be non-negative")
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA is required")
     device = torch.device("cuda:0")
     torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats()
     overall_started = time.perf_counter()
+    _setup_t = time.perf_counter()
     capture = cv2.VideoCapture(str(args.source_video))
     if not capture.isOpened():
         raise RuntimeError(f"Could not open {args.source_video}")
@@ -938,7 +1242,13 @@ def main() -> None:
     capture.release()
     start_frame = round(args.scene_start * fps)
     end_frame = round(args.scene_end * fps)
-    frames, fps, width, height = load_frames(args.source_video, start_frame, end_frame)
+    probe_capture = cv2.VideoCapture(str(args.source_video))
+    width = int(probe_capture.get(cv2.CAP_PROP_FRAME_WIDTH))
+    height = int(probe_capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    probe_capture.release()
+    total_scene_frames = end_frame - start_frame + 1
+    setup_seconds = time.perf_counter() - _setup_t
+    _det_t = time.perf_counter()
     raw_detections = load_detections(
         load_json(args.detections), start_frame, end_frame,
         args.minimum_keyframe_confidence,
@@ -963,37 +1273,85 @@ def main() -> None:
         args.keyframe_confidence_gain,
         args.keyframe_match_iou,
     )
+    detection_seconds = time.perf_counter() - _det_t
 
     print("EraX production GPU renderer - flow050 + anchor stabilization")
     print("=" * 78)
     print(
-        f"Frames: {len(frames)} | Source FPS: {fps:.2f} | "
+        f"Frames: {total_scene_frames} | Source FPS: {fps:.2f} | "
         f"Raw keyframes: {len(raw_detections)} | Retained: {len(detections)} | "
         f"Removed: {len(raw_detections) - len(detections)}"
     )
-    keyframes, failures, keyframe_seconds = create_keyframes(
-        frames, detections, start_frame, args.model, width, height, args.prompt_shrink
+    keyframes, failures, keyframe_seconds = create_keyframes_from_source(
+        args.source_video, detections, start_frame, end_frame,
+        args.model, width, height, args.prompt_shrink, args.sam_multi_box_per_frame,
     )
     print(f"Optical-flow scale:      {args.flow_scale:.2f} ({round(width * args.flow_scale)}x{round(height * args.flow_scale)})")
-    forward, backward, cuts, flow_seconds = precompute_flows(frames, fps, args.flow_scale)
-
-    with tempfile.TemporaryDirectory(prefix="optimized-flow-") as temporary:
-        silent = Path(temporary) / "silent.avi"
-        written, blurred, forward_uses, backward_uses, failsafe, render_seconds = render(
-            frames, fps, keyframes, forward, backward, cuts, silent, width, height,
-            args.max_flow_seconds, args.safety_dilation, args.blur_kernel, args.feather,
+    overlap_seconds = (
+        args.flow_overlap_seconds
+        if args.flow_overlap_seconds is not None
+        else max(args.max_flow_seconds, args.nipple_max_flow_seconds or args.max_flow_seconds)
+    )
+    encoder_started = time.perf_counter()
+    encoder, partial_output = open_rawvideo_encoder(
+        args.source_video, args.output, args.scene_start, args.scene_end, fps, width, height
+    )
+    try:
+        (written, blurred, forward_uses, backward_uses, failsafe,
+         render_seconds, flow_seconds, flow_chunk_count, chunk_decode_seconds, propagation_seconds, chunk_cleanup_seconds,
+         mask_upscale_combine_seconds, morphology_seconds, gpu_blur_seconds, writer_seconds) = render_chunked(
+            args.source_video, start_frame, end_frame, fps, keyframes, encoder.stdin, width, height,
+            args.flow_scale, args.flow_workers, args.flow_chunk_seconds, overlap_seconds,
+            args.max_flow_seconds, args.nipple_max_flow_seconds,
+            args.safety_dilation, args.blur_kernel, args.feather,
             args.late_failsafe_start, device,
         )
-        probe, mux_seconds = mux(args.source_video, silent, args.output,
-                                 args.scene_start, args.scene_end)
+        probe, finalize_seconds = finish_rawvideo_encoder(encoder, partial_output, args.output, args.source_video, args.scene_start, args.scene_end)
+    except Exception:
+        try:
+            if encoder.stdin and not encoder.stdin.closed: encoder.stdin.close()
+        except Exception:
+            pass
+        encoder.kill()
+        try:
+            encoder.wait(timeout=5)
+        except Exception:
+            pass
+        try:
+            partial_output.unlink(missing_ok=True)
+        except PermissionError:
+            # Windows can briefly retain the FFmpeg output handle after termination.
+            pass
+        raise
+    mux_seconds = time.perf_counter() - encoder_started
 
     total_seconds = time.perf_counter() - overall_started
     processing_fps = written / total_seconds
     realtime = processing_fps / fps
     timings = Timings(keyframe_seconds, flow_seconds, render_seconds, mux_seconds, total_seconds)
+    accounted_seconds = setup_seconds + detection_seconds + keyframe_seconds + chunk_decode_seconds + flow_seconds + propagation_seconds + render_seconds + chunk_cleanup_seconds + mux_seconds
+    detailed_timings = {
+        "setup_probe_seconds": setup_seconds,
+        "detection_load_filter_thin_seconds": detection_seconds,
+        "sam_keyframes_seconds": keyframe_seconds,
+        "chunk_video_decode_seconds": chunk_decode_seconds,
+        "optical_flow_total_seconds": flow_seconds,
+        "track_mask_propagation_seconds": propagation_seconds,
+        "render_write_seconds": render_seconds,
+        "render_mask_upscale_combine_seconds": mask_upscale_combine_seconds,
+        "render_morphology_seconds": morphology_seconds,
+        "render_gpu_blur_composite_seconds": gpu_blur_seconds,
+        "render_intermediate_writer_seconds": writer_seconds,
+        "render_other_seconds": max(0.0, render_seconds - mask_upscale_combine_seconds - morphology_seconds - gpu_blur_seconds - writer_seconds),
+        "chunk_cleanup_seconds": chunk_cleanup_seconds,
+        "rawvideo_encode_mux_total_seconds": mux_seconds,
+        "rawvideo_finalize_validate_seconds": finalize_seconds,
+        "accounted_seconds": accounted_seconds,
+        "residual_unaccounted_seconds": max(0.0, total_seconds - accounted_seconds),
+    }
     payload = {
         "source_fps": fps,
-        "production_profile": "erax_sam_sequential_cuda",
+        "production_profile": "erax_sam_chunked_parallelflow_videoonly_then_remux",
         "supported_spatial_classes": [
             "NIPPLE_EXPOSED",
             "MALE_GENITALIA_EXPOSED",
@@ -1002,6 +1360,7 @@ def main() -> None:
             "BUTTOCKS_EXPOSED",
         ],
         "temporal_smoothing_frames": 0,
+        "sam_multi_box_per_frame": args.sam_multi_box_per_frame,
         "same_frame_nipple_consolidation": {
             "enabled": True,
             "input_detections": raw_detection_count_before_consolidation,
@@ -1031,14 +1390,19 @@ def main() -> None:
             "minimum_confidence": 0.18,
             "scene_evidence_frame_radius": 12,
             "minimum_scene_evidence_confidence": 0.12,
-            "maximum_flow_seconds": args.max_flow_seconds,
+            "maximum_flow_seconds": (
+                args.nipple_max_flow_seconds
+                if args.nipple_max_flow_seconds is not None
+                else args.max_flow_seconds
+            ),
+            "scene_cut_bounded": True,
         },
         "spatial_track_maximum_frame_gap": 12,
         "spatial_track_minimum_iou": 0.10,
         "spatial_track_maximum_center_distance": 220.0,
         "broad_torso_failsafe_enabled": args.late_failsafe_start >= 0.0,
         "maximum_flow_seconds": args.max_flow_seconds,
-        "short_propagation_test_profile": True,
+        "short_propagation_test_profile": args.nipple_max_flow_seconds is None,
         "exact_anchor_stabilization": {
             "enabled": True,
             "minimum_predicted_vs_sam_iou": 0.15,
@@ -1058,6 +1422,18 @@ def main() -> None:
             "count": len(manual_overrides),
         },
         "flow_scale": args.flow_scale,
+        "flow_memory_profile": {
+            "mode": "true_chunked_pairwise_flow_lowres_mask_propagation",
+            "mask_propagation_resolution": [round(width * args.flow_scale), round(height * args.flow_scale)],
+            "mask_upscale_for_final_composite": True,
+            "cache_dtype": "float16",
+            "full_scene_frame_cache": False,
+            "full_scene_flow_cache": False,
+            "chunk_seconds": args.flow_chunk_seconds,
+            "flow_workers": args.flow_workers,
+            "overlap_seconds": overlap_seconds,
+            "chunk_count": flow_chunk_count,
+        },
         "render_device": torch.cuda.get_device_name(0),
         "peak_gpu_memory_mib": round(torch.cuda.max_memory_allocated() / 1024**2, 1),
         "processing_fps": round(processing_fps, 3),
@@ -1071,6 +1447,7 @@ def main() -> None:
         "torso_failsafe_frames": failsafe,
         "estimated_two_hour_seconds": round(7200 / max(realtime, 1e-9), 1),
         "timings": asdict(timings),
+        "detailed_timings": detailed_timings,
         "ffprobe": probe,
     }
     args.report.parent.mkdir(parents=True, exist_ok=True)
@@ -1087,7 +1464,10 @@ def main() -> None:
     print(f"SAM keyframes:          {keyframe_seconds:.2f} sec")
     print(f"Optical-flow cache:     {flow_seconds:.2f} sec")
     print(f"Render/composite:       {render_seconds:.2f} sec")
-    print(f"NVENC mux:              {mux_seconds:.2f} sec")
+    print(f"Rawvideo NVENC + mux:   {mux_seconds:.2f} sec")
+    print("Detailed timing budget:")
+    for _name, _value in detailed_timings.items():
+        print(f"  {_name:36s} {_value:8.2f} sec")
     print(f"Estimated 2-hour movie: {elapsed_text(7200 / max(realtime, 1e-9))}")
     print(f"Output: {args.output.resolve()}")
     print(f"Report: {args.report.resolve()}")

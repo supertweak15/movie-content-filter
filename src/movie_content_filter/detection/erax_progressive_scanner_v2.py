@@ -94,6 +94,13 @@ def apply_gamma(frame: np.ndarray, gamma: float) -> np.ndarray:
     return cv2.LUT(frame, lookup)
 
 
+def apply_degraded_screen_recovery(frame: np.ndarray) -> np.ndarray:
+    """Recover local anatomy features from noisy screen-within-screen footage."""
+    denoised = cv2.fastNlMeansDenoisingColored(frame, None, 4, 4, 7, 21)
+    sharpened = cv2.addWeighted(denoised, 1.6, cv2.GaussianBlur(denoised, (0, 0), 1.2), -0.6, 0)
+    return apply_clahe(sharpened)
+
+
 def create_variants(frame: np.ndarray, gamma: float) -> dict[str, np.ndarray]:
     return {
         "original": frame,
@@ -189,7 +196,8 @@ def extract_variant_detections(results, class_names: dict, frame_number: int, cl
 
 
 def scan_video(video_path: Path, model_path: Path, movie_offset_seconds: float, minimum_confidence: float,
-               inference_resolution: int, gamma: float, nms_iou_threshold: float) -> ScanReport:
+               inference_resolution: int, gamma: float, nms_iou_threshold: float,
+               degraded_recovery: bool = False, recovery_resolution: int = 640, recovery_frame_step: int = 8) -> ScanReport:
     if not video_path.is_file():
         raise FileNotFoundError(f"Video not found: {video_path}")
     if not model_path.is_file():
@@ -213,6 +221,10 @@ def scan_video(video_path: Path, model_path: Path, movie_offset_seconds: float, 
     print("Detector policy: original first; CLAHE + gamma on relevant/uncertain frames plus 6 FPS safety sampling")
     print(f"Confidence floor: {minimum_confidence:.3f}")
     print(f"Gamma: {gamma:.2f}")
+    print(f"Degraded-screen recovery: {'enabled' if degraded_recovery else 'disabled'}")
+    if degraded_recovery:
+        print(f"Recovery resolution: {recovery_resolution}")
+        print(f"Recovery frame step: {recovery_frame_step} (~{video_fps / recovery_frame_step:.2f} FPS)")
 
     all_detections: list[MergedDetection] = []
     raw_detection_count = 0
@@ -281,6 +293,26 @@ def scan_video(video_path: Path, model_path: Path, movie_offset_seconds: float, 
                     )
                     raw_detection_count += len(variant_detections)
                     frame_detections.extend(variant_detections)
+            # Optional benchmark mode for noisy monitor/TV imagery. Run only when
+            # the normal original/CLAHE/gamma passes still found no spatial anatomy.
+            if (degraded_recovery and frame_number % recovery_frame_step == 0
+                    and not any(item.spatial_candidate for item in frame_detections)):
+                recovery_frame = apply_degraded_screen_recovery(frame)
+                recovery_results = model.predict(
+                    source=recovery_frame,
+                    imgsz=recovery_resolution,
+                    conf=minimum_confidence,
+                    device=0,
+                    verbose=False,
+                    save=False,
+                )
+                inference_passes += 1
+                recovery_detections = extract_variant_detections(
+                    recovery_results, class_names, frame_number, clip_seconds, movie_seconds,
+                    "degraded_recovery"
+                )
+                raw_detection_count += len(recovery_detections)
+                frame_detections.extend(recovery_detections)
             all_detections.extend(class_aware_nms(frame_detections, nms_iou_threshold))
             frames_scanned += 1
             frame_number += 1
@@ -346,7 +378,7 @@ def print_summary(report: ScanReport) -> None:
 
     print("\nVariant contribution")
     print("-" * 78)
-    for variant in ("original", "clahe", "gamma"):
+    for variant in ("original", "clahe", "gamma", "degraded_recovery"):
         any_count = sum(1 for item in report.detections if variant in item.variants)
         nipple_count = sum(
             1 for item in report.detections
@@ -379,6 +411,12 @@ def main() -> None:
     parser.add_argument("--inference-resolution", type=int, default=640)
     parser.add_argument("--gamma", type=float, default=0.70)
     parser.add_argument("--nms-iou", type=float, default=0.45)
+    parser.add_argument(
+        "--degraded-recovery", action="store_true",
+        help="Add denoise, local sharpening, and CLAHE EraX recovery on sampled frames where normal passes find no spatial anatomy.",
+    )
+    parser.add_argument("--recovery-resolution", type=int, default=640)
+    parser.add_argument("--recovery-frame-step", type=int, default=8, help="Run degraded recovery every Nth source frame; 8 is about 3 FPS at 23.976 FPS.")
     parser.add_argument("--output", type=Path, default=Path("erax-lowlight-results.json"))
     args = parser.parse_args()
 
@@ -388,6 +426,10 @@ def main() -> None:
         raise ValueError("--gamma must be greater than zero.")
     if not 0.0 < args.nms_iou <= 1.0:
         raise ValueError("--nms-iou must be greater than 0 and at most 1.")
+    if args.recovery_resolution < args.inference_resolution:
+        raise ValueError("--recovery-resolution must be at least --inference-resolution.")
+    if args.recovery_frame_step < 1:
+        raise ValueError("--recovery-frame-step must be at least 1.")
 
     report = scan_video(
         video_path=args.video,
@@ -397,6 +439,9 @@ def main() -> None:
         inference_resolution=args.inference_resolution,
         gamma=args.gamma,
         nms_iou_threshold=args.nms_iou,
+        degraded_recovery=args.degraded_recovery,
+        recovery_resolution=args.recovery_resolution,
+        recovery_frame_step=args.recovery_frame_step,
     )
     args.output.write_text(json.dumps(asdict(report), indent=2), encoding="utf-8")
     print_summary(report)

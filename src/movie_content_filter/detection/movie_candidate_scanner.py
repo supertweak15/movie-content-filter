@@ -3,11 +3,14 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import shutil
+import subprocess
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import cv2
+import numpy as np
 import torch
 from ultralytics import YOLO
 
@@ -81,6 +84,9 @@ def main() -> None:
     parser.add_argument("--sample-fps", type=float, default=2.0)
     parser.add_argument("--minimum-confidence", type=float, default=0.20)
     parser.add_argument("--image-size", type=int, default=640)
+    parser.add_argument("--batch-size", type=int, default=16)
+    parser.add_argument("--decoder", choices=("nvdec", "cpu"), default="nvdec")
+    parser.add_argument("--sample-width", type=int, default=640)
     parser.add_argument("--maximum-gap", type=float, default=3.0)
     parser.add_argument("--pre-roll", type=float, default=3.0)
     parser.add_argument("--post-roll", type=float, default=5.0)
@@ -105,26 +111,90 @@ def main() -> None:
     hits: list[Hit] = []
     started = time.perf_counter()
     sampled = 0
+    batch_frames: list = []
+    batch_numbers: list[int] = []
+
+    def infer_batch() -> None:
+        nonlocal sampled, batch_frames, batch_numbers
+        if not batch_frames:
+            return
+        results = model.predict(
+            source=batch_frames, imgsz=args.image_size,
+            conf=args.minimum_confidence, device=0,
+            verbose=False, save=False, batch=len(batch_frames),
+        )
+        for frame_number, result in zip(batch_numbers, results):
+            if result.boxes is None:
+                continue
+            boxes = result.boxes.xyxy.detach().cpu().numpy()
+            confidences = result.boxes.conf.detach().cpu().numpy()
+            class_ids = result.boxes.cls.detach().cpu().numpy().astype(int)
+            for box, score, class_id in zip(boxes, confidences, class_ids):
+                source_class = str(class_names[int(class_id)]).lower()
+                if source_class in TARGET_CLASSES:
+                    hits.append(Hit(
+                        frame_number, round(frame_number/source_fps,3),
+                        source_class, round(float(score),4),
+                        [round(v) for v in box],
+                    ))
+        sampled += len(batch_frames)
+        if sampled % 100 < len(batch_frames) or sampled == total:
+            progress(sampled, total, started)
+        batch_frames = []
+        batch_numbers = []
+
+    decoder_process = None
     try:
-        for frame_number in range(0, frame_count, step):
-            capture.set(cv2.CAP_PROP_POS_FRAMES, frame_number)
-            ok, frame = capture.read()
-            if not ok:
-                break
-            results = model.predict(source=frame, imgsz=args.image_size, conf=args.minimum_confidence, device=0, verbose=False, save=False)
-            sampled += 1
-            for result in results:
-                if result.boxes is None:
-                    continue
-                boxes = result.boxes.xyxy.detach().cpu().numpy()
-                confidences = result.boxes.conf.detach().cpu().numpy()
-                class_ids = result.boxes.cls.detach().cpu().numpy().astype(int)
-                for box, score, class_id in zip(boxes, confidences, class_ids):
-                    source_class = str(class_names[int(class_id)]).lower()
-                    if source_class in TARGET_CLASSES:
-                        hits.append(Hit(frame_number, round(frame_number/source_fps,3), source_class, round(float(score),4), [round(v) for v in box]))
-            if sampled % 100 == 0 or sampled == total:
-                progress(sampled, total, started)
+        if args.decoder == "nvdec":
+            ffmpeg = shutil.which("ffmpeg")
+            if not ffmpeg:
+                raise RuntimeError("ffmpeg must be on PATH for --decoder nvdec")
+            sample_height = max(2, round((capture.get(cv2.CAP_PROP_FRAME_HEIGHT) * args.sample_width / capture.get(cv2.CAP_PROP_FRAME_WIDTH)) / 2) * 2)
+            command = [
+                ffmpeg, "-hide_banner", "-loglevel", "error",
+                "-hwaccel", "cuda", "-hwaccel_output_format", "cuda",
+                "-i", str(args.video), "-an",
+                "-vf", f"fps={source_fps/step:.12f},scale_cuda={args.sample_width}:{sample_height}:format=nv12,hwdownload,format=nv12,format=bgr24",
+                "-f", "rawvideo", "pipe:1",
+            ]
+            decoder_process = subprocess.Popen(
+                command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                bufsize=args.sample_width * sample_height * 3 * args.batch_size,
+            )
+            if decoder_process.stdout is None:
+                raise RuntimeError("Could not open FFmpeg NVDEC frame pipe")
+            frame_bytes = args.sample_width * sample_height * 3
+            sample_index = 0
+            while True:
+                payload = decoder_process.stdout.read(frame_bytes)
+                if not payload:
+                    break
+                if len(payload) != frame_bytes:
+                    raise RuntimeError(f"Short raw frame from FFmpeg: {len(payload)} of {frame_bytes} bytes")
+                frame = np.frombuffer(payload, dtype=np.uint8).reshape(sample_height, args.sample_width, 3).copy()
+                batch_frames.append(frame)
+                batch_numbers.append(sample_index * step)
+                sample_index += 1
+                if len(batch_frames) >= args.batch_size:
+                    infer_batch()
+            infer_batch()
+            stderr = decoder_process.stderr.read().decode("utf-8", errors="replace") if decoder_process.stderr else ""
+            rc = decoder_process.wait()
+            if rc != 0:
+                raise RuntimeError(f"FFmpeg NVDEC sampler failed with exit code {rc}: {stderr[-2000:]}")
+        else:
+            frame_number = 0
+            while frame_number < frame_count:
+                ok, frame = capture.read()
+                if not ok:
+                    break
+                if frame_number % step == 0:
+                    batch_frames.append(frame)
+                    batch_numbers.append(frame_number)
+                    if len(batch_frames) >= args.batch_size:
+                        infer_batch()
+                frame_number += 1
+            infer_batch()
     finally:
         capture.release()
 

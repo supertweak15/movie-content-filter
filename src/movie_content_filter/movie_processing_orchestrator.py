@@ -84,18 +84,30 @@ def build_segments(windows: list[Window], duration: float) -> list[tuple[float, 
 
 
 def extract_candidate(ffmpeg: str, source: Path, start: float, end: float, output: Path) -> None:
+    """Extract an exact candidate window without depending on a distant keyframe seek.
+
+    Use a short fast-seek pre-roll, then an accurate output-side trim. Reset video
+    PTS to zero so OpenCV sees a contiguous local timeline. Audio is re-encoded
+    only in this temporary analysis/render clip so timestamps stay aligned.
+    """
     duration = end - start
+    preroll = min(15.0, start)
+    fast_seek = max(0.0, start - preroll)
+    accurate_seek = start - fast_seek
     run(
         [
             ffmpeg, "-hide_banner", "-loglevel", "warning", "-y",
-            "-ss", f"{start:.6f}", "-t", f"{duration:.6f}", "-i", str(source),
+            "-ss", f"{fast_seek:.6f}", "-i", str(source),
+            "-ss", f"{accurate_seek:.6f}", "-t", f"{duration:.6f}",
             "-map", "0:v:0", "-map", "0:a?",
-            "-c:v", "ffv1", "-level", "3", "-c:a", "copy",
+            "-vf", "setpts=PTS-STARTPTS",
+            "-af", "asetpts=PTS-STARTPTS",
+            "-c:v", "ffv1", "-level", "3",
+            "-c:a", "aac", "-b:a", "320k",
             "-avoid_negative_ts", "make_zero", str(output),
         ],
         f"Extract candidate {start:.3f}-{end:.3f}",
     )
-
 
 def encode_unchanged(ffmpeg: str, source: Path, start: float, end: float, output: Path) -> None:
     duration = end - start
@@ -118,6 +130,7 @@ def concat_segments(
     results: list[SegmentResult],
     output: Path,
     workdir: Path,
+    target_duration: float,
 ) -> None:
     if len(segments) != len(results):
         raise RuntimeError(
@@ -127,9 +140,11 @@ def concat_segments(
     concat_file = workdir / "concat-duration-fixed.txt"
     concat_lines: list[str] = []
 
-    for path, result in zip(segments, results, strict=True):
+    # Let FFmpeg derive each segment duration from the media itself.  Supplying
+    # concat-demuxer duration directives here can shift timestamps when a
+    # segment's container duration differs slightly from the planned window.
+    for path in segments:
         concat_lines.append(f"file '{path.as_posix()}'\n")
-        concat_lines.append(f"duration {result.duration:.6f}\n")
 
     concat_file.write_text(
         "".join(concat_lines),
@@ -138,8 +153,12 @@ def concat_segments(
     run(
         [
             ffmpeg, "-hide_banner", "-loglevel", "warning", "-y",
+            "-fflags", "+genpts",
             "-f", "concat", "-safe", "0", "-i", str(concat_file),
-            "-c", "copy", str(output),
+            "-map", "0", "-c", "copy",
+            "-t", f"{target_duration:.6f}",
+            "-avoid_negative_ts", "make_zero",
+            str(output),
         ],
         "Assemble final movie",
     )
@@ -181,6 +200,55 @@ def validate_candidate_report(
         f"{actual_duration:.3f}s movie (delta {delta:.3f}s)", flush=True,
     )
 
+
+
+def detection_time_seconds(item: dict[str, Any], movie_offset: float, fps: float | None) -> float | None:
+    # The dense EraX reports store the authoritative absolute movie position here.
+    value = item.get("movie_seconds")
+    if isinstance(value, (int, float)):
+        return float(value)
+    for key in ("movie_timestamp_seconds", "absolute_time_seconds", "timestamp_seconds", "time_seconds", "timestamp", "time"):
+        value = item.get(key)
+        if isinstance(value, (int, float)):
+            value = float(value)
+            return value if value >= movie_offset - 1.0 else movie_offset + value
+    for key in ("frame_index", "frame", "frame_number"):
+        value = item.get(key)
+        if isinstance(value, (int, float)) and fps and fps > 0:
+            return movie_offset + float(value) / fps
+    return None
+
+
+def collect_blur_events(dense_data: dict[str, Any], movie_offset: float, segment_index: int) -> list[dict[str, Any]]:
+    fps_value = dense_data.get("fps") or dense_data.get("source_fps") or dense_data.get("video_fps")
+    fps = float(fps_value) if isinstance(fps_value, (int, float)) else None
+    spatial = {"NIPPLE_EXPOSED", "MALE_GENITALIA_EXPOSED", "FEMALE_GENITALIA_EXPOSED", "ANUS_EXPOSED", "BUTTOCKS_EXPOSED"}
+    points = []
+    for item in dense_data.get("detections", []):
+        if not isinstance(item, dict): continue
+        if item.get("spatial_candidate") is not True:
+            continue
+        label = str(item.get("normalized_class") or item.get("class") or item.get("label") or "")
+        if label not in spatial:
+            continue
+        stamp = detection_time_seconds(item, movie_offset, fps)
+        if stamp is None: continue
+        score_value = item.get("confidence") or item.get("score") or item.get("probability")
+        score = float(score_value) if isinstance(score_value, (int, float)) else None
+        points.append((stamp, label, score))
+    points.sort()
+    events: list[dict[str, Any]] = []
+    for stamp, label, score in points:
+        if not events or stamp - events[-1]["end_seconds"] > 1.0:
+            events.append({"segment_index": segment_index, "start_seconds": round(stamp,3), "end_seconds": round(stamp,3), "classes":[label], "detection_count":1, "max_confidence":score})
+        else:
+            event=events[-1]; event["end_seconds"]=round(stamp,3); event["classes"]=sorted(set(event["classes"])|{label}); event["detection_count"]+=1
+            if score is not None: event["max_confidence"] = score if event["max_confidence"] is None else max(event["max_confidence"], score)
+    pad=1.0/fps if fps and fps>0 else 0.042
+    for event in events:
+        if event["end_seconds"] <= event["start_seconds"]: event["end_seconds"] = round(event["start_seconds"]+pad,3)
+        event["duration_seconds"] = round(event["end_seconds"]-event["start_seconds"],3)
+    return events
 
 def spatial_detection_count(dense_report: dict[str, Any]) -> int:
     explicit_count = dense_report.get("spatial_detection_count")
@@ -235,7 +303,7 @@ def main() -> None:
     parser.add_argument("--report", type=Path, default=Path("reports/movie-output/censored-movie-report.json"))
     parser.add_argument("--candidate-report", type=Path, default=Path("movie-candidate-windows.json"))
     parser.add_argument("--merge-gap", type=float, default=2.0)
-    parser.add_argument("--flow-scale", type=float, default=0.333)
+    parser.add_argument("--flow-scale", type=float, default=0.25)
     parser.add_argument("--keep-workdir", action="store_true")
     parser.add_argument("--workdir", type=Path)
     parser.add_argument("--resume", action="store_true")
@@ -257,9 +325,14 @@ def main() -> None:
     candidate_scanner = project / "src/movie_content_filter/detection/movie_candidate_scanner.py"
     dense_scanner = project / "src/movie_content_filter/detection/erax_progressive_scanner_v2.py"
     renderer = project / "src/movie_content_filter/rendering/erax_production_renderer.py"
-    for script in (candidate_scanner, dense_scanner, renderer):
+    yolo26_scanner = project / "yolo26_breast_candidate_scanner.py"
+    spatial_merger = project / "merge_spatial_reports.py"
+    yolo26_model = project / "models/v2/yolo26s-nsfw_v2.pt"
+    for script in (candidate_scanner, dense_scanner, renderer, yolo26_scanner, spatial_merger):
         if not script.is_file():
             raise FileNotFoundError(f"Required script not found: {script}")
+    if not yolo26_model.is_file():
+        raise FileNotFoundError(f"YOLO26 model not found: {yolo26_model}")
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.report.parent.mkdir(parents=True, exist_ok=True)
@@ -282,18 +355,18 @@ def main() -> None:
         )
         candidate_data = load_json(args.candidate_report)
 
-    duration = float(candidate_data["duration_seconds"])
+    movie_duration = float(candidate_data["duration_seconds"])
     windows = merge_windows(
         candidate_data.get("candidate_windows", []),
         args.merge_gap,
-        duration,
+        movie_duration,
     )
-    segments = build_segments(windows, duration)
+    segments = build_segments(windows, movie_duration)
 
     print("\nMovie processing plan")
     print("=" * 78)
     print(f"Movie: {args.movie.resolve()}")
-    print(f"Duration: {duration:.3f} sec")
+    print(f"Duration: {movie_duration:.3f} sec")
     print(f"Merged candidate windows: {len(windows)}")
     print(f"Segments to assemble: {len(segments)}")
     for index, window in enumerate(windows, start=1):
@@ -311,7 +384,7 @@ def main() -> None:
         persistent_workdir = False
     manifest = {
         "movie": str(args.movie.resolve()),
-        "duration_seconds": duration,
+        "duration_seconds": movie_duration,
         "candidate_report": str(args.candidate_report.resolve()),
         "merge_gap_seconds": args.merge_gap,
         "flow_scale": args.flow_scale,
@@ -324,6 +397,7 @@ def main() -> None:
         manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     results: list[SegmentResult] = []
     outputs: list[Path] = []
+    blur_events: list[dict[str, Any]] = []
 
     try:
         for index, (start, end, processed) in enumerate(segments, start=1):
@@ -344,9 +418,11 @@ def main() -> None:
             if not processed:
                 encode_unchanged(ffmpeg, args.movie, start, end, output)
             else:
-                duration = end - start
+                segment_duration = end - start
                 candidate_clip = temporary / f"candidate-{index:04}.mkv"
                 dense_report = temporary / f"dense-{index:04}.json"
+                yolo26_report = temporary / f"yolo26-{index:04}.json"
+                merged_report = temporary / f"dense-merged-{index:04}.json"
                 if not (args.resume and probe_media(ffprobe, candidate_clip)):
                     candidate_clip.unlink(missing_ok=True)
                     extract_candidate(ffmpeg, args.movie, start, end, candidate_clip)
@@ -363,8 +439,13 @@ def main() -> None:
                     )
                 else:
                     print(f"[Resume candidate {index:04}] Reusing dense report", flush=True)
-                dense_data = load_json(dense_report)
+                if not (args.resume and yolo26_report.is_file()):
+                    run([python, str(yolo26_scanner), str(candidate_clip), "--model", str(yolo26_model), "--movie-offset", f"{start:.6f}", "--output", str(yolo26_report)], f"YOLO26 breast scan candidate {index:04}")
+                if not (args.resume and merged_report.is_file()):
+                    run([python, str(spatial_merger), "--erax", str(dense_report), "--yolo26", str(yolo26_report), "--output", str(merged_report)], f"Merge spatial detections candidate {index:04}")
+                dense_data = load_json(merged_report)
                 segment_spatial_count = spatial_detection_count(dense_data)
+                blur_events.extend(collect_blur_events(dense_data, start, index))
                 if segment_spatial_count == 0:
                     renderer_skipped = True
                     skip_reason = "no_spatial_detections"
@@ -373,16 +454,22 @@ def main() -> None:
                         "Dense EraX found 0 spatial detections; encoding unchanged.",
                         flush=True,
                     )
-                    encode_unchanged(ffmpeg, candidate_clip, 0.0, duration, output)
+                    encode_unchanged(ffmpeg, candidate_clip, 0.0, segment_duration, output)
                 else:
                     run(
                         [
                             python, str(renderer), str(candidate_clip),
-                            "--detections", str(dense_report),
+                            "--detections", str(merged_report),
                             "--movie-offset", f"{start:.6f}",
                             "--scene-start", "0",
-                            "--scene-end", f"{duration:.6f}",
+                            "--scene-end", f"{segment_duration:.6f}",
                             "--flow-scale", f"{args.flow_scale:.6f}",
+                            "--flow-workers", "10",
+                            "--max-flow-seconds", "0.5",
+                            "--nipple-max-flow-seconds", "3",
+                            "--flow-chunk-seconds", "60",
+                            "--flow-overlap-seconds", "3",
+                            "--sam-multi-box-per-frame",
                             "--output", str(output),
                             "--report", str(temporary / f"render-{index:04}.json"),
                         ],
@@ -412,12 +499,23 @@ def main() -> None:
             results,
             args.output,
             temporary,
+            movie_duration,
         )
+
+        assembled_duration = probe_duration(ffprobe, args.output)
+        assembled_delta = abs(assembled_duration - movie_duration)
+        if assembled_delta > 1.0:
+            raise RuntimeError(
+                "Final output duration mismatch: "
+                f"source={movie_duration:.3f}s output={assembled_duration:.3f}s "
+                f"delta={assembled_delta:.3f}s tolerance=1.000s"
+            )
+
         total = time.perf_counter() - started
         payload = {
             "movie": str(args.movie.resolve()),
             "output": str(args.output.resolve()),
-            "duration_seconds": duration,
+            "duration_seconds": movie_duration,
             "flow_scale": args.flow_scale,
             "candidate_report_reused": reuse_candidate_report,
             "candidate_report": str(args.candidate_report.resolve()),
@@ -426,8 +524,10 @@ def main() -> None:
             "merge_gap_seconds": args.merge_gap,
             "candidate_windows": [asdict(window) for window in windows],
             "segments": [asdict(result) for result in results],
+            "blur_events": blur_events,
+            "blur_event_count": len(blur_events),
             "elapsed_seconds": round(total, 3),
-            "processing_fps_equivalent": round(duration * 24 / max(total, 1e-9), 3),
+            "processing_fps_equivalent": round(movie_duration * 24 / max(total, 1e-9), 3),
         }
         args.report.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
