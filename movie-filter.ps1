@@ -34,9 +34,9 @@ if ($SuspiciousFiles) {
         "test"
     )
 
-    $patternRegex = "(?i)(" + (($patterns | ForEach-Object {
-        [regex]::Escape($_)
-    }) -join "|") + ")"
+    # Match processing markers as distinct filename tokens rather than
+    # substrings inside legitimate titles such as Tempest or Greatest.
+    $patternRegex = '(?i)(?:^|[._ ()-])(prob4|temp|preview|sample|test)(?:$|[._ ()-])'
 
     $suspicious = @(
         $movies | Where-Object {
@@ -178,4 +178,5 @@ else {
 
 Write-Host ""
 Write-Host "Status check complete." -ForegroundColor Green
+
 
