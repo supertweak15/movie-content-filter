@@ -314,6 +314,61 @@ def collect_blur_events(dense_data: dict[str, Any], movie_offset: float, segment
         event["duration_seconds"] = round(event["end_seconds"]-event["start_seconds"],3)
     return events
 
+def parse_time_value(value: Any) -> float:
+    if isinstance(value, (int, float)):
+        return float(value)
+    parts = [float(part) for part in str(value).strip().split(":")]
+    while len(parts) < 3:
+        parts.insert(0, 0.0)
+    return parts[0] * 3600 + parts[1] * 60 + parts[2]
+
+
+def load_reviewed_clear(path: Path | None) -> list[dict[str, Any]]:
+    """Time ranges a person has watched and confirmed contain no nudity.
+
+    Only ranges listed here are ever un-blurred. Nothing is cleared automatically.
+    """
+    if path is None:
+        return []
+    if not path.is_file():
+        raise FileNotFoundError(f"Reviewed-clear file not found: {path}")
+    payload = json.loads(path.read_text(encoding="utf-8-sig"))
+    ranges = []
+    for item in payload.get("ranges", []):
+        start, end = parse_time_value(item["start"]), parse_time_value(item["end"])
+        if end <= start:
+            raise ValueError(f"Reviewed-clear range ends before it starts: {item}")
+        ranges.append({"start": round(start, 3), "end": round(end, 3), "note": str(item.get("note", ""))})
+    ranges.sort(key=lambda item: item["start"])
+    return ranges
+
+
+def overlapping_clear_ranges(ranges: list[dict[str, Any]], start: float, end: float) -> list[dict[str, Any]]:
+    return [item for item in ranges if item["end"] >= start and item["start"] <= end]
+
+
+def apply_reviewed_clear(
+    dense_data: dict[str, Any], ranges: list[dict[str, Any]], movie_offset: float
+) -> tuple[dict[str, Any], int]:
+    """Drop detections whose time falls inside a reviewed-clear range."""
+    fps_value = dense_data.get("fps") or dense_data.get("source_fps") or dense_data.get("video_fps")
+    fps = float(fps_value) if isinstance(fps_value, (int, float)) else None
+    kept, removed = [], 0
+    for item in dense_data.get("detections", []):
+        stamp = detection_time_seconds(item, movie_offset, fps) if isinstance(item, dict) else None
+        if stamp is not None and any(r["start"] <= stamp <= r["end"] for r in ranges):
+            removed += 1
+            continue
+        kept.append(item)
+    filtered = dict(dense_data)
+    filtered["detections"] = kept
+    filtered["spatial_detection_count"] = sum(
+        1 for item in kept if isinstance(item, dict) and item.get("spatial_candidate") is True
+    )
+    filtered["reviewed_clear"] = {"ranges": ranges, "detections_removed": removed}
+    return filtered, removed
+
+
 def spatial_detection_count(dense_report: dict[str, Any]) -> int:
     explicit_count = dense_report.get("spatial_detection_count")
     if explicit_count is not None:
@@ -378,6 +433,8 @@ def main() -> None:
                         help="Unchanged-segment video bitrate as a multiple of the source video bitrate")
     parser.add_argument("--unchanged-workers", type=int, default=1,
                         help="Background workers encoding unchanged segments while candidates are processed (0 = old inline behaviour)")
+    parser.add_argument("--reviewed-clear", type=Path, default=None,
+                        help="JSON of time ranges a person has watched and confirmed contain no nudity; detections there are not blurred")
     args = parser.parse_args()
 
     if not args.movie.is_file():
@@ -416,6 +473,13 @@ def main() -> None:
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.report.parent.mkdir(parents=True, exist_ok=True)
     args.candidate_report.parent.mkdir(parents=True, exist_ok=True)
+
+    reviewed_clear = load_reviewed_clear(args.reviewed_clear)
+    if reviewed_clear:
+        print(f"Reviewed-clear ranges: {len(reviewed_clear)} (from {args.reviewed_clear})", flush=True)
+        for item in reviewed_clear:
+            print(f"  {item['start']:.3f}->{item['end']:.3f} sec  {item['note']}", flush=True)
+    clear_summary: list[dict[str, Any]] = []
 
     started = time.perf_counter()
     reuse_candidate_report = args.reuse_candidate_report or args.skip_coarse_scan
@@ -576,10 +640,24 @@ def main() -> None:
             if not processed:
                 continue
             raise_background_failures()
+            output, checkpoint = segment_paths(index)
+            clear_here = overlapping_clear_ranges(reviewed_clear, start, end)
+            clear_signature = json.dumps(clear_here, sort_keys=True)
+            clear_sidecar = temporary / f"segment-{index:04}.clear.json"
+            previous_signature = clear_sidecar.read_text(encoding="utf-8") if clear_sidecar.is_file() else "[]"
+            if previous_signature != clear_signature and checkpoint.is_file():
+                print(f"[Reviewed-clear candidate {index:04}] Cleared ranges changed; rendering this candidate again", flush=True)
+                checkpoint.unlink(missing_ok=True)
+                output.unlink(missing_ok=True)
+            merged_report = temporary / f"dense-merged-{index:04}.json"
             if try_resume(index):
+                if merged_report.is_file():
+                    resumed_data = load_json(merged_report)
+                    if clear_here:
+                        resumed_data, _ = apply_reviewed_clear(resumed_data, clear_here, start)
+                    blur_events.extend(collect_blur_events(resumed_data, start, index))
                 continue
             segment_started = time.perf_counter()
-            output, checkpoint = segment_paths(index)
             segment_duration = end - start
             candidate_clip = temporary / f"candidate-{index:04}.mkv"
             dense_report = temporary / f"dense-{index:04}.json"
@@ -606,24 +684,36 @@ def main() -> None:
             if not (args.resume and merged_report.is_file()):
                 timed("spatial_merge", lambda: run([python, str(spatial_merger), "--erax", str(dense_report), "--yolo26", str(yolo26_report), "--output", str(merged_report)], f"Merge spatial detections candidate {index:04}"))
             dense_data = load_json(merged_report)
+            render_detections = merged_report
+            if clear_here:
+                dense_data, removed = apply_reviewed_clear(dense_data, clear_here, start)
+                render_detections = temporary / f"dense-reviewed-{index:04}.json"
+                render_detections.write_text(json.dumps(dense_data, indent=2), encoding="utf-8")
+                clear_summary.append({"segment_index": index, "detections_removed": removed,
+                                      "spatial_remaining": dense_data["spatial_detection_count"]})
+                print(f"[Reviewed-clear candidate {index:04}] Removed {removed} detection(s) inside reviewed-clear ranges; "
+                      f"{dense_data['spatial_detection_count']} spatial remain", flush=True)
+            clear_sidecar.write_text(clear_signature, encoding="utf-8")
             segment_spatial_count = spatial_detection_count(dense_data)
             blur_events.extend(collect_blur_events(dense_data, start, index))
             if segment_spatial_count == 0:
                 print(
                     f"[Skip renderer candidate {index:04}] "
-                    "Dense EraX found 0 spatial detections; encoding unchanged"
+                    + ("No spatial detections left after reviewed-clear" if clear_here else "Dense EraX found 0 spatial detections")
+                    + "; encoding unchanged"
                     + (" in background." if executor is not None else "."),
                     flush=True,
                 )
                 schedule_unchanged(
                     index, candidate_clip, 0.0, segment_duration, start, end, True,
-                    output, checkpoint, segment_spatial_count, True, "no_spatial_detections",
+                    output, checkpoint, segment_spatial_count, True,
+                    "reviewed_clear" if clear_here else "no_spatial_detections",
                 )
                 continue
             timed("render", lambda: run(
                 [
                     python, str(renderer), str(candidate_clip),
-                    "--detections", str(merged_report),
+                    "--detections", str(render_detections),
                     "--movie-offset", f"{start:.6f}",
                     "--scene-start", "0",
                     "--scene-end", f"{segment_duration:.6f}",
@@ -676,6 +766,7 @@ def main() -> None:
                 f"delta={assembled_delta:.3f}s tolerance=1.000s"
             )
 
+        blur_events.sort(key=lambda event: event["start_seconds"])
         total = time.perf_counter() - started
         payload = {
             "movie": str(args.movie.resolve()),
@@ -691,6 +782,11 @@ def main() -> None:
             "segments": [asdict(result) for result in results],
             "blur_events": blur_events,
             "blur_event_count": len(blur_events),
+            "reviewed_clear": {
+                "path": str(args.reviewed_clear.resolve()) if args.reviewed_clear else None,
+                "ranges": reviewed_clear,
+                "segments": clear_summary,
+            },
             "unchanged_workers": background_workers,
             "source_video_bitrate": VIDEO_ENCODE["bitrate"],
             "video_bitrate_factor": VIDEO_ENCODE["factor"],

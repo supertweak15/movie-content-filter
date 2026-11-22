@@ -206,6 +206,51 @@ def validate_source_integrity(ffmpeg: str, ffprobe: str, path: Path) -> dict[str
         )
     return {"advertised_duration": round(advertised_duration, 3), "ffmpeg_raw_decode_to_eof": True}
 
+def validate_output_decode(ffmpeg: str, ffprobe: str, path: Path, prefer_gpu: bool = True) -> dict[str, Any]:
+    """Decode every video frame of OUR OWN output to prove it is readable.
+
+    Uses the RTX video decoder (frames stay on the GPU) to keep the CPU free.
+    If the GPU decode fails for any reason, the strict CPU decode runs
+    instead, so a damaged file still fails. Source files always use the CPU
+    check (validate_source_integrity) because they guard the originals.
+    """
+    if prefer_gpu:
+        started = time.perf_counter()
+        result = subprocess.run(
+            [ffmpeg, "-hide_banner", "-v", "error", "-xerror",
+             "-hwaccel", "cuda", "-hwaccel_output_format", "cuda",
+             "-i", str(path), "-map", "0:v:0", "-f", "null", "-"],
+            check=False, capture_output=True, text=True,
+        )
+        if result.returncode == 0 and not (result.stderr or "").strip():
+            probe = probe_media(ffprobe, path)
+            return {"advertised_duration": round(float(probe["format"]["duration"]), 3),
+                    "ffmpeg_raw_decode_to_eof": True, "decoder": "gpu",
+                    "decode_seconds": round(time.perf_counter() - started, 1)}
+        detail = (result.stderr or "").strip()[-500:] or f"exit code {result.returncode}"
+        print(f"GPU decode check did not pass cleanly ({detail}); running the strict CPU check instead", flush=True)
+    started = time.perf_counter()
+    validation = validate_source_integrity(ffmpeg, ffprobe, path)
+    validation["decoder"] = "cpu"
+    validation["decode_seconds"] = round(time.perf_counter() - started, 1)
+    return validation
+
+
+def run_source_policy(project: Path, slug: str, title: str, year: int | None, audit_dir: Path) -> dict[str, Any] | None:
+    """Report-only outside-source policy. Never fails the movie."""
+    try:
+        sys.path.insert(0, str(project / "src/movie_content_filter"))
+        import source_policy  # noqa: PLC0415
+        result = source_policy.evaluate(project / "reports/collection" / slug, title, year, audit_dir=audit_dir)
+        source_policy.print_summary(result)
+        return {"mode": result["mode"], "counts": result["counts"],
+                "sceneradar": result["sources"]["sceneradar"]["status"],
+                "cringemdb": result["sources"]["cringemdb"]["status"]}
+    except Exception as exc:  # noqa: BLE001
+        print(f"WARNING: outside-source policy report skipped: {exc}", flush=True)
+        return {"error": str(exc)}
+
+
 def validate_output(ffprobe: str, source: Path, output: Path, tolerance: float) -> dict[str, Any]:
     source_probe = probe_media(ffprobe, source)
     output_probe = probe_media(ffprobe, output)
@@ -350,6 +395,8 @@ def main() -> None:
     parser.add_argument("--only", default="", help="Process only queue items whose title contains this text (case-insensitive).")
     parser.add_argument("--audit-font", type=Path, default=None, help="TrueType font for screenshot timestamps (default: Arial).")
     parser.add_argument("--no-reuse-partial", action="store_true", help="Always re-run censoring even when a valid .partial output exists.")
+    parser.add_argument("--cpu-decode-check", action="store_true", help="Check the finished output with the CPU decoder instead of the GPU.")
+    parser.add_argument("--no-source-policy", action="store_true", help="Skip the report-only SceneRadar/CringeMDb policy report.")
     args = parser.parse_args()
 
     args.project = args.project.resolve()
@@ -505,8 +552,11 @@ def main() -> None:
                   cwd=args.project,
               )
             validation = validate_output(ffprobe, source, temporary_output, args.duration_tolerance)
-            decode_validation = validate_source_integrity(ffmpeg, ffprobe, temporary_output)
+            decode_validation = validate_output_decode(ffmpeg, ffprobe, temporary_output, prefer_gpu=not args.cpu_decode_check)
+            print(f"Output decode check passed on {decode_validation['decoder'].upper()} in {decode_validation['decode_seconds']}s", flush=True)
             audit = create_audit_artifacts(ffmpeg, temporary_output, report, movie_folder, output.name, audit_font)
+            if not args.no_source_policy:
+                audit["source_policy"] = run_source_policy(args.project, slug, item.title, item.year, movie_folder / "SafeVision Audit")
             temporary_output.replace(output)
             source.unlink(missing_ok=True)
             item.status = "completed"
