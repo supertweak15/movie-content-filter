@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import argparse
 import json
@@ -6,7 +6,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -109,16 +111,78 @@ def extract_candidate(ffmpeg: str, source: Path, start: float, end: float, outpu
         f"Extract candidate {start:.3f}-{end:.3f}",
     )
 
+VIDEO_ENCODE: dict[str, Any] = {"bitrate": None, "factor": 1.0}
+
+
+def probe_source_video_bitrate(ffprobe: str, movie: Path) -> int | None:
+    """Best-effort video bitrate (bits/s) of the source's first video stream."""
+    result = subprocess.run(
+        [
+            ffprobe, "-v", "error",
+            "-show_entries", "format=bit_rate:stream=index,codec_type,bit_rate:stream_tags=BPS,BPS-eng",
+            "-of", "json", str(movie),
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    if result.returncode != 0:
+        return None
+    try:
+        payload = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        return None
+
+    def stream_rate(stream: dict[str, Any]) -> int | None:
+        tags = stream.get("tags") or {}
+        for value in (stream.get("bit_rate"), tags.get("BPS"), tags.get("BPS-eng")):
+            try:
+                if value is not None and int(value) > 0:
+                    return int(value)
+            except (TypeError, ValueError):
+                continue
+        return None
+
+    streams = payload.get("streams", [])
+    video = [s for s in streams if s.get("codec_type") == "video"]
+    if video and stream_rate(video[0]):
+        return stream_rate(video[0])
+    try:
+        total = int(payload.get("format", {}).get("bit_rate") or 0)
+    except (TypeError, ValueError):
+        total = 0
+    if total <= 0:
+        return None
+    # Container total minus audio; unknown audio tracks are assumed 384 kb/s each.
+    audio = sum(stream_rate(s) or 384_000 for s in streams if s.get("codec_type") == "audio")
+    return max(total - audio, total // 2)
+
+
+def video_encode_args() -> list[str]:
+    bitrate = VIDEO_ENCODE["bitrate"]
+    if not bitrate:
+        return ["-c:v", "hevc_nvenc", "-preset", "p6", "-cq", "20"]
+    target = int(bitrate * VIDEO_ENCODE["factor"])
+    return [
+        "-c:v", "hevc_nvenc", "-preset", "p6", "-tune", "hq",
+        "-rc", "vbr", "-multipass", "fullres",
+        "-b:v", str(target), "-maxrate", str(int(target * 1.5)), "-bufsize", str(target * 2),
+    ]
+
+
 def encode_unchanged(ffmpeg: str, source: Path, start: float, end: float, output: Path) -> None:
+    """Video-only re-encode of an unchanged stretch at the source's bitrate.
+
+    Audio and subtitles are no longer re-encoded per segment: the final
+    assembly copies them untouched from the original movie.
+    """
     duration = end - start
     run(
         [
             ffmpeg, "-hide_banner", "-loglevel", "warning", "-y",
             "-ss", f"{start:.6f}", "-t", f"{duration:.6f}", "-i", str(source),
-            "-map", "0:v:0", "-map", "0:a?", "-map", "0:s?",
-            "-c:v", "hevc_nvenc", "-preset", "p6", "-cq", "20",
-            "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "640k",
-            "-c:s", "copy", "-avoid_negative_ts", "make_zero", str(output),
+            "-map", "0:v:0", "-an", "-sn",
+            *video_encode_args(),
+            "-pix_fmt", "yuv420p",
+            "-avoid_negative_ts", "make_zero", str(output),
         ],
         f"Encode unchanged segment {start:.3f}-{end:.3f}",
     )
@@ -131,6 +195,7 @@ def concat_segments(
     output: Path,
     workdir: Path,
     target_duration: float,
+    source: Path,
 ) -> None:
     if len(segments) != len(results):
         raise RuntimeError(
@@ -138,29 +203,28 @@ def concat_segments(
         )
 
     concat_file = workdir / "concat-duration-fixed.txt"
-    concat_lines: list[str] = []
-
-    # Let FFmpeg derive each segment duration from the media itself.  Supplying
-    # concat-demuxer duration directives here can shift timestamps when a
-    # segment's container duration differs slightly from the planned window.
-    for path in segments:
-        concat_lines.append(f"file '{path.as_posix()}'\n")
-
+    # Let FFmpeg derive each segment duration from the media itself.
     concat_file.write_text(
-        "".join(concat_lines),
+        "".join(f"file '{path.as_posix()}'\n" for path in segments),
         encoding="utf-8",
     )
+    # Video comes from the processed segments; audio, subtitles, chapters and
+    # metadata are copied untouched from the original movie, so audio size and
+    # quality match the source exactly.
     run(
         [
             ffmpeg, "-hide_banner", "-loglevel", "warning", "-y",
             "-fflags", "+genpts",
             "-f", "concat", "-safe", "0", "-i", str(concat_file),
-            "-map", "0", "-c", "copy",
+            "-i", str(source),
+            "-map", "0:v:0", "-map", "1:a?", "-map", "1:s?",
+            "-map_metadata", "1", "-map_chapters", "1",
+            "-c", "copy",
             "-t", f"{target_duration:.6f}",
             "-avoid_negative_ts", "make_zero",
             str(output),
         ],
-        "Assemble final movie",
+        "Assemble final movie (video from segments, audio/subtitles copied from source)",
     )
 
 
@@ -310,6 +374,10 @@ def main() -> None:
     parser.add_argument("--skip-coarse-scan", action="store_true")
     parser.add_argument("--reuse-candidate-report", action="store_true")
     parser.add_argument("--candidate-duration-tolerance", type=float, default=1.0)
+    parser.add_argument("--video-bitrate-factor", type=float, default=1.0,
+                        help="Unchanged-segment video bitrate as a multiple of the source video bitrate")
+    parser.add_argument("--unchanged-workers", type=int, default=1,
+                        help="Background workers encoding unchanged segments while candidates are processed (0 = old inline behaviour)")
     args = parser.parse_args()
 
     if not args.movie.is_file():
@@ -320,6 +388,17 @@ def main() -> None:
     ffprobe = shutil.which("ffprobe")
     if not ffmpeg or not ffprobe:
         raise RuntimeError("ffmpeg and ffprobe must be on PATH")
+
+    VIDEO_ENCODE["bitrate"] = probe_source_video_bitrate(ffprobe, args.movie)
+    VIDEO_ENCODE["factor"] = args.video_bitrate_factor
+    if VIDEO_ENCODE["bitrate"]:
+        print(
+            f"Source video bitrate: {VIDEO_ENCODE['bitrate'] / 1e6:.2f} Mb/s -> "
+            f"unchanged segments target {VIDEO_ENCODE['bitrate'] * args.video_bitrate_factor / 1e6:.2f} Mb/s",
+            flush=True,
+        )
+    else:
+        print("Source video bitrate unknown; unchanged segments use constant-quality mode.", flush=True)
 
     project = Path.cwd()
     candidate_scanner = project / "src/movie_content_filter/detection/movie_candidate_scanner.py"
@@ -399,108 +478,194 @@ def main() -> None:
     outputs: list[Path] = []
     blur_events: list[dict[str, Any]] = []
 
-    try:
-        for index, (start, end, processed) in enumerate(segments, start=1):
-            segment_started = time.perf_counter()
-            output = temporary / f"segment-{index:04}.mkv"
-            checkpoint = temporary / f"segment-{index:04}.complete.json"
-            if args.resume and checkpoint.is_file() and probe_media(ffprobe, output):
-                saved = load_checkpoint(checkpoint)
-                print(f"[Resume segment {index:04}] Reusing validated output: {output.name}", flush=True)
-                outputs.append(output)
-                results.append(saved)
-                continue
-            checkpoint.unlink(missing_ok=True)
-            output.unlink(missing_ok=True)
-            segment_spatial_count: int | None = None
-            renderer_skipped = False
-            skip_reason: str | None = None
-            if not processed:
-                encode_unchanged(ffmpeg, args.movie, start, end, output)
-            else:
-                segment_duration = end - start
-                candidate_clip = temporary / f"candidate-{index:04}.mkv"
-                dense_report = temporary / f"dense-{index:04}.json"
-                yolo26_report = temporary / f"yolo26-{index:04}.json"
-                merged_report = temporary / f"dense-merged-{index:04}.json"
-                if not (args.resume and probe_media(ffprobe, candidate_clip)):
-                    candidate_clip.unlink(missing_ok=True)
-                    extract_candidate(ffmpeg, args.movie, start, end, candidate_clip)
-                else:
-                    print(f"[Resume candidate {index:04}] Reusing extracted clip", flush=True)
-                if not (args.resume and dense_report.is_file()):
-                    run(
-                        [
-                            python, str(dense_scanner), str(candidate_clip),
-                            "--movie-offset", f"{start:.6f}",
-                            "--output", str(dense_report),
-                        ],
-                        f"Dense scan candidate {index:04}",
-                    )
-                else:
-                    print(f"[Resume candidate {index:04}] Reusing dense report", flush=True)
-                if not (args.resume and yolo26_report.is_file()):
-                    run([python, str(yolo26_scanner), str(candidate_clip), "--model", str(yolo26_model), "--movie-offset", f"{start:.6f}", "--output", str(yolo26_report)], f"YOLO26 breast scan candidate {index:04}")
-                if not (args.resume and merged_report.is_file()):
-                    run([python, str(spatial_merger), "--erax", str(dense_report), "--yolo26", str(yolo26_report), "--output", str(merged_report)], f"Merge spatial detections candidate {index:04}")
-                dense_data = load_json(merged_report)
-                segment_spatial_count = spatial_detection_count(dense_data)
-                blur_events.extend(collect_blur_events(dense_data, start, index))
-                if segment_spatial_count == 0:
-                    renderer_skipped = True
-                    skip_reason = "no_spatial_detections"
-                    print(
-                        f"[Skip renderer candidate {index:04}] "
-                        "Dense EraX found 0 spatial detections; encoding unchanged.",
-                        flush=True,
-                    )
-                    encode_unchanged(ffmpeg, candidate_clip, 0.0, segment_duration, output)
-                else:
-                    run(
-                        [
-                            python, str(renderer), str(candidate_clip),
-                            "--detections", str(merged_report),
-                            "--movie-offset", f"{start:.6f}",
-                            "--scene-start", "0",
-                            "--scene-end", f"{segment_duration:.6f}",
-                            "--flow-scale", f"{args.flow_scale:.6f}",
-                            "--flow-workers", "10",
-                            "--max-flow-seconds", "0.5",
-                            "--nipple-max-flow-seconds", "3",
-                            "--flow-chunk-seconds", "60",
-                            "--flow-overlap-seconds", "3",
-                            "--sam-multi-box-per-frame",
-                            "--output", str(output),
-                            "--report", str(temporary / f"render-{index:04}.json"),
-                        ],
-                        f"Render candidate {index:04}",
-                    )
-            if not probe_media(ffprobe, output):
-                raise RuntimeError(f"Segment validation failed: {output}")
-            segment_result = SegmentResult(
-                index=index,
-                start=round(start, 3),
-                end=round(end, 3),
-                duration=round(end - start, 3),
-                processed=processed,
-                output=str(output),
-                elapsed_seconds=round(time.perf_counter() - segment_started, 3),
-                spatial_detection_count=segment_spatial_count,
-                renderer_skipped=renderer_skipped,
-                skip_reason=skip_reason,
-            )
-            write_checkpoint(checkpoint, segment_result)
-            outputs.append(output)
-            results.append(segment_result)
+    results_by_index: dict[int, SegmentResult] = {}
+    stage_seconds: dict[str, float] = {}
+    stage_lock = threading.Lock()
 
-        concat_segments(
+    def add_stage(name: str, seconds: float) -> None:
+        with stage_lock:
+            stage_seconds[name] = stage_seconds.get(name, 0.0) + seconds
+
+    def timed(name: str, action) -> None:
+        stage_started = time.perf_counter()
+        try:
+            action()
+        finally:
+            add_stage(name, time.perf_counter() - stage_started)
+
+    def finish_segment(
+        index: int, start: float, end: float, processed: bool, output: Path,
+        checkpoint: Path, segment_started: float,
+        segment_spatial_count: int | None = None,
+        renderer_skipped: bool = False, skip_reason: str | None = None,
+    ) -> None:
+        if not probe_media(ffprobe, output):
+            raise RuntimeError(f"Segment validation failed: {output}")
+        segment_result = SegmentResult(
+            index=index,
+            start=round(start, 3),
+            end=round(end, 3),
+            duration=round(end - start, 3),
+            processed=processed,
+            output=str(output),
+            elapsed_seconds=round(time.perf_counter() - segment_started, 3),
+            spatial_detection_count=segment_spatial_count,
+            renderer_skipped=renderer_skipped,
+            skip_reason=skip_reason,
+        )
+        write_checkpoint(checkpoint, segment_result)
+        results_by_index[index] = segment_result
+
+    def unchanged_job(
+        index: int, source: Path, source_start: float, source_end: float,
+        start: float, end: float, processed: bool, output: Path, checkpoint: Path,
+        segment_spatial_count: int | None = None,
+        renderer_skipped: bool = False, skip_reason: str | None = None,
+    ) -> None:
+        segment_started = time.perf_counter()
+        timed("unchanged_encode", lambda: encode_unchanged(ffmpeg, source, source_start, source_end, output))
+        finish_segment(
+            index, start, end, processed, output, checkpoint, segment_started,
+            segment_spatial_count, renderer_skipped, skip_reason,
+        )
+
+    background_workers = max(0, args.unchanged_workers)
+    executor = ThreadPoolExecutor(max_workers=background_workers, thread_name_prefix="unchanged") if background_workers else None
+    futures: list[Future] = []
+
+    def schedule_unchanged(*job_args, **job_kwargs) -> None:
+        if executor is None:
+            unchanged_job(*job_args, **job_kwargs)
+        else:
+            futures.append(executor.submit(unchanged_job, *job_args, **job_kwargs))
+
+    def raise_background_failures() -> None:
+        for future in futures:
+            if future.done() and future.exception() is not None:
+                raise RuntimeError("Background unchanged-segment encode failed") from future.exception()
+
+    def segment_paths(index: int) -> tuple[Path, Path]:
+        return temporary / f"segment-{index:04}.mkv", temporary / f"segment-{index:04}.complete.json"
+
+    def try_resume(index: int) -> bool:
+        output, checkpoint = segment_paths(index)
+        if args.resume and checkpoint.is_file() and probe_media(ffprobe, output):
+            results_by_index[index] = load_checkpoint(checkpoint)
+            print(f"[Resume segment {index:04}] Reusing validated output: {output.name}", flush=True)
+            return True
+        checkpoint.unlink(missing_ok=True)
+        output.unlink(missing_ok=True)
+        return False
+
+    try:
+        # Pass 1: queue every unchanged gap right away. These depend only on the
+        # coarse-scan windows, so the GPU video encoder can work on them while
+        # the dense scan / YOLO26 / renderer handle the candidates below.
+        queued = 0
+        for index, (start, end, processed) in enumerate(segments, start=1):
+            if processed or try_resume(index):
+                continue
+            output, checkpoint = segment_paths(index)
+            schedule_unchanged(index, args.movie, start, end, start, end, False, output, checkpoint)
+            queued += 1
+        if executor is not None:
+            print(f"\n[Background] Queued {queued} unchanged segment(s) on {background_workers} worker(s)", flush=True)
+
+        # Pass 2: candidates, in order.
+        for index, (start, end, processed) in enumerate(segments, start=1):
+            if not processed:
+                continue
+            raise_background_failures()
+            if try_resume(index):
+                continue
+            segment_started = time.perf_counter()
+            output, checkpoint = segment_paths(index)
+            segment_duration = end - start
+            candidate_clip = temporary / f"candidate-{index:04}.mkv"
+            dense_report = temporary / f"dense-{index:04}.json"
+            yolo26_report = temporary / f"yolo26-{index:04}.json"
+            merged_report = temporary / f"dense-merged-{index:04}.json"
+            if not (args.resume and probe_media(ffprobe, candidate_clip)):
+                candidate_clip.unlink(missing_ok=True)
+                timed("candidate_extract", lambda: extract_candidate(ffmpeg, args.movie, start, end, candidate_clip))
+            else:
+                print(f"[Resume candidate {index:04}] Reusing extracted clip", flush=True)
+            if not (args.resume and dense_report.is_file()):
+                timed("dense_scan", lambda: run(
+                    [
+                        python, str(dense_scanner), str(candidate_clip),
+                        "--movie-offset", f"{start:.6f}",
+                        "--output", str(dense_report),
+                    ],
+                    f"Dense scan candidate {index:04}",
+                ))
+            else:
+                print(f"[Resume candidate {index:04}] Reusing dense report", flush=True)
+            if not (args.resume and yolo26_report.is_file()):
+                timed("yolo26_scan", lambda: run([python, str(yolo26_scanner), str(candidate_clip), "--model", str(yolo26_model), "--movie-offset", f"{start:.6f}", "--output", str(yolo26_report)], f"YOLO26 breast scan candidate {index:04}"))
+            if not (args.resume and merged_report.is_file()):
+                timed("spatial_merge", lambda: run([python, str(spatial_merger), "--erax", str(dense_report), "--yolo26", str(yolo26_report), "--output", str(merged_report)], f"Merge spatial detections candidate {index:04}"))
+            dense_data = load_json(merged_report)
+            segment_spatial_count = spatial_detection_count(dense_data)
+            blur_events.extend(collect_blur_events(dense_data, start, index))
+            if segment_spatial_count == 0:
+                print(
+                    f"[Skip renderer candidate {index:04}] "
+                    "Dense EraX found 0 spatial detections; encoding unchanged"
+                    + (" in background." if executor is not None else "."),
+                    flush=True,
+                )
+                schedule_unchanged(
+                    index, candidate_clip, 0.0, segment_duration, start, end, True,
+                    output, checkpoint, segment_spatial_count, True, "no_spatial_detections",
+                )
+                continue
+            timed("render", lambda: run(
+                [
+                    python, str(renderer), str(candidate_clip),
+                    "--detections", str(merged_report),
+                    "--movie-offset", f"{start:.6f}",
+                    "--scene-start", "0",
+                    "--scene-end", f"{segment_duration:.6f}",
+                    "--flow-scale", f"{args.flow_scale:.6f}",
+                    "--flow-workers", "10",
+                    "--max-flow-seconds", "0.5",
+                    "--nipple-max-flow-seconds", "3",
+                    "--flow-chunk-seconds", "60",
+                    "--flow-overlap-seconds", "3",
+                    "--sam-multi-box-per-frame",
+                    *(["--video-bitrate", str(int(VIDEO_ENCODE["bitrate"] * VIDEO_ENCODE["factor"]))] if VIDEO_ENCODE["bitrate"] else []),
+                    "--output", str(output),
+                    "--report", str(temporary / f"render-{index:04}.json"),
+                ],
+                f"Render candidate {index:04}",
+            ))
+            finish_segment(index, start, end, True, output, checkpoint, segment_started, segment_spatial_count)
+
+        if executor is not None:
+            pending = sum(not future.done() for future in futures)
+            if pending:
+                print(f"\n[Background] Waiting for {pending} unchanged segment encode(s) to finish...", flush=True)
+            wait_started = time.perf_counter()
+            for future in futures:
+                future.result()  # re-raises any background failure
+            add_stage("waiting_for_background_encodes", time.perf_counter() - wait_started)
+
+        missing = [index for index in range(1, len(segments) + 1) if index not in results_by_index]
+        if missing:
+            raise RuntimeError(f"Segments missing after processing: {missing[:10]}")
+        results.extend(results_by_index[index] for index in range(1, len(segments) + 1))
+        outputs.extend(segment_paths(index)[0] for index in range(1, len(segments) + 1))
+
+        timed("assemble", lambda: concat_segments(
             ffmpeg,
             outputs,
             results,
             args.output,
             temporary,
             movie_duration,
-        )
+            args.movie,
+        ))
 
         assembled_duration = probe_duration(ffprobe, args.output)
         assembled_delta = abs(assembled_duration - movie_duration)
@@ -526,6 +691,10 @@ def main() -> None:
             "segments": [asdict(result) for result in results],
             "blur_events": blur_events,
             "blur_event_count": len(blur_events),
+            "unchanged_workers": background_workers,
+            "source_video_bitrate": VIDEO_ENCODE["bitrate"],
+            "video_bitrate_factor": VIDEO_ENCODE["factor"],
+            "stage_seconds": {name: round(value, 3) for name, value in sorted(stage_seconds.items())},
             "elapsed_seconds": round(total, 3),
             "processing_fps_equivalent": round(movie_duration * 24 / max(total, 1e-9), 3),
         }
@@ -541,7 +710,12 @@ def main() -> None:
         print(f"Report: {args.report.resolve()}")
         print(f"Elapsed: {total:.2f} sec")
         print(f"Equivalent 24 FPS throughput: {payload['processing_fps_equivalent']:.2f} FPS")
+        print("Stage time (background encodes overlap other stages):")
+        for name, value in sorted(stage_seconds.items(), key=lambda item: -item[1]):
+            print(f"  {name:<32} {value:8.1f} sec")
     finally:
+        if executor is not None:
+            executor.shutdown(wait=True, cancel_futures=True)
         if persistent_workdir or args.keep_workdir:
             print(f"Work directory retained: {temporary}")
         else:

@@ -875,7 +875,19 @@ def validate_media(ffprobe: str, path: Path) -> dict[str, Any]:
     return payload
 
 
-def open_rawvideo_encoder(source: Path, output: Path, start: float, end: float, fps: float, width: int, height: int):
+def nvenc_video_args(video_bitrate: int | None) -> list[str]:
+    """HEVC NVENC settings: bitrate-matched when a target is given, else the legacy CQ 20."""
+    if video_bitrate and video_bitrate > 0:
+        return [
+            "-c:v", "hevc_nvenc", "-preset", "p6", "-tune", "hq",
+            "-rc", "vbr", "-multipass", "fullres",
+            "-b:v", str(int(video_bitrate)), "-maxrate", str(int(video_bitrate * 1.5)),
+            "-bufsize", str(int(video_bitrate * 2)),
+        ]
+    return ["-c:v", "hevc_nvenc", "-preset", "p6", "-cq", "20"]
+
+
+def open_rawvideo_encoder(source: Path, output: Path, start: float, end: float, fps: float, width: int, height: int, video_bitrate: int | None = None):
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise RuntimeError("ffmpeg must be on PATH")
@@ -887,7 +899,7 @@ def open_rawvideo_encoder(source: Path, output: Path, start: float, end: float, 
         "-f", "rawvideo", "-pix_fmt", "bgr24", "-s:v", f"{width}x{height}",
         "-r", f"{fps:.12f}", "-i", "pipe:0",
         "-map", "0:v:0", "-an",
-        "-c:v", "hevc_nvenc", "-preset", "p6", "-cq", "20", "-pix_fmt", "yuv420p",
+        *nvenc_video_args(video_bitrate), "-pix_fmt", "yuv420p",
         str(video_only),
     ]
     process = subprocess.Popen(command, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -931,7 +943,7 @@ def finish_rawvideo_encoder(
     video_only.unlink(missing_ok=True)
     return probe, time.perf_counter() - started
 
-def mux(source: Path, silent: Path, output: Path, start: float, end: float) -> tuple[dict[str, Any], float]:
+def mux(source: Path, silent: Path, output: Path, start: float, end: float, video_bitrate: int | None = None) -> tuple[dict[str, Any], float]:
     """Encode processed video once while stream-copying the original audio segment.
 
     The previous path first transcoded source audio to temporary AAC and then muxed it.
@@ -956,7 +968,7 @@ def mux(source: Path, silent: Path, output: Path, start: float, end: float) -> t
                 "-ss", f"{start:.6f}", "-t", f"{duration:.6f}", "-i", str(source),
                 "-map", "0:v:0", "-map", "1:a:0?",
                 "-map_metadata", "-1", "-map_chapters", "-1",
-                "-c:v", "hevc_nvenc", "-preset", "p6", "-cq", "20",
+                *nvenc_video_args(video_bitrate),
                 "-pix_fmt", "yuv420p",
                 "-c:a", "copy", "-shortest", str(partial),
             ], f"Direct audio-copy NVENC output attempt {attempt}")
@@ -1212,6 +1224,8 @@ def main() -> None:
             "Disabled by default; pass a non-negative value explicitly."
         ),
     )
+    parser.add_argument("--video-bitrate", type=int, default=0,
+                        help="Target video bitrate in bits/s (match the source movie). 0 = legacy constant quality (CQ 20).")
     parser.add_argument("--output", type=Path,
                         default=Path("reports/lowlight-scene/erax-production-thinned-401-d18.mkv"))
     parser.add_argument("--report", type=Path,
@@ -1294,7 +1308,8 @@ def main() -> None:
     )
     encoder_started = time.perf_counter()
     encoder, partial_output = open_rawvideo_encoder(
-        args.source_video, args.output, args.scene_start, args.scene_end, fps, width, height
+        args.source_video, args.output, args.scene_start, args.scene_end, fps, width, height,
+        video_bitrate=args.video_bitrate or None,
     )
     try:
         (written, blurred, forward_uses, backward_uses, failsafe,

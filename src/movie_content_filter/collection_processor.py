@@ -238,7 +238,37 @@ def format_timestamp(seconds: float) -> str:
     return f"{hours:02d}:{minutes:02d}:{secs:02d}.{millis:03d}"
 
 
-def create_audit_artifacts(ffmpeg: str, source: Path, report: Path, movie_folder: Path, output_name: str) -> dict[str, Any]:
+FONT_CANDIDATES = [
+    Path(r"C:\Windows\Fonts\arial.ttf"),
+    Path(r"C:\Windows\Fonts\segoeui.ttf"),
+    Path(r"C:\Windows\Fonts\consola.ttf"),
+    Path(r"C:\Windows\Fonts\calibri.ttf"),
+]
+
+
+def resolve_audit_font(requested: Path | None) -> Path | None:
+    """Return a TrueType font for drawtext.
+
+    Windows FFmpeg builds without a fontconfig config crash (0xC0000005)
+    when drawtext has no fontfile, so always pass an explicit font.
+    """
+    candidates = [requested] if requested else []
+    candidates += FONT_CANDIDATES
+    for candidate in candidates:
+        if candidate and candidate.is_file():
+            return candidate
+    return None
+
+
+def drawtext_font_option(font: Path | None) -> str:
+    if font is None:
+        return ""
+    # drawtext wants forward slashes and an escaped drive colon: C\:/Windows/...
+    value = font.as_posix().replace(":", r"\:").replace("'", r"\'")
+    return f"fontfile='{value}':"
+
+
+def create_audit_artifacts(ffmpeg: str, source: Path, report: Path, movie_folder: Path, output_name: str, font: Path | None = None) -> dict[str, Any]:
     data = load_json(report, {})
     events = data.get("blur_events", [])
     audit_dir = movie_folder / "SafeVision Audit"
@@ -246,6 +276,8 @@ def create_audit_artifacts(ffmpeg: str, source: Path, report: Path, movie_folder
     audit_dir.mkdir(parents=True, exist_ok=True)
     shots_dir.mkdir(parents=True, exist_ok=True)
     rows: list[dict[str, Any]] = []
+    screenshot_failures: list[str] = []
+    font_option = drawtext_font_option(font)
     for number, event in enumerate(events, 1):
         start, end = float(event["start_seconds"]), float(event["end_seconds"])
         midpoint = start + max(0.0, end - start) / 2
@@ -255,8 +287,21 @@ def create_audit_artifacts(ffmpeg: str, source: Path, report: Path, movie_folder
         # FFmpeg drawtext treats ':' as option separators. Escape timestamp
         # colons so text= receives the complete HH:MM:SS.mmm value.
         escaped_stamp = stamp.replace(":", r"\:")
-        drawtext = f"drawtext=text='{escaped_stamp}':x=20:y=h-th-20:fontsize=36:fontcolor=white:box=1:boxcolor=black@0.7"
-        run([ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-ss", f"{midpoint:.3f}", "-i", str(source), "-frames:v", "1", "-vf", drawtext, "-q:v", "2", str(screenshot)], f"Audit screenshot {number}/{len(events)}")
+        drawtext = f"drawtext={font_option}text='{escaped_stamp}':x=20:y=h-th-20:fontsize=36:fontcolor=white:box=1:boxcolor=black@0.7"
+        base_cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-ss", f"{midpoint:.3f}", "-i", str(source), "-frames:v", "1"]
+        label = f"Audit screenshot {number}/{len(events)}"
+        try:
+            run([*base_cmd, "-vf", drawtext, "-q:v", "2", str(screenshot)], label)
+        except RuntimeError as exc:
+            # A missing picture must never discard a finished censored movie.
+            # Retry once without the timestamp overlay, then record a warning.
+            print(f"WARNING: {exc}; retrying without timestamp overlay", flush=True)
+            try:
+                run([*base_cmd, "-q:v", "2", str(screenshot)], f"{label} (no overlay)")
+            except RuntimeError as exc2:
+                print(f"WARNING: {exc2}; continuing without this screenshot", flush=True)
+                screenshot_failures.append(name)
+                name = ""
         confidences = [float(v) for v in event.get("confidences", []) if isinstance(v, (int, float))]
         if confidences:
             min_confidence = round(min(confidences), 4)
@@ -277,7 +322,7 @@ def create_audit_artifacts(ffmpeg: str, source: Path, report: Path, movie_folder
     with csv_path.open("w", newline="", encoding="utf-8-sig") as handle:
         writer = csv.DictWriter(handle, fieldnames=fields); writer.writeheader(); writer.writerows(rows)
     shutil.copy2(report, audit_dir / "processing-report.json")
-    summary = {"movie_output": output_name, "blur_event_count": len(rows), "audit_csv": str(csv_path), "screenshots_folder": str(shots_dir)}
+    summary = {"movie_output": output_name, "blur_event_count": len(rows), "audit_csv": str(csv_path), "screenshots_folder": str(shots_dir), "audit_font": str(font) if font else None, "screenshot_failures": screenshot_failures}
     write_json(audit_dir / "audit-summary.json", summary)
     return summary
 
@@ -302,6 +347,9 @@ def main() -> None:
     parser.add_argument("--duration-tolerance", type=float, default=1.0)
     parser.add_argument("--flow-scale", type=float, default=0.333)
     parser.add_argument("--merge-gap", type=float, default=2.0)
+    parser.add_argument("--only", default="", help="Process only queue items whose title contains this text (case-insensitive).")
+    parser.add_argument("--audit-font", type=Path, default=None, help="TrueType font for screenshot timestamps (default: Arial).")
+    parser.add_argument("--no-reuse-partial", action="store_true", help="Always re-run censoring even when a valid .partial output exists.")
     args = parser.parse_args()
 
     args.project = args.project.resolve()
@@ -315,6 +363,9 @@ def main() -> None:
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise RuntimeError("ffmpeg must be on PATH")
+    audit_font = resolve_audit_font(args.audit_font)
+    if audit_font is None:
+        print("WARNING: no TrueType font found; audit screenshots will have no timestamp overlay")
 
     if not args.skip_kometa:
         kometa_python = args.kometa_dir / "venv/Scripts/python.exe"
@@ -381,6 +432,10 @@ def main() -> None:
         print("Re-run with --execute after reviewing the queue.")
         return
 
+    if args.only:
+        needle = args.only.casefold()
+        processable = [item for item in processable if needle in item.title.casefold()]
+        print(f"--only {args.only!r}: {len(processable)} matching processable movie(s)")
     if args.limit > 0:
         processable = processable[: args.limit]
 
@@ -416,39 +471,49 @@ def main() -> None:
                 args.original_archive,
             )
             print(f"Clean original archived: {archived_source}")
-            run(
-                [
-                    sys.executable,
-                    str(orchestrator),
-                    str(source),
-                    "--output",
-                    str(temporary_output),
-                    "--report",
-                    str(report),
-                    "--candidate-report",
-                    str(candidate_report),
-                    *(["--reuse-candidate-report"] if candidate_report.is_file() else []),
-                    "--workdir",
-                    str(workdir),
-                    "--resume",
-                    "--keep-workdir",
-                    "--merge-gap",
-                    str(args.merge_gap),
-                    "--flow-scale",
-                    str(args.flow_scale),
-                ],
-                f"Censor {item.title}",
-                cwd=args.project,
-            )
+            reused_partial = False
+            if not args.no_reuse_partial and temporary_output.is_file() and report.is_file():
+                try:
+                    validate_output(ffprobe, source, temporary_output, args.duration_tolerance)
+                    reused_partial = True
+                    print(f"Reusing finished censored output (skipping censoring): {temporary_output}")
+                except Exception as exc:
+                    print(f"Existing partial output is not usable ({exc}); censoring again.")
+            if not reused_partial:
+              run(
+                  [
+                      sys.executable,
+                      str(orchestrator),
+                      str(source),
+                      "--output",
+                      str(temporary_output),
+                      "--report",
+                      str(report),
+                      "--candidate-report",
+                      str(candidate_report),
+                      *(["--reuse-candidate-report"] if candidate_report.is_file() else []),
+                      "--workdir",
+                      str(workdir),
+                      "--resume",
+                      "--keep-workdir",
+                      "--merge-gap",
+                      str(args.merge_gap),
+                      "--flow-scale",
+                      str(args.flow_scale),
+                  ],
+                  f"Censor {item.title}",
+                  cwd=args.project,
+              )
             validation = validate_output(ffprobe, source, temporary_output, args.duration_tolerance)
             decode_validation = validate_source_integrity(ffmpeg, ffprobe, temporary_output)
-            audit = create_audit_artifacts(ffmpeg, temporary_output, report, movie_folder, output.name)
+            audit = create_audit_artifacts(ffmpeg, temporary_output, report, movie_folder, output.name, audit_font)
             temporary_output.replace(output)
             source.unlink(missing_ok=True)
             item.status = "completed"
             validation["archived_original"] = str(archived_source)
             validation["full_decode_validation"] = decode_validation
             validation["audit"] = audit
+            validation["reused_partial"] = reused_partial
             item.reason = json.dumps(validation)
             item.completed_at = time.time()
             print(f"Completed and validated: {output}")
