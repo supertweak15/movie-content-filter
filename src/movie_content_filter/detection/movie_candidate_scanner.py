@@ -85,12 +85,12 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Coarse full-movie EraX candidate-window scanner.")
     parser.add_argument("video", type=Path)
     parser.add_argument("--model", type=Path, default=MODEL_PATH)
-    parser.add_argument("--sample-fps", type=float, default=2.0)
-    parser.add_argument("--minimum-confidence", type=float, default=0.20)
+    parser.add_argument("--sample-fps", type=float, default=8.0)
+    parser.add_argument("--minimum-confidence", type=float, default=0.12)
     parser.add_argument("--image-size", type=int, default=640)
-    parser.add_argument("--batch-size", type=int, default=16)
+    parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--decoder", choices=("nvdec", "cpu"), default="nvdec")
-    parser.add_argument("--sample-width", type=int, default=640, help="NVDEC output width; 0 = native resolution (matches CPU path)")
+    parser.add_argument("--sample-width", type=int, default=1152, help="NVDEC output width; 0 = native resolution (matches CPU path)")
     parser.add_argument("--gpu-interp", choices=("bilinear", "bicubic", "lanczos", "nearest", "default"), default="bilinear",
                         help="scale_cuda resize method; bilinear is closest to the CPU path's OpenCV resize")
     parser.add_argument("--frame-select", choices=("exact", "fps"), default="exact",
@@ -99,8 +99,8 @@ def main() -> None:
     parser.add_argument("--pre-roll", type=float, default=3.0)
     parser.add_argument("--post-roll", type=float, default=5.0)
     parser.add_argument("--minimum-hits", type=int, default=2)
-    parser.add_argument("--half", action="store_true", help="FP16 inference (faster on RTX; re-validate windows)")
-    parser.add_argument("--prefetch-batches", type=int, default=6, help="Decoded batches buffered ahead of inference (NVDEC only)")
+    parser.add_argument("--half", action=argparse.BooleanOptionalAction, default=True, help="FP16 inference (default on; use --no-half for diagnostics)")
+    parser.add_argument("--prefetch-batches", type=int, default=4, help="Decoded batches buffered ahead of inference (NVDEC only)")
     parser.add_argument("--output", type=Path, default=Path("movie-candidate-windows.json"))
     args = parser.parse_args()
 
@@ -205,26 +205,40 @@ def main() -> None:
             reader_error: list[BaseException] = []
             stop_reader = threading.Event()
 
+            def read_exact(stream, wanted: int) -> bytes:
+                chunks: list[bytes] = []
+                received = 0
+                while received < wanted:
+                    part = stream.read(wanted - received)
+                    if not part:
+                        break
+                    chunks.append(part)
+                    received += len(part)
+                return b"".join(chunks)
+
             def reader() -> None:
                 try:
                     stream = decoder_process.stdout
                     sample_index = 0
-                    frames: list = []
-                    numbers: list[int] = []
+                    batch_bytes = frame_bytes * args.batch_size
                     while not stop_reader.is_set():
-                        payload = stream.read(frame_bytes)
+                        payload = read_exact(stream, batch_bytes)
                         if not payload:
                             break
-                        if len(payload) != frame_bytes:
-                            raise RuntimeError(f"Short raw frame from FFmpeg: {len(payload)} of {frame_bytes} bytes")
-                        frames.append(np.frombuffer(payload, dtype=np.uint8).reshape(sample_height, args.sample_width, 3))
-                        numbers.append(sample_index * step)
-                        sample_index += 1
-                        if len(frames) >= args.batch_size:
-                            batches.put((frames, numbers))
-                            frames, numbers = [], []
-                    if frames:
+                        if len(payload) % frame_bytes != 0:
+                            raise RuntimeError(
+                                f"Raw chunk is not frame aligned: {len(payload)} bytes for {frame_bytes}-byte frames"
+                            )
+                        count = len(payload) // frame_bytes
+                        array = np.frombuffer(payload, dtype=np.uint8).reshape(
+                            count, sample_height, args.sample_width, 3
+                        )
+                        frames = [array[i] for i in range(count)]
+                        numbers = [(sample_index + i) * step for i in range(count)]
+                        sample_index += count
                         batches.put((frames, numbers))
+                        if count < args.batch_size:
+                            break
                 except BaseException as error:  # surfaced on the main thread
                     reader_error.append(error)
                 finally:
@@ -279,6 +293,8 @@ def main() -> None:
         "frame_select": args.frame_select,
         "gpu_interp": args.gpu_interp,
         "sample_width": args.sample_width,
+        "read_chunk_frames": args.batch_size,
+        "production_profile": "recall-safe-1152-bgr24-fp16-chunk32-v1",
         "candidate_window_count": len(windows),
         "candidate_duration_seconds": round(sum(w.duration_seconds for w in windows),3),
         "candidate_windows": [asdict(w) for w in windows],

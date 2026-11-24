@@ -482,6 +482,114 @@ def load_checkpoint(path: Path) -> SegmentResult:
     return SegmentResult(**load_json(path))
 
 
+def spatial_detection_points(report: dict[str, Any]) -> list[tuple[float, dict[str, Any]]]:
+    spatial = {
+        "NIPPLE_EXPOSED", "MALE_GENITALIA_EXPOSED", "FEMALE_GENITALIA_EXPOSED",
+        "ANUS_EXPOSED", "BUTTOCKS_EXPOSED",
+    }
+    fps_value = report.get("fps") or report.get("source_fps") or report.get("video_fps")
+    fps = float(fps_value) if isinstance(fps_value, (int, float)) else None
+    points: list[tuple[float, dict[str, Any]]] = []
+    for item in report.get("detections", []):
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("normalized_class") or "") not in spatial:
+            continue
+        stamp = detection_time_seconds(item, 0.0, fps)
+        if stamp is not None:
+            points.append((stamp, item))
+    return sorted(points, key=lambda value: value[0])
+
+def recovery_spans(
+    report: dict[str, Any], candidate_start: float, candidate_end: float,
+    tail_start: float = 0.50, maximum_extension: float = 3.0,
+) -> list[tuple[float, float]]:
+    points = spatial_detection_points(report)
+    if not points:
+        return []
+    clusters: list[list[float]] = [[points[0][0]]]
+    for stamp, _ in points[1:]:
+        if stamp - clusters[-1][-1] <= tail_start:
+            clusters[-1].append(stamp)
+        else:
+            clusters.append([stamp])
+    spans: list[tuple[float, float]] = []
+    for cluster in clusters:
+        start = max(candidate_start, cluster[-1] + tail_start)
+        end = min(candidate_end, cluster[-1] + maximum_extension)
+        if end - start >= 0.25:
+            spans.append((start, end))
+    return spans
+
+def append_conditional_gap_recovery(
+    *, python: str, ffmpeg: str, dense_scanner: Path, candidate_clip: Path,
+    dense_report: Path, candidate_start: float, candidate_end: float,
+    temporary: Path, segment_index: int,
+) -> int:
+    dense_data = load_json(dense_report)
+    if (dense_data.get("conditional_gap_recovery") or {}).get("enabled") is True:
+        return 0
+    spans = recovery_spans(dense_data, candidate_start, candidate_end)
+    if not spans:
+        return 0
+    base_times = [stamp for stamp, _ in spatial_detection_points(dense_data)]
+    recovered: list[dict[str, Any]] = []
+    fps_value = dense_data.get("fps") or dense_data.get("source_fps") or dense_data.get("video_fps") or 24.0
+    fps = float(fps_value)
+    spatial = {
+        "NIPPLE_EXPOSED", "MALE_GENITALIA_EXPOSED", "FEMALE_GENITALIA_EXPOSED",
+        "ANUS_EXPOSED", "BUTTOCKS_EXPOSED",
+    }
+    for recovery_index, (absolute_start, absolute_end) in enumerate(spans, start=1):
+        local_start = absolute_start - candidate_start
+        local_end = absolute_end - candidate_start
+        recovery_clip = temporary / f"recovery-{segment_index:04}-{recovery_index:02}.mkv"
+        recovery_report = temporary / f"recovery-{segment_index:04}-{recovery_index:02}.json"
+        extract_candidate(ffmpeg, candidate_clip, local_start, local_end, recovery_clip)
+        run(
+            [
+                python, str(dense_scanner), str(recovery_clip),
+                "--movie-offset", f"{absolute_start:.6f}",
+                "--minimum-confidence", "0.05",
+                "--inference-resolution", "1280",
+                "--recovery-resolution", "1280",
+                "--gamma", "0.55",
+                "--output", str(recovery_report),
+            ],
+            f"Conditional gap recovery candidate {segment_index:04} span {recovery_index:02}",
+        )
+        for item in load_json(recovery_report).get("detections", []):
+            if not isinstance(item, dict):
+                continue
+            label = str(item.get("normalized_class") or "")
+            confidence = float(item.get("confidence") or 0.0)
+            stamp = detection_time_seconds(item, absolute_start, fps)
+            if label not in spatial or confidence < 0.18 or stamp is None:
+                continue
+            if not any(abs(stamp - base_time) <= 3.0 for base_time in base_times):
+                continue
+            adjusted = dict(item)
+            local_frame = int(item.get("frame_number") or 0)
+            adjusted["frame_number"] = int(round(local_start * fps)) + local_frame
+            adjusted["clip_seconds"] = local_start + float(item.get("clip_seconds") or local_frame / fps)
+            adjusted["conditional_gap_recovery"] = True
+            recovered.append(adjusted)
+    if recovered:
+        dense_data["detections"] = sorted(
+            [*dense_data.get("detections", []), *recovered],
+            key=lambda item: (int(item.get("frame_number") or 0), str(item.get("normalized_class") or "")),
+        )
+        dense_data["conditional_gap_recovery"] = {
+            "enabled": True,
+            "rule": "extend_existing_positive_scene_only",
+            "minimum_confidence": 0.18,
+            "inference_resolution": 1280,
+            "gamma": 0.55,
+            "detections_added": len(recovered),
+        }
+        dense_report.write_text(json.dumps(dense_data, indent=2), encoding="utf-8")
+    return len(recovered)
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="End-to-end candidate-window movie censorship orchestrator."
@@ -603,6 +711,9 @@ def main() -> None:
         "candidate_report": str(args.candidate_report.resolve()),
         "merge_gap_seconds": args.merge_gap,
         "flow_scale": args.flow_scale,
+        "coarse_profile": "recall-safe-1152-bgr24-fp16-chunk32-v1",
+        "conditional_gap_recovery": "1280-gamma055-conf018-existing-positive-only-v1",
+        "generic_max_flow_seconds": 1.0,
     }
     manifest_path = temporary / "manifest.json"
     if args.resume and manifest_path.exists():
@@ -754,6 +865,16 @@ def main() -> None:
                 ))
             else:
                 print(f"[Resume candidate {index:04}] Reusing dense report", flush=True)
+            recovery_started = time.perf_counter()
+            recovery_added = append_conditional_gap_recovery(
+                python=python, ffmpeg=ffmpeg, dense_scanner=dense_scanner,
+                candidate_clip=candidate_clip, dense_report=dense_report,
+                candidate_start=start, candidate_end=end, temporary=temporary, segment_index=index,
+            )
+            add_stage("conditional_gap_recovery", time.perf_counter() - recovery_started)
+            if recovery_added:
+                print(f"[Conditional recovery candidate {index:04}] Added {recovery_added} spatial anchor(s)", flush=True)
+                merged_report.unlink(missing_ok=True)
             if not (args.resume and yolo26_report.is_file()):
                 timed("yolo26_scan", lambda: run([python, str(yolo26_scanner), str(candidate_clip), "--model", str(yolo26_model), "--movie-offset", f"{start:.6f}", "--output", str(yolo26_report)], f"YOLO26 breast scan candidate {index:04}"))
             if not (args.resume and merged_report.is_file()):
@@ -794,7 +915,7 @@ def main() -> None:
                     "--scene-end", f"{segment_duration:.6f}",
                     "--flow-scale", f"{args.flow_scale:.6f}",
                     "--flow-workers", "10",
-                    "--max-flow-seconds", "0.5",
+                    "--max-flow-seconds", "1.0",
                     "--nipple-max-flow-seconds", "3",
                     "--flow-chunk-seconds", "60",
                     "--flow-overlap-seconds", "3",
