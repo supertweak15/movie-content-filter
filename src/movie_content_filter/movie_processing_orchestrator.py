@@ -14,6 +14,27 @@ from pathlib import Path
 from typing import Any
 
 
+def emit_progress(percent: float, stage: str, **details: Any) -> None:
+    payload = {"percent": round(max(0.0, min(100.0, percent)), 1), "stage": stage, **details}
+    print("SAFEVISION_PROGRESS " + json.dumps(payload, separators=(",", ":")), flush=True)
+
+SHADOW_FILTER_VERSION = "transient-v1"
+
+def classify_shadow_event(event: dict[str, Any]) -> dict[str, Any]:
+    duration = float(event.get("duration_seconds") or 0.0)
+    detection_count = int(event.get("detection_count") or 0)
+    max_confidence = float(event.get("max_confidence") or 0.0)
+    would_suppress = (
+        duration <= 0.10
+        and detection_count <= 2
+        and max_confidence < 0.50
+    )
+    return {
+        "rule_version": SHADOW_FILTER_VERSION,
+        "decision": "would_suppress" if would_suppress else "keep",
+        "reason": "transient_low_evidence" if would_suppress else "does_not_match_transient_rule",
+    }
+
 @dataclass
 class Window:
     start: float
@@ -115,11 +136,18 @@ VIDEO_ENCODE: dict[str, Any] = {"bitrate": None, "factor": 1.0}
 
 
 def probe_source_video_bitrate(ffprobe: str, movie: Path) -> int | None:
-    """Best-effort video bitrate (bits/s) of the source's first video stream."""
+    """Estimate source video bitrate from physical size and duration.
+
+    Stream bitrate tags in remuxed/re-encoded media can describe an upstream
+    encode rather than the bytes actually present in this file.  Treat the
+    measured whole-file bitrate as the hard ceiling and subtract measured or
+    conservative audio estimates to obtain a realistic video target.
+    """
     result = subprocess.run(
         [
             ffprobe, "-v", "error",
-            "-show_entries", "format=bit_rate:stream=index,codec_type,bit_rate:stream_tags=BPS,BPS-eng",
+            "-show_entries",
+            "format=duration,size,bit_rate:stream=index,codec_type,bit_rate:stream_tags=BPS,BPS-eng",
             "-of", "json", str(movie),
         ],
         capture_output=True, text=True, check=False,
@@ -131,29 +159,46 @@ def probe_source_video_bitrate(ffprobe: str, movie: Path) -> int | None:
     except json.JSONDecodeError:
         return None
 
+    def positive_int(value: Any) -> int | None:
+        try:
+            parsed = int(value)
+            return parsed if parsed > 0 else None
+        except (TypeError, ValueError):
+            return None
+
     def stream_rate(stream: dict[str, Any]) -> int | None:
         tags = stream.get("tags") or {}
         for value in (stream.get("bit_rate"), tags.get("BPS"), tags.get("BPS-eng")):
-            try:
-                if value is not None and int(value) > 0:
-                    return int(value)
-            except (TypeError, ValueError):
-                continue
+            parsed = positive_int(value)
+            if parsed:
+                return parsed
         return None
 
-    streams = payload.get("streams", [])
-    video = [s for s in streams if s.get("codec_type") == "video"]
-    if video and stream_rate(video[0]):
-        return stream_rate(video[0])
+    fmt = payload.get("format", {})
     try:
-        total = int(payload.get("format", {}).get("bit_rate") or 0)
-    except (TypeError, ValueError):
-        total = 0
-    if total <= 0:
+        duration = float(fmt.get("duration") or 0.0)
+        size = int(fmt.get("size") or movie.stat().st_size)
+    except (TypeError, ValueError, OSError):
         return None
-    # Container total minus audio; unknown audio tracks are assumed 384 kb/s each.
-    audio = sum(stream_rate(s) or 384_000 for s in streams if s.get("codec_type") == "audio")
-    return max(total - audio, total // 2)
+    if duration <= 0 or size <= 0:
+        return None
+
+    measured_total = int(size * 8 / duration)
+    streams = payload.get("streams", [])
+    audio_streams = [s for s in streams if s.get("codec_type") == "audio"]
+    audio_total = 0
+    for stream in audio_streams:
+        tagged = stream_rate(stream)
+        # Never let stale metadata claim more than half of the physical file for
+        # one audio track.  Unknown tracks use a conservative 384 kb/s estimate.
+        audio_total += min(tagged, measured_total // 2) if tagged else 384_000
+
+    # Preserve at least half the measured bitrate for video on unusual files,
+    # while reserving a small 1% allowance for container overhead.
+    overhead = max(32_000, int(measured_total * 0.01))
+    estimated_video = measured_total - audio_total - overhead
+    target = max(estimated_video, measured_total // 2)
+    return min(target, measured_total)
 
 
 def video_encode_args() -> list[str]:
@@ -203,10 +248,34 @@ def concat_segments(
         )
 
     concat_file = workdir / "concat-duration-fixed.txt"
-    # Let FFmpeg derive each segment duration from the media itself.
-    concat_file.write_text(
-        "".join(f"file '{path.as_posix()}'\n" for path in segments),
-        encoding="utf-8",
+    # The encoded HEVC files may contain a small amount of padded media beyond
+    # the authoritative segment boundary.  If the concat demuxer derives duration
+    # from the physical files, those small overages accumulate and the rebuilt
+    # video drifts late against the untouched source audio.  Pin every concat
+    # entry to the planned checkpoint duration instead.
+    concat_lines: list[str] = []
+    planned_total = 0.0
+    for path, result in zip(segments, results, strict=True):
+        planned = float(result.end) - float(result.start)
+        if planned <= 0:
+            raise RuntimeError(
+                f"Invalid planned duration for segment {result.index}: {planned:.6f}s"
+            )
+        planned_total += planned
+        concat_lines.append(f"file '{path.as_posix()}'\n")
+        concat_lines.append(f"duration {planned:.6f}\n")
+    planned_delta = abs(planned_total - target_duration)
+    if planned_delta > 0.050:
+        raise RuntimeError(
+            "Planned segment timeline does not match source duration: "
+            f"segments={planned_total:.6f}s source={target_duration:.6f}s "
+            f"delta={planned_delta:.6f}s tolerance=0.050s"
+        )
+    concat_file.write_text("".join(concat_lines), encoding="utf-8")
+    print(
+        f"Concat timeline: {len(results)} segment(s), planned={planned_total:.3f}s, "
+        f"source={target_duration:.3f}s, delta={planned_delta:.3f}s",
+        flush=True,
     )
     # Video comes from the processed segments; audio, subtitles, chapters and
     # metadata are copied untouched from the original movie, so audio size and
@@ -450,7 +519,7 @@ def main() -> None:
     VIDEO_ENCODE["factor"] = args.video_bitrate_factor
     if VIDEO_ENCODE["bitrate"]:
         print(
-            f"Source video bitrate: {VIDEO_ENCODE['bitrate'] / 1e6:.2f} Mb/s -> "
+            f"Measured source video target: {VIDEO_ENCODE['bitrate'] / 1e6:.2f} Mb/s -> "
             f"unchanged segments target {VIDEO_ENCODE['bitrate'] * args.video_bitrate_factor / 1e6:.2f} Mb/s",
             flush=True,
         )
@@ -482,6 +551,7 @@ def main() -> None:
     clear_summary: list[dict[str, Any]] = []
 
     started = time.perf_counter()
+    emit_progress(1.0, "initializing")
     reuse_candidate_report = args.reuse_candidate_report or args.skip_coarse_scan
     if reuse_candidate_report:
         candidate_data = load_json(args.candidate_report)
@@ -489,6 +559,7 @@ def main() -> None:
             candidate_data, args.movie, ffprobe, args.candidate_duration_tolerance
         )
     else:
+        emit_progress(5.0, "coarse scan")
         run(
             [
                 python, str(candidate_scanner), str(args.movie),
@@ -505,6 +576,7 @@ def main() -> None:
         movie_duration,
     )
     segments = build_segments(windows, movie_duration)
+    emit_progress(18.0, "processing plan ready", segments=len(segments), candidates=len(windows))
 
     print("\nMovie processing plan")
     print("=" * 78)
@@ -579,6 +651,9 @@ def main() -> None:
         )
         write_checkpoint(checkpoint, segment_result)
         results_by_index[index] = segment_result
+        completed_segments = len(results_by_index)
+        segment_percent = 18.0 + (72.0 * completed_segments / max(1, len(segments)))
+        emit_progress(segment_percent, "processing segments", completed=completed_segments, total=len(segments))
 
     def unchanged_job(
         index: int, source: Path, source_start: float, source_end: float,
@@ -747,6 +822,7 @@ def main() -> None:
         results.extend(results_by_index[index] for index in range(1, len(segments) + 1))
         outputs.extend(segment_paths(index)[0] for index in range(1, len(segments) + 1))
 
+        emit_progress(92.0, "assembling final movie")
         timed("assemble", lambda: concat_segments(
             ffmpeg,
             outputs,
@@ -757,16 +833,23 @@ def main() -> None:
             args.movie,
         ))
 
+        emit_progress(96.0, "validating assembled movie")
         assembled_duration = probe_duration(ffprobe, args.output)
         assembled_delta = abs(assembled_duration - movie_duration)
-        if assembled_delta > 1.0:
+        if assembled_delta > 0.500:
             raise RuntimeError(
                 "Final output duration mismatch: "
                 f"source={movie_duration:.3f}s output={assembled_duration:.3f}s "
-                f"delta={assembled_delta:.3f}s tolerance=1.000s"
+                f"delta={assembled_delta:.3f}s tolerance=0.500s"
             )
 
         blur_events.sort(key=lambda event: event["start_seconds"])
+        for event in blur_events:
+            event["shadow_filter"] = classify_shadow_event(event)
+        shadow_suppressed = [
+            event for event in blur_events
+            if event["shadow_filter"]["decision"] == "would_suppress"
+        ]
         total = time.perf_counter() - started
         payload = {
             "movie": str(args.movie.resolve()),
@@ -782,6 +865,20 @@ def main() -> None:
             "segments": [asdict(result) for result in results],
             "blur_events": blur_events,
             "blur_event_count": len(blur_events),
+            "shadow_filter": {
+                "enabled": True,
+                "enforcement": False,
+                "rule_version": SHADOW_FILTER_VERSION,
+                "actual_blur_events": len(blur_events),
+                "would_keep": len(blur_events) - len(shadow_suppressed),
+                "would_suppress": len(shadow_suppressed),
+                "rendering_changed": False,
+                "rule": {
+                    "duration_seconds_lte": 0.10,
+                    "detection_count_lte": 2,
+                    "max_confidence_lt": 0.50,
+                },
+            },
             "reviewed_clear": {
                 "path": str(args.reviewed_clear.resolve()) if args.reviewed_clear else None,
                 "ranges": reviewed_clear,
@@ -795,6 +892,7 @@ def main() -> None:
             "processing_fps_equivalent": round(movie_duration * 24 / max(total, 1e-9), 3),
         }
         args.report.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        emit_progress(100.0, "movie processing complete", blurs=len(blur_events))
 
         print("\nFull movie processing complete")
         print("=" * 78)
@@ -806,6 +904,11 @@ def main() -> None:
         print(f"Report: {args.report.resolve()}")
         print(f"Elapsed: {total:.2f} sec")
         print(f"Equivalent 24 FPS throughput: {payload['processing_fps_equivalent']:.2f} FPS")
+        print(
+            f"Shadow filter {SHADOW_FILTER_VERSION}: "
+            f"would keep {len(blur_events) - len(shadow_suppressed)}/{len(blur_events)}, "
+            f"would suppress {len(shadow_suppressed)}; rendering changed: NO"
+        )
         print("Stage time (background encodes overlap other stages):")
         for name, value in sorted(stage_seconds.items(), key=lambda item: -item[1]):
             print(f"  {name:<32} {value:8.1f} sec")

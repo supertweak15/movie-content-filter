@@ -3,11 +3,13 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import logging
 import os
 import re
 import shutil
 import subprocess
 import sys
+import traceback
 import time
 import urllib.parse
 import urllib.request
@@ -17,6 +19,65 @@ from pathlib import Path
 from typing import Any
 
 VIDEO_EXTENSIONS = {".mkv", ".mp4", ".m4v", ".avi", ".mov", ".webm"}
+
+LOGGER = logging.getLogger("safevision.collection")
+
+def format_duration(seconds: float | None) -> str:
+    if seconds is None or seconds < 0:
+        return "calculating..."
+    total = int(round(seconds))
+    days, rem = divmod(total, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes, secs = divmod(rem, 60)
+    if days:
+        return f"{days}d {hours:02d}h {minutes:02d}m"
+    if hours:
+        return f"{hours:02d}h {minutes:02d}m {secs:02d}s"
+    return f"{minutes:02d}m {secs:02d}s"
+
+def setup_logging(project: Path) -> Path:
+    log_dir = project / "reports" / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    path = log_dir / f"collection-{stamp}.log"
+    handler = logging.FileHandler(path, encoding="utf-8")
+    handler.setFormatter(logging.Formatter("%(asctime)s | %(levelname)s | %(message)s"))
+    LOGGER.handlers.clear()
+    LOGGER.addHandler(handler)
+    LOGGER.setLevel(logging.INFO)
+    LOGGER.propagate = False
+    return path
+
+def render_progress(position: int, total: int, title: str, movie_percent: float, run_started: float) -> None:
+    fraction = max(0.0, min(1.0, movie_percent / 100.0))
+    units_done = (position - 1) + fraction
+    overall = (units_done / total * 100.0) if total else 100.0
+    elapsed = time.perf_counter() - run_started
+    eta = None if units_done <= 0.02 else elapsed / units_done * max(0.0, total - units_done)
+    line = (f"[{position}/{total}] {title} | Movie {movie_percent:5.1f}% | "
+            f"Overall {overall:5.1f}% | ETA {format_duration(eta)}")
+    print("\r" + line.ljust(118), end="", flush=True)
+
+def run_streaming(command: list[str], description: str, cwd: Path | None = None, progress=None) -> None:
+    LOGGER.info("START %s | cwd=%s | command=%s", description, cwd, subprocess.list2cmdline(command))
+    process = subprocess.Popen(
+        command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, encoding="utf-8", errors="replace", bufsize=1,
+    )
+    assert process.stdout is not None
+    for raw in process.stdout:
+        line = raw.rstrip("\r\n")
+        LOGGER.info("%s | %s", description, line)
+        if line.startswith("SAFEVISION_PROGRESS ") and progress is not None:
+            try:
+                payload = json.loads(line[len("SAFEVISION_PROGRESS "):])
+                progress(float(payload.get("percent", 0.0)), str(payload.get("stage", "processing")))
+            except Exception:
+                LOGGER.exception("Could not parse orchestrator progress line: %s", line)
+    returncode = process.wait()
+    LOGGER.info("END %s | exit_code=%s", description, returncode)
+    if returncode != 0:
+        raise RuntimeError(f"{description} failed with exit code {returncode}")
 
 
 @dataclass
@@ -46,9 +107,12 @@ def write_json(path: Path, payload: Any) -> None:
 
 
 def run(command: list[str], description: str, cwd: Path | None = None) -> None:
-    print(f"\n[{description}]", flush=True)
-    print(" ".join(command), flush=True)
-    result = subprocess.run(command, cwd=cwd, check=False)
+    LOGGER.info("START %s | cwd=%s | command=%s", description, cwd, subprocess.list2cmdline(command))
+    result = subprocess.run(command, cwd=cwd, check=False, capture_output=True, text=True)
+    if result.stdout:
+        LOGGER.info("%s stdout:\n%s", description, result.stdout.rstrip())
+    if result.stderr:
+        LOGGER.warning("%s stderr:\n%s", description, result.stderr.rstrip())
     if result.returncode != 0:
         raise RuntimeError(f"{description} failed with exit code {result.returncode}")
 
@@ -401,6 +465,8 @@ def main() -> None:
 
     args.project = args.project.resolve()
     args.original_archive = args.original_archive.resolve()
+    log_path = setup_logging(args.project)
+    LOGGER.info("SafeVision collection run started | argv=%s", sys.argv)
     orchestrator = args.project / "src/movie_content_filter/movie_processing_orchestrator.py"
     if not orchestrator.is_file():
         raise FileNotFoundError(orchestrator)
@@ -432,7 +498,6 @@ def main() -> None:
     state = load_json(state_path, {"movies": {}})
     movies_state: dict[str, Any] = state.setdefault("movies", {})
 
-    print(f"\nPlex label queue: {len(queue)} movie(s) with {args.plex_label!r}")
     processable: list[QueueItem] = []
     for item in queue:
         source = Path(item.source) if item.source else None
@@ -471,21 +536,37 @@ def main() -> None:
         prior_status = movies_state.get(state_key, {}).get("status")
         if prior_status not in {"completed", "failed_source_integrity"}:
             movies_state[state_key] = asdict(item)
-        print(f"- {item.title} ({item.year or 'unknown'}): {item.status} | {item.source or 'NO PATH'}")
+        LOGGER.info("QUEUE | %s (%s) | %s | %s | %s", item.title, item.year or "unknown", item.status, item.source or "NO PATH", item.reason or "")
 
     write_json(state_path, state)
     if not args.execute:
-        print(f"\nDry run only. Processable movies: {len(processable)}")
-        print("Re-run with --execute after reviewing the queue.")
+        print("SafeVision Queue Review")
+        print("=" * 60)
+        print(f"Movies with Plex label: {len(queue)}")
+        print(f"Movies to process:      {len(processable)}")
+        print(f"Log: {log_path}")
+        print("\nRun with --execute after reviewing the queue.")
         return
 
     if args.only:
         needle = args.only.casefold()
         processable = [item for item in processable if needle in item.title.casefold()]
-        print(f"--only {args.only!r}: {len(processable)} matching processable movie(s)")
+        LOGGER.info("--only %r selected %d movie(s)", args.only, len(processable))
     if args.limit > 0:
         processable = processable[: args.limit]
-
+    total_movies = len(processable)
+    run_started = time.perf_counter()
+    run_completed = 0
+    run_failed = 0
+    total_blurs = 0
+    print("SafeVision Production Run")
+    print("=" * 60)
+    print(f"Movies to process: {total_movies}")
+    print(f"Run log: {log_path}")
+    print("=" * 60)
+    if not total_movies:
+        print("Nothing needs processing.")
+        return
     for position, item in enumerate(processable, start=1):
         state_key = item.rating_key or f"{item.title}-{item.year}"
         source = Path(str(item.source))
@@ -506,28 +587,34 @@ def main() -> None:
         movies_state[state_key] = asdict(item)
         write_json(state_path, state)
 
-        print(f"\n[{position}/{len(processable)}] Processing {item.title} ({item.year or 'unknown'})")
+        display_title = f"{item.title} ({item.year or 'unknown'})"
+        movie_started = time.perf_counter()
+        print(f"\n[{position}/{total_movies}] {display_title}")
+        render_progress(position, total_movies, display_title, 0.0, run_started)
+        def progress_update(percent: float, stage: str) -> None:
+            render_progress(position, total_movies, display_title, percent, run_started)
+            LOGGER.info("PROGRESS | %s | %.1f%% | %s", display_title, percent, stage)
         try:
             integrity = validate_source_integrity(ffmpeg, ffprobe, source)
-            print(
-                f"Source integrity passed: {source.name} "
-                f"({integrity['advertised_duration']:.3f}s, readable to EOF)"
-            )
+            LOGGER.info("Source integrity passed: %s (%.3fs, readable to EOF)", source.name, integrity["advertised_duration"])
+            progress_update(2.0, "source integrity validated")
             archived_source = ensure_archived_original(
                 source,
                 args.original_archive,
             )
-            print(f"Clean original archived: {archived_source}")
+            LOGGER.info("Clean original archived: %s", archived_source)
+            progress_update(4.0, "original archived")
             reused_partial = False
             if not args.no_reuse_partial and temporary_output.is_file() and report.is_file():
                 try:
                     validate_output(ffprobe, source, temporary_output, args.duration_tolerance)
                     reused_partial = True
-                    print(f"Reusing finished censored output (skipping censoring): {temporary_output}")
+                    LOGGER.info("Reusing finished censored output: %s", temporary_output)
+                    progress_update(90.0, "reusing completed partial output")
                 except Exception as exc:
-                    print(f"Existing partial output is not usable ({exc}); censoring again.")
+                    LOGGER.warning("Existing partial output is not usable (%s); censoring again", exc)
             if not reused_partial:
-              run(
+              run_streaming(
                   [
                       sys.executable,
                       str(orchestrator),
@@ -550,10 +637,12 @@ def main() -> None:
                   ],
                   f"Censor {item.title}",
                   cwd=args.project,
+                  progress=progress_update,
               )
             validation = validate_output(ffprobe, source, temporary_output, args.duration_tolerance)
             decode_validation = validate_output_decode(ffmpeg, ffprobe, temporary_output, prefer_gpu=not args.cpu_decode_check)
-            print(f"Output decode check passed on {decode_validation['decoder'].upper()} in {decode_validation['decode_seconds']}s", flush=True)
+            LOGGER.info("Output decode check passed on %s in %ss", decode_validation["decoder"].upper(), decode_validation["decode_seconds"])
+            progress_update(96.0, "output validated")
             audit = create_audit_artifacts(ffmpeg, temporary_output, report, movie_folder, output.name, audit_font)
             if not args.no_source_policy:
                 audit["source_policy"] = run_source_policy(args.project, slug, item.title, item.year, movie_folder / "SafeVision Audit")
@@ -566,7 +655,13 @@ def main() -> None:
             validation["reused_partial"] = reused_partial
             item.reason = json.dumps(validation)
             item.completed_at = time.time()
-            print(f"Completed and validated: {output}")
+            blur_count = int(audit.get("blur_event_count", 0))
+            total_blurs += blur_count
+            run_completed += 1
+            render_progress(position, total_movies, display_title, 100.0, run_started)
+            print()
+            print(f"COMPLETED | {display_title} | Blurs: {blur_count} | Time: {format_duration(time.perf_counter() - movie_started)}")
+            LOGGER.info("COMPLETED | %s | blurs=%d | output=%s", display_title, blur_count, output)
         except Exception as exc:
             message = str(exc)
             if message.startswith("Source integrity check failed for"):
@@ -574,14 +669,23 @@ def main() -> None:
             else:
                 item.status = "failed"
             item.reason = message
-            print(f"FAILED: {item.title}: {exc}", file=sys.stderr)
+            run_failed += 1
+            print()
+            print(f"FAILED | {display_title} | See log: {log_path}", file=sys.stderr)
+            LOGGER.error("FAILED | %s | %s\n%s", display_title, exc, traceback.format_exc())
         movies_state[state_key] = asdict(item)
         write_json(state_path, state)
 
-    completed = sum(value.get("status") == "completed" for value in movies_state.values())
-    failed = sum(value.get("status") == "failed" for value in movies_state.values())
-    print(f"\nCollection run finished. Completed={completed} Failed={failed}")
+    elapsed = time.perf_counter() - run_started
+    print("\nSafeVision Run Complete")
+    print("=" * 60)
+    print(f"Processed successfully: {run_completed}")
+    print(f"Failed:                 {run_failed}")
+    print(f"Total blurs:            {total_blurs}")
+    print(f"Total run time:         {format_duration(elapsed)}")
     print(f"State: {state_path}")
+    print(f"Log:   {log_path}")
+    LOGGER.info("RUN COMPLETE | completed=%d failed=%d blurs=%d elapsed=%.3fs", run_completed, run_failed, total_blurs, elapsed)
 
 
 if __name__ == "__main__":
