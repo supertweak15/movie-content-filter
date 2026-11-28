@@ -99,7 +99,6 @@ def main() -> None:
     parser.add_argument("--pre-roll", type=float, default=3.0)
     parser.add_argument("--post-roll", type=float, default=5.0)
     parser.add_argument("--minimum-hits", type=int, default=2)
-    parser.add_argument("--half", action=argparse.BooleanOptionalAction, default=True, help="FP16 inference (default on; use --no-half for diagnostics)")
     parser.add_argument("--prefetch-batches", type=int, default=4, help="Decoded batches buffered ahead of inference (NVDEC only)")
     parser.add_argument("--output", type=Path, default=Path("movie-candidate-windows.json"))
     args = parser.parse_args()
@@ -133,8 +132,7 @@ def main() -> None:
             conf=args.minimum_confidence, device=0,
             verbose=False, save=False, batch=len(frames),
         )
-        if args.half:
-            predict_options["half"] = True
+        predict_options["quantize"] = 16
         results = model.predict(**predict_options)
         for frame_number, result in zip(numbers, results):
             if result.boxes is None:
@@ -289,7 +287,7 @@ def main() -> None:
         "processing_sample_fps": round(sampled/max(elapsed,1e-9),3),
         "decoder": args.decoder,
         "batch_size": args.batch_size,
-        "half": bool(args.half),
+        "quantize": 16,
         "frame_select": args.frame_select,
         "gpu_interp": args.gpu_interp,
         "sample_width": args.sample_width,
@@ -316,3 +314,5 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+

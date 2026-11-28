@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import shutil
 import subprocess
@@ -1039,20 +1040,21 @@ def create_keyframes_from_source(
 
 def render_chunked(
     source: Path, start_frame: int, end_frame: int, fps: float,
-    keyframes: list[Keyframe], frame_sink: Any, width: int, height: int,
+    detections: list[Detection], frame_sink: Any, width: int, height: int,
     flow_scale: float, flow_workers: int, chunk_seconds: float, overlap_seconds: float,
     max_flow_seconds: float, nipple_max_flow_seconds: float | None,
     dilation: int, blur_kernel: int, feather: int, failsafe_start: float,
-    device: torch.device,
-) -> tuple[int, int, int, int, int, float, float, int]:
+    device: torch.device, model_name: str, prompt_shrink: float,
+    memory_ceiling_gb: float,
+):
     """Bound RAM by decoding, flowing, rendering, and releasing one chunk at a time."""
     total = end_frame - start_frame + 1
     chunk_frames = max(2, round(chunk_seconds * fps))
     overlap_frames = max(1, round(overlap_seconds * fps))
     writer = frame_sink
-    tracks = build_spatial_tracks(keyframes)
-    print(f"Spatial mask tracks: {len(tracks)} from {len(keyframes)} retained keyframes", flush=True)
     written = blurred = failsafe = 0
+    total_keyframes = keyframe_failures = total_tracks = 0
+    sam_keyframes_seconds = 0.0
     flow_seconds = render_seconds = 0.0
     chunk_decode_seconds = propagation_seconds = chunk_cleanup_seconds = 0.0
     mask_upscale_combine_seconds = morphology_seconds = gpu_blur_seconds = writer_seconds = 0.0
@@ -1075,6 +1077,28 @@ def render_chunked(
             actual_core_end = min(core_end, actual_ext_end)
             if actual_core_end <= core_start:
                 break
+            try:
+                import psutil  # type: ignore
+                used_gb = (psutil.virtual_memory().total - psutil.virtual_memory().available) / (1024 ** 3)
+                if used_gb >= memory_ceiling_gb:
+                    raise RuntimeError(
+                        f"Renderer memory ceiling reached before chunk {chunk_count + 1}: "
+                        f"system used={used_gb:.2f} GB; prior segment checkpoints remain safe"
+                    )
+            except ImportError:
+                pass
+            absolute_ext_start = start_frame + ext_start
+            absolute_ext_end = start_frame + actual_ext_end - 1
+            chunk_detections = [d for d in detections if absolute_ext_start <= d.frame_number <= absolute_ext_end]
+            keyframes, chunk_failures, chunk_sam_seconds = create_keyframes(
+                frames, chunk_detections, absolute_ext_start, model_name, width, height, prompt_shrink
+            )
+            total_keyframes += len(keyframes)
+            keyframe_failures += chunk_failures
+            sam_keyframes_seconds += chunk_sam_seconds
+            tracks = build_spatial_tracks(keyframes)
+            total_tracks += len(tracks)
+            print(f"Chunk {chunk_count + 1} SAM: {len(keyframes)} keyframes, {len(tracks)} tracks", flush=True)
             forward, backward, cuts, chunk_flow_seconds = precompute_flows(frames, fps, flow_scale, flow_workers)
             flow_seconds += chunk_flow_seconds
             _prop_t = time.perf_counter()
@@ -1087,18 +1111,11 @@ def render_chunked(
                 )
                 local_track = [
                     Keyframe(
-                        k.local_index - ext_start,
-                        k.confidence,
-                        k.box,
-                        cv2.resize(
-                            k.mask.astype(np.uint8),
-                            (flow_width, flow_height),
-                            interpolation=cv2.INTER_NEAREST,
-                        ) > 0,
+                        k.local_index, k.confidence, k.box,
+                        cv2.resize(k.mask.astype(np.uint8), (flow_width, flow_height), interpolation=cv2.INTER_NEAREST) > 0,
                         k.class_name,
                     )
                     for k in track
-                    if ext_start <= k.local_index < actual_ext_end
                 ]
                 if not local_track:
                     continue
@@ -1151,7 +1168,10 @@ def render_chunked(
                 flush=True,
             )
             _cleanup_t = time.perf_counter()
-            del frames, forward, backward, cuts, propagated_tracks
+            del frames, forward, backward, cuts, propagated_tracks, tracks, keyframes, chunk_detections
+            gc.collect()
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
             chunk_cleanup_seconds += time.perf_counter() - _cleanup_t
     finally:
         # OpenCV VideoWriter has release(); an FFmpeg stdin BufferedWriter does not.
@@ -1160,6 +1180,7 @@ def render_chunked(
         if callable(release):
             release()
     return (written, blurred, 0, 0, failsafe, render_seconds, flow_seconds, chunk_count,
+            sam_keyframes_seconds, total_keyframes, keyframe_failures, total_tracks,
             chunk_decode_seconds, propagation_seconds, chunk_cleanup_seconds,
             mask_upscale_combine_seconds, morphology_seconds, gpu_blur_seconds, writer_seconds)
 
@@ -1206,8 +1227,8 @@ def main() -> None:
         ),
     )
     parser.add_argument("--flow-scale", type=float, default=0.25)
-    parser.add_argument("--flow-workers", type=int, default=10, help="Parallel Farneback frame-pair workers. Start with 4; 1 preserves serial behavior.")
-    parser.add_argument("--flow-chunk-seconds", type=float, default=60.0)
+    parser.add_argument("--flow-workers", type=int, default=12, help="Parallel Farneback frame-pair workers. Start with 4; 1 preserves serial behavior.")
+    parser.add_argument("--flow-chunk-seconds", type=float, default=10.0)
     parser.add_argument(
         "--flow-overlap-seconds", type=float, default=None,
         help="Chunk overlap; defaults to the largest configured propagation distance.",
@@ -1224,6 +1245,8 @@ def main() -> None:
             "Disabled by default; pass a non-negative value explicitly."
         ),
     )
+    parser.add_argument("--render-memory-ceiling-gb", type=float, default=18.0,
+                        help="Abort before another chunk when total system RAM in use exceeds this value.")
     parser.add_argument("--video-bitrate", type=int, default=0,
                         help="Target video bitrate in bits/s (match the source movie). 0 = legacy constant quality (CQ 20).")
     parser.add_argument("--output", type=Path,
@@ -1296,10 +1319,9 @@ def main() -> None:
         f"Raw keyframes: {len(raw_detections)} | Retained: {len(detections)} | "
         f"Removed: {len(raw_detections) - len(detections)}"
     )
-    keyframes, failures, keyframe_seconds = create_keyframes_from_source(
-        args.source_video, detections, start_frame, end_frame,
-        args.model, width, height, args.prompt_shrink, args.sam_multi_box_per_frame,
-    )
+    failures = 0
+    keyframe_seconds = 0.0
+    keyframe_count = 0
     print(f"Optical-flow scale:      {args.flow_scale:.2f} ({round(width * args.flow_scale)}x{round(height * args.flow_scale)})")
     overlap_seconds = (
         args.flow_overlap_seconds
@@ -1313,13 +1335,15 @@ def main() -> None:
     )
     try:
         (written, blurred, forward_uses, backward_uses, failsafe,
-         render_seconds, flow_seconds, flow_chunk_count, chunk_decode_seconds, propagation_seconds, chunk_cleanup_seconds,
+         render_seconds, flow_seconds, flow_chunk_count, keyframe_seconds, keyframe_count, failures, total_tracks,
+         chunk_decode_seconds, propagation_seconds, chunk_cleanup_seconds,
          mask_upscale_combine_seconds, morphology_seconds, gpu_blur_seconds, writer_seconds) = render_chunked(
-            args.source_video, start_frame, end_frame, fps, keyframes, encoder.stdin, width, height,
+            args.source_video, start_frame, end_frame, fps, detections, encoder.stdin, width, height,
             args.flow_scale, args.flow_workers, args.flow_chunk_seconds, overlap_seconds,
             args.max_flow_seconds, args.nipple_max_flow_seconds,
             args.safety_dilation, args.blur_kernel, args.feather,
-            args.late_failsafe_start, device,
+            args.late_failsafe_start, device, args.model, args.prompt_shrink,
+            args.render_memory_ceiling_gb,
         )
         probe, finalize_seconds = finish_rawvideo_encoder(encoder, partial_output, args.output, args.source_video, args.scene_start, args.scene_end)
     except Exception:
@@ -1366,7 +1390,7 @@ def main() -> None:
     }
     payload = {
         "source_fps": fps,
-        "production_profile": "erax_sam_chunked_parallelflow_videoonly_then_remux",
+        "production_profile": "erax_sam_chunklocal_boundedmemory_parallelflow_v1",
         "supported_spatial_classes": [
             "NIPPLE_EXPOSED",
             "MALE_GENITALIA_EXPOSED",
@@ -1445,6 +1469,8 @@ def main() -> None:
             "full_scene_frame_cache": False,
             "full_scene_flow_cache": False,
             "chunk_seconds": args.flow_chunk_seconds,
+            "sam_keyframes_chunk_local": True,
+            "render_memory_ceiling_gb": args.render_memory_ceiling_gb,
             "flow_workers": args.flow_workers,
             "overlap_seconds": overlap_seconds,
             "chunk_count": flow_chunk_count,
@@ -1455,7 +1481,7 @@ def main() -> None:
         "realtime_factor": round(realtime, 4),
         "frames_written": written,
         "frames_blurred": blurred,
-        "keyframes": len(keyframes),
+        "keyframes": keyframe_count,
         "keyframe_failures": failures,
         "forward_flow_uses": forward_uses,
         "backward_flow_uses": backward_uses,
@@ -1490,6 +1516,9 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+
+
 
 
 

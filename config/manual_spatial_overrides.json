@@ -1,0 +1,21 @@
+{
+  "movies": {
+    "basic-instinct": [
+      {
+        "movie_seconds": 1657.0,
+        "maximum_source_distance_seconds": 1.5,
+        "confidence": 0.99,
+        "source": "nearest_after",
+        "note": "approved 1-second backward anchor"
+      },
+      {
+        "movie_seconds": 1661.25,
+        "maximum_source_distance_seconds": 4.0,
+        "confidence": 0.99,
+        "source": "nearest_before",
+        "note": "approved recovery anchor for known detector blind spot"
+      }
+    ]
+  },
+  "version": 1
+}

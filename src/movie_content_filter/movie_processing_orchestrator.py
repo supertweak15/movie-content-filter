@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import argparse
+import gc
+import os
 import json
 import shutil
 import subprocess
@@ -501,25 +503,57 @@ def spatial_detection_points(report: dict[str, Any]) -> list[tuple[float, dict[s
     return sorted(points, key=lambda value: value[0])
 
 def recovery_spans(
-    report: dict[str, Any], candidate_start: float, candidate_end: float,
-    tail_start: float = 0.50, maximum_extension: float = 3.0,
+    report: dict[str, Any],
+    candidate_start: float,
+    candidate_end: float,
+    tail_start: float = 0.50,
+    minimum_gap: float = 0.75,
+    maximum_extension: float = 3.0,
 ) -> list[tuple[float, float]]:
     points = spatial_detection_points(report)
     if not points:
         return []
+
     clusters: list[list[float]] = [[points[0][0]]]
     for stamp, _ in points[1:]:
         if stamp - clusters[-1][-1] <= tail_start:
             clusters[-1].append(stamp)
         else:
             clusters.append([stamp])
+
     spans: list[tuple[float, float]] = []
-    for cluster in clusters:
-        start = max(candidate_start, cluster[-1] + tail_start)
-        end = min(candidate_end, cluster[-1] + maximum_extension)
-        if end - start >= 0.25:
-            spans.append((start, end))
-    return spans
+    for index, cluster in enumerate(clusters):
+        cluster_end = cluster[-1]
+        recovery_start = max(candidate_start, cluster_end + tail_start)
+
+        if index + 1 < len(clusters):
+            next_cluster_start = clusters[index + 1][0]
+            uncovered_gap = next_cluster_start - recovery_start
+            if uncovered_gap < minimum_gap:
+                continue
+            recovery_end = min(
+                next_cluster_start,
+                recovery_start + maximum_extension,
+                candidate_end,
+            )
+        else:
+            recovery_end = min(
+                recovery_start + maximum_extension,
+                candidate_end,
+            )
+
+        if recovery_end - recovery_start >= minimum_gap:
+            spans.append((recovery_start, recovery_end))
+
+    merged: list[tuple[float, float]] = []
+    for span_start, span_end in sorted(spans):
+        if not merged or span_start > merged[-1][1]:
+            merged.append((span_start, span_end))
+        else:
+            previous_start, previous_end = merged[-1]
+            merged[-1] = (previous_start, max(previous_end, span_end))
+    return merged
+
 
 def append_conditional_gap_recovery(
     *, python: str, ffmpeg: str, dense_scanner: Path, candidate_clip: Path,
@@ -558,7 +592,8 @@ def append_conditional_gap_recovery(
             ],
             f"Conditional gap recovery candidate {segment_index:04} span {recovery_index:02}",
         )
-        for item in load_json(recovery_report).get("detections", []):
+        recovery_payload = load_json(recovery_report)
+        for item in recovery_payload.get("detections", []):
             if not isinstance(item, dict):
                 continue
             label = str(item.get("normalized_class") or "")
@@ -574,6 +609,8 @@ def append_conditional_gap_recovery(
             adjusted["clip_seconds"] = local_start + float(item.get("clip_seconds") or local_frame / fps)
             adjusted["conditional_gap_recovery"] = True
             recovered.append(adjusted)
+        del recovery_payload
+        gc.collect()
     if recovered:
         dense_data["detections"] = sorted(
             [*dense_data.get("detections", []), *recovered],
@@ -590,6 +627,191 @@ def append_conditional_gap_recovery(
         dense_report.write_text(json.dumps(dense_data, indent=2), encoding="utf-8")
     return len(recovered)
 
+
+def apply_movie_spatial_overrides(
+    *, dense_data: dict[str, Any], movie: Path, candidate_start: float, candidate_end: float,
+    project: Path,
+) -> int:
+    """Apply narrow, movie-specific spatial anchors from configuration.
+
+    Overrides are intended only for visually approved detector blind spots. Each anchor
+    clones the nearest existing spatial detection before/after the target timestamp, so
+    box geometry remains source-derived rather than guessed.
+    """
+    config_path = project / "config/manual_spatial_overrides.json"
+    if not config_path.is_file():
+        return 0
+    payload = load_json(config_path)
+    movie_key = movie.stem.lower()
+    entries = (payload.get("movies") or {}).get(movie_key) or []
+    if not entries:
+        return 0
+    detections = [item for item in dense_data.get("detections", []) if isinstance(item, dict)]
+    spatial_classes = {
+        "NIPPLE_EXPOSED", "MALE_GENITALIA_EXPOSED", "FEMALE_GENITALIA_EXPOSED",
+        "ANUS_EXPOSED", "BUTTOCKS_EXPOSED",
+    }
+    fps_value = dense_data.get("fps") or dense_data.get("source_fps") or dense_data.get("video_fps") or 24.0
+    fps = float(fps_value)
+    spatial = []
+    for item in detections:
+        if str(item.get("normalized_class") or "") not in spatial_classes:
+            continue
+        stamp = detection_time_seconds(item, candidate_start, fps)
+        if stamp is not None:
+            spatial.append((float(stamp), item))
+    added = 0
+    for entry in entries:
+        target = float(entry.get("movie_seconds"))
+        if not (candidate_start <= target <= candidate_end):
+            continue
+        direction = str(entry.get("source") or "nearest_before")
+        maximum = float(entry.get("maximum_source_distance_seconds") or 0.0)
+        candidates = [(stamp,item) for stamp,item in spatial if (stamp <= target if direction == "nearest_before" else stamp >= target)]
+        if not candidates:
+            continue
+        stamp, source = (max(candidates,key=lambda pair: pair[0]) if direction == "nearest_before" else min(candidates,key=lambda pair: pair[0]))
+        if abs(stamp-target) > maximum:
+            continue
+        if any(abs((detection_time_seconds(item,candidate_start,fps) or -1e9)-target) <= 0.5/fps and str(item.get("normalized_class") or "") == str(source.get("normalized_class") or "") for item in detections):
+            continue
+        override = dict(source)
+        local_seconds = target - candidate_start
+        override["movie_seconds"] = target
+        override["clip_seconds"] = local_seconds
+        override["frame_number"] = int(round(local_seconds * fps))
+        override["confidence"] = float(entry.get("confidence") or 0.99)
+        override["variants"] = ["manual_override", "source_derived"]
+        override["manual_spatial_override"] = True
+        override["manual_spatial_override_note"] = str(entry.get("note") or "approved detector blind spot")
+        detections.append(override)
+        spatial.append((target,override))
+        added += 1
+    if added:
+        dense_data["detections"] = sorted(detections,key=lambda item:(int(item.get("frame_number") or 0),str(item.get("normalized_class") or "")))
+        dense_data["manual_spatial_overrides"] = {"enabled":True,"count":added,"config":str(config_path)}
+    return added
+
+def process_rss_gb() -> float:
+    try:
+        import psutil  # type: ignore
+        return psutil.Process(os.getpid()).memory_info().rss / (1024 ** 3)
+    except Exception:
+        try:
+            import ctypes
+            from ctypes import wintypes
+            class PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+                _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD),
+                            ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
+                            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t), ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t), ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                            ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t)]
+            counters = PROCESS_MEMORY_COUNTERS(); counters.cb = ctypes.sizeof(counters)
+            handle = ctypes.windll.kernel32.GetCurrentProcess()
+            if ctypes.windll.psapi.GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb):
+                return counters.WorkingSetSize / (1024 ** 3)
+        except Exception:
+            pass
+        return 0.0
+
+def available_memory_gb() -> float:
+    try:
+        import psutil  # type: ignore
+        return psutil.virtual_memory().available / (1024 ** 3)
+    except Exception:
+        return 0.0
+
+def process_tree_memory_snapshot() -> dict[str, Any]:
+    try:
+        import psutil  # type: ignore
+        parent = psutil.Process(os.getpid())
+        processes = [parent, *parent.children(recursive=True)]
+        rows: list[dict[str, Any]] = []
+        total = 0
+        for process in processes:
+            try:
+                rss = int(process.memory_info().rss)
+                total += rss
+                command = " ".join(process.cmdline())
+                stage = "orchestrator"
+                lowered = command.lower()
+                if "erax_progressive_scanner" in lowered:
+                    stage = "recovery" if "recovery-" in lowered else "dense_erax"
+                elif "yolo26_breast" in lowered:
+                    stage = "yolo26"
+                elif "erax_production_renderer" in lowered:
+                    stage = "renderer"
+                elif "ffmpeg" in process.name().lower():
+                    stage = "ffmpeg"
+                rows.append({
+                    "pid": process.pid, "name": process.name(), "stage": stage,
+                    "rss_gb": round(rss / (1024 ** 3), 2),
+                })
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                continue
+        rows.sort(key=lambda row: float(row["rss_gb"]), reverse=True)
+        return {
+            "tree_rss_gb": round(total / (1024 ** 3), 2),
+            "available_gb": round(psutil.virtual_memory().available / (1024 ** 3), 2),
+            "processes": rows,
+            "complete": True,
+        }
+    except Exception as error:
+        return {
+            "tree_rss_gb": round(process_rss_gb(), 2),
+            "available_gb": round(available_memory_gb(), 2),
+            "processes": [],
+            "complete": False,
+            "error": str(error),
+        }
+
+def memory_monitor(
+    stop_event: threading.Event, state: dict[str, Any], *,
+    throttle_gb: float, hard_limit_gb: float, minimum_available_gb: float,
+    interval_seconds: float = 2.0,
+) -> None:
+    while not stop_event.wait(0.0):
+        snapshot = process_tree_memory_snapshot()
+        tree = float(snapshot["tree_rss_gb"] or 0.0)
+        available = float(snapshot["available_gb"] or 0.0)
+        state["peak_tree_rss_gb"] = max(float(state.get("peak_tree_rss_gb", 0.0)), tree)
+        state["latest"] = snapshot
+        if tree >= throttle_gb:
+            state["disable_turbo"] = True
+        if tree >= hard_limit_gb or (available > 0 and available < minimum_available_gb):
+            state["safe_stop_requested"] = True
+            state["disable_turbo"] = True
+        print("SAFEVISION_TREE_MEMORY " + json.dumps(snapshot, separators=(",", ":")), flush=True)
+        if stop_event.wait(interval_seconds):
+            break
+
+def cleanup_candidate_memory(
+    stage: str, segment_index: int, *, hard_limit_gb: float = 22.0,
+    minimum_available_gb: float = 5.0,
+) -> None:
+    before = process_rss_gb()
+    gc.collect()
+    after = process_rss_gb()
+    available = available_memory_gb()
+    print(
+        "SAFEVISION_MEMORY " + json.dumps(
+            {
+                "segment": segment_index,
+                "stage": stage,
+                "rss_before_gb": round(before, 2),
+                "rss_after_gb": round(after, 2),
+                "available_gb": round(available, 2),
+            },
+            separators=(",", ":"),
+        ),
+        flush=True,
+    )
+    if after > hard_limit_gb or (available > 0 and available < minimum_available_gb):
+        raise RuntimeError(
+            "Memory ceiling reached after checkpoint: "
+            f"RSS={after:.2f} GB, available={available:.2f} GB; resume is safe"
+        )
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="End-to-end candidate-window movie censorship orchestrator."
@@ -605,6 +827,7 @@ def main() -> None:
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--skip-coarse-scan", action="store_true")
     parser.add_argument("--reuse-candidate-report", action="store_true")
+    parser.add_argument("--plan-only", action="store_true", help="Build and save the coarse+fast-recall candidate plan, report the 27:30 regression result, then exit before segment processing or rendering.")
     parser.add_argument("--candidate-duration-tolerance", type=float, default=1.0)
     parser.add_argument("--video-bitrate-factor", type=float, default=1.0,
                         help="Unchanged-segment video bitrate as a multiple of the source video bitrate")
@@ -612,6 +835,16 @@ def main() -> None:
                         help="Background workers encoding unchanged segments while candidates are processed (0 = old inline behaviour)")
     parser.add_argument("--reviewed-clear", type=Path, default=None,
                         help="JSON of time ranges a person has watched and confirmed contain no nudity; detections there are not blurred")
+    parser.add_argument("--memory-ceiling-gb", type=float, default=22.0,
+                        help="Safely stop after a completed checkpoint when orchestrator RSS exceeds this value")
+    parser.add_argument("--minimum-available-memory-gb", type=float, default=5.0,
+                        help="Safely stop after a completed checkpoint when system available RAM drops below this value")
+    parser.add_argument("--turbo-independent-scans", action=argparse.BooleanOptionalAction, default=True,
+                        help="Run conditional gap recovery and YOLO26 concurrently after dense scan")
+    parser.add_argument("--turbo-throttle-tree-gb", type=float, default=18.0,
+                        help="Disable turbo for later candidates when total descendant RSS reaches this value")
+    parser.add_argument("--tree-memory-sample-seconds", type=float, default=2.0,
+                        help="Process-tree memory telemetry interval during heavy stages")
     args = parser.parse_args()
 
     if not args.movie.is_file():
@@ -678,10 +911,79 @@ def main() -> None:
         candidate_data = load_json(args.candidate_report)
 
     movie_duration = float(candidate_data["duration_seconds"])
-    windows = merge_windows(
-        candidate_data.get("candidate_windows", []),
-        args.merge_gap,
-        movie_duration,
+
+    # Fast recall safety net validated against the Basic Instinct 27:30 miss.
+    # Uses the existing batched NVDEC scanner with the EraX model, avoiding the
+    # much slower frame-by-frame progressive full-movie recall path.
+    recall_report = args.candidate_report.with_name(
+        args.candidate_report.stem + "-recall.json"
+    )
+    combined_report = args.candidate_report.with_name(
+        args.candidate_report.stem + "-combined.json"
+    )
+    recall_model = project / "models/erax_nsfw_yolo11m.pt"
+    recall_profile = {
+        "enabled": True,
+        "model": recall_model.name,
+        "decoder": "nvdec",
+        "quantize": 16,
+        "sample_fps": 2.0,
+        "batch_size": 16,
+        "sample_width": 640,
+        "minimum_confidence": 0.10,
+        "minimum_hits": 1,
+        "maximum_gap_seconds": 0.5,
+        "pre_roll_seconds": 8.0,
+        "post_roll_seconds": 1.0,
+        "gpu_interp": "bilinear",
+        "frame_select": "exact",
+    }
+    if not recall_model.is_file():
+        raise FileNotFoundError(f"Recall model not found: {recall_model}")
+    if not (args.resume and recall_report.is_file()):
+        emit_progress(12.0, "fast 2 FPS recall scan")
+        run(
+            [
+                python, str(candidate_scanner), str(args.movie),
+                "--model", str(recall_model),
+                "--sample-fps", str(recall_profile["sample_fps"]),
+                "--minimum-confidence", str(recall_profile["minimum_confidence"]),
+                "--minimum-hits", str(recall_profile["minimum_hits"]),
+                "--maximum-gap", str(recall_profile["maximum_gap_seconds"]),
+                "--pre-roll", str(recall_profile["pre_roll_seconds"]),
+                "--post-roll", str(recall_profile["post_roll_seconds"]),
+                "--batch-size", str(recall_profile["batch_size"]),
+                "--sample-width", str(recall_profile["sample_width"]),
+                "--gpu-interp", str(recall_profile["gpu_interp"]),
+                "--frame-select", str(recall_profile["frame_select"]),
+                "--decoder", str(recall_profile["decoder"]),
+                "--output", str(recall_report),
+            ],
+            "Fast full-movie 2 FPS EraX recall scan",
+        )
+    else:
+        print(f"[Resume recall] Reusing recall report: {recall_report}", flush=True)
+
+    recall_data = load_json(recall_report)
+    recall_items = recall_data.get("candidate_windows", [])
+    combined_candidate_items = [
+        *candidate_data.get("candidate_windows", []),
+        *recall_items,
+    ]
+    windows = merge_windows(combined_candidate_items, args.merge_gap, movie_duration)
+    combined_report.write_text(json.dumps({
+        "video": str(args.movie.resolve()),
+        "duration_seconds": movie_duration,
+        "coarse_candidate_window_count": len(candidate_data.get("candidate_windows", [])),
+        "recall_candidate_window_count": len(recall_items),
+        "merged_candidate_window_count": len(windows),
+        "recall_profile": recall_profile,
+        "candidate_windows": [asdict(window) for window in windows],
+    }, indent=2), encoding="utf-8")
+    print(
+        f"Recall safety net: {len(recall_items)} recall window(s); "
+        f"{len(windows)} merged candidate window(s)",
+        flush=True,
     )
     segments = build_segments(windows, movie_duration)
     emit_progress(18.0, "processing plan ready", segments=len(segments), candidates=len(windows))
@@ -698,6 +1000,23 @@ def main() -> None:
             f"hits={window.hit_count} | classes={','.join(window.classes)}"
         )
 
+    if args.plan_only:
+        regression_second = 1650.0
+        covering = [window for window in windows if window.start <= regression_second <= window.end]
+        print("\n" + "=" * 78)
+        print("PLAN ONLY COMPLETE")
+        print(f"Candidate windows:  {len(windows)}")
+        print(f"Segments planned:   {len(segments)}")
+        print(f"27:30 regression:   {'PASS' if covering else 'FAIL'}")
+        if covering:
+            window = covering[0]
+            print(f"Window covering 27:30: {window.start:.3f}->{window.end:.3f} sec")
+        print(f"Recall report:      {recall_report.resolve()}")
+        print(f"Combined report:    {combined_report.resolve()}")
+        print("No segments were processed or rendered.")
+        print("=" * 78)
+        return
+
     if args.workdir:
         temporary = args.workdir.resolve()
         temporary.mkdir(parents=True, exist_ok=True)
@@ -712,8 +1031,14 @@ def main() -> None:
         "merge_gap_seconds": args.merge_gap,
         "flow_scale": args.flow_scale,
         "coarse_profile": "recall-safe-1152-bgr24-fp16-chunk32-v1",
+        "candidate_recall_profile": recall_profile,
+        "candidate_recall_report": str(recall_report.resolve()),
+        "combined_candidate_report": str(combined_report.resolve()),
         "conditional_gap_recovery": "1280-gamma055-conf018-existing-positive-only-v1",
-        "generic_max_flow_seconds": 1.0,
+        "dense_profile": "512-conf012-gamma070-v1",
+        "renderer_profile": "flow025-w12-chunk30-mf05-nf15-v1",
+        "manual_spatial_override_profile": "config-v1",
+        "generic_max_flow_seconds": 0.5,
     }
     manifest_path = temporary / "manifest.json"
     if args.resume and manifest_path.exists():
@@ -765,6 +1090,17 @@ def main() -> None:
         completed_segments = len(results_by_index)
         segment_percent = 18.0 + (72.0 * completed_segments / max(1, len(segments)))
         emit_progress(segment_percent, "processing segments", completed=completed_segments, total=len(segments))
+        cleanup_candidate_memory(
+            "checkpoint_written", index,
+            hard_limit_gb=args.memory_ceiling_gb,
+            minimum_available_gb=args.minimum_available_memory_gb,
+        )
+        if adaptive_memory_state.get("safe_stop_requested"):
+            snapshot = adaptive_memory_state.get("latest") or {}
+            raise RuntimeError(
+                "Process-tree memory ceiling reached during prior stage after checkpoint; "
+                f"tree={snapshot.get('tree_rss_gb')} GB available={snapshot.get('available_gb')} GB; resume is safe"
+            )
 
     def unchanged_job(
         index: int, source: Path, source_start: float, source_end: float,
@@ -806,6 +1142,10 @@ def main() -> None:
         checkpoint.unlink(missing_ok=True)
         output.unlink(missing_ok=True)
         return False
+
+    adaptive_memory_state: dict[str, Any] = {
+        "disable_turbo": False, "safe_stop_requested": False, "peak_tree_rss_gb": 0.0,
+    }
 
     try:
         # Pass 1: queue every unchanged gap right away. These depend only on the
@@ -859,28 +1199,96 @@ def main() -> None:
                     [
                         python, str(dense_scanner), str(candidate_clip),
                         "--movie-offset", f"{start:.6f}",
+                        "--minimum-confidence", "0.12",
+                        "--inference-resolution", "512",
+                        "--gamma", "0.70",
                         "--output", str(dense_report),
                     ],
                     f"Dense scan candidate {index:04}",
                 ))
             else:
                 print(f"[Resume candidate {index:04}] Reusing dense report", flush=True)
-            recovery_started = time.perf_counter()
-            recovery_added = append_conditional_gap_recovery(
-                python=python, ffmpeg=ffmpeg, dense_scanner=dense_scanner,
-                candidate_clip=candidate_clip, dense_report=dense_report,
-                candidate_start=start, candidate_end=end, temporary=temporary, segment_index=index,
+            yolo_needed = not (args.resume and yolo26_report.is_file())
+            current_snapshot = process_tree_memory_snapshot()
+            tree_before = float(current_snapshot.get("tree_rss_gb") or 0.0)
+            available_before = float(current_snapshot.get("available_gb") or 0.0)
+            turbo_allowed = (
+                args.turbo_independent_scans and yolo_needed
+                and not adaptive_memory_state.get("disable_turbo", False)
+                and tree_before < args.turbo_throttle_tree_gb
+                and (available_before <= 0 or available_before >= 8.0)
             )
-            add_stage("conditional_gap_recovery", time.perf_counter() - recovery_started)
-            if recovery_added:
-                print(f"[Conditional recovery candidate {index:04}] Added {recovery_added} spatial anchor(s)", flush=True)
-                merged_report.unlink(missing_ok=True)
-            if not (args.resume and yolo26_report.is_file()):
-                timed("yolo26_scan", lambda: run([python, str(yolo26_scanner), str(candidate_clip), "--model", str(yolo26_model), "--movie-offset", f"{start:.6f}", "--output", str(yolo26_report)], f"YOLO26 breast scan candidate {index:04}"))
+            if turbo_allowed:
+                parallel_started = time.perf_counter()
+                monitor_stop = threading.Event()
+                monitor_thread = threading.Thread(
+                    target=memory_monitor,
+                    args=(monitor_stop, adaptive_memory_state),
+                    kwargs={
+                        "throttle_gb": args.turbo_throttle_tree_gb,
+                        "hard_limit_gb": args.memory_ceiling_gb,
+                        "minimum_available_gb": args.minimum_available_memory_gb,
+                        "interval_seconds": args.tree_memory_sample_seconds,
+                    },
+                    name="tree-memory-monitor", daemon=True,
+                )
+                monitor_thread.start()
+                recovery_future = None
+                yolo_future = None
+                with ThreadPoolExecutor(max_workers=2, thread_name_prefix="candidate-independent") as independent_executor:
+                    recovery_future = independent_executor.submit(
+                        append_conditional_gap_recovery,
+                        python=python, ffmpeg=ffmpeg, dense_scanner=dense_scanner,
+                        candidate_clip=candidate_clip, dense_report=dense_report,
+                        candidate_start=start, candidate_end=end, temporary=temporary, segment_index=index,
+                    )
+                    yolo_future = independent_executor.submit(
+                        run,
+                        [python, str(yolo26_scanner), str(candidate_clip), "--model", str(yolo26_model),
+                         "--movie-offset", f"{start:.6f}", "--output", str(yolo26_report)],
+                        f"YOLO26 breast scan candidate {index:04}",
+                    )
+                    recovery_added = recovery_future.result()
+                    yolo_future.result()
+                monitor_stop.set()
+                monitor_thread.join(timeout=max(2.0, args.tree_memory_sample_seconds + 1.0))
+                parallel_elapsed = time.perf_counter() - parallel_started
+                add_stage("recovery_yolo_overlap", parallel_elapsed)
+                if recovery_added:
+                    print(f"[Conditional recovery candidate {index:04}] Added {recovery_added} spatial anchor(s)", flush=True)
+                    merged_report.unlink(missing_ok=True)
+            else:
+                if args.turbo_independent_scans and yolo_needed:
+                    print(
+                        f"[Adaptive turbo candidate {index:04}] Sequential mode: "
+                        f"tree={tree_before:.2f} GB available={available_before:.2f} GB "
+                        f"disabled={bool(adaptive_memory_state.get('disable_turbo'))}",
+                        flush=True,
+                    )
+                recovery_started = time.perf_counter()
+                recovery_added = append_conditional_gap_recovery(
+                    python=python, ffmpeg=ffmpeg, dense_scanner=dense_scanner,
+                    candidate_clip=candidate_clip, dense_report=dense_report,
+                    candidate_start=start, candidate_end=end, temporary=temporary, segment_index=index,
+                )
+                add_stage("conditional_gap_recovery", time.perf_counter() - recovery_started)
+                if recovery_added:
+                    print(f"[Conditional recovery candidate {index:04}] Added {recovery_added} spatial anchor(s)", flush=True)
+                    merged_report.unlink(missing_ok=True)
+                if yolo_needed:
+                    timed("yolo26_scan", lambda: run([python, str(yolo26_scanner), str(candidate_clip), "--model", str(yolo26_model), "--movie-offset", f"{start:.6f}", "--output", str(yolo26_report)], f"YOLO26 breast scan candidate {index:04}"))
             if not (args.resume and merged_report.is_file()):
                 timed("spatial_merge", lambda: run([python, str(spatial_merger), "--erax", str(dense_report), "--yolo26", str(yolo26_report), "--output", str(merged_report)], f"Merge spatial detections candidate {index:04}"))
             dense_data = load_json(merged_report)
-            render_detections = merged_report
+            override_count = apply_movie_spatial_overrides(
+                dense_data=dense_data, movie=args.movie, candidate_start=start, candidate_end=end, project=project,
+            )
+            if override_count:
+                render_detections = temporary / f"dense-overrides-{index:04}.json"
+                render_detections.write_text(json.dumps(dense_data, indent=2), encoding="utf-8")
+                print(f"[Manual spatial overrides candidate {index:04}] Added {override_count} approved anchor(s)", flush=True)
+            else:
+                render_detections = merged_report
             if clear_here:
                 dense_data, removed = apply_reviewed_clear(dense_data, clear_here, start)
                 render_detections = temporary / f"dense-reviewed-{index:04}.json"
@@ -900,6 +1308,8 @@ def main() -> None:
                     + (" in background." if executor is not None else "."),
                     flush=True,
                 )
+                del dense_data
+                gc.collect()
                 schedule_unchanged(
                     index, candidate_clip, 0.0, segment_duration, start, end, True,
                     output, checkpoint, segment_spatial_count, True,
@@ -914,10 +1324,10 @@ def main() -> None:
                     "--scene-start", "0",
                     "--scene-end", f"{segment_duration:.6f}",
                     "--flow-scale", f"{args.flow_scale:.6f}",
-                    "--flow-workers", "10",
-                    "--max-flow-seconds", "1.0",
-                    "--nipple-max-flow-seconds", "3",
-                    "--flow-chunk-seconds", "60",
+                    "--flow-workers", "12",
+                    "--max-flow-seconds", "0.5",
+                    "--nipple-max-flow-seconds", "1.5",
+                    "--flow-chunk-seconds", "30",
                     "--flow-overlap-seconds", "3",
                     "--sam-multi-box-per-frame",
                     *(["--video-bitrate", str(int(VIDEO_ENCODE["bitrate"] * VIDEO_ENCODE["factor"]))] if VIDEO_ENCODE["bitrate"] else []),
@@ -926,6 +1336,8 @@ def main() -> None:
                 ],
                 f"Render candidate {index:04}",
             ))
+            del dense_data
+            gc.collect()
             finish_segment(index, start, end, True, output, checkpoint, segment_started, segment_spatial_count)
 
         if executor is not None:
@@ -979,6 +1391,9 @@ def main() -> None:
             "flow_scale": args.flow_scale,
             "candidate_report_reused": reuse_candidate_report,
             "candidate_report": str(args.candidate_report.resolve()),
+            "candidate_recall_report": str(recall_report.resolve()),
+            "combined_candidate_report": str(combined_report.resolve()),
+            "candidate_recall_profile": recall_profile,
             "workdir": str(temporary),
             "resume_enabled": args.resume,
             "merge_gap_seconds": args.merge_gap,
@@ -1044,4 +1459,8 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+
+
+
 

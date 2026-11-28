@@ -48,15 +48,18 @@ def setup_logging(project: Path) -> Path:
     LOGGER.propagate = False
     return path
 
-def render_progress(position: int, total: int, title: str, movie_percent: float, run_started: float) -> None:
+def render_progress(position: int, total: int, title: str, movie_percent: float, run_started: float, stage: str = "processing") -> None:
     fraction = max(0.0, min(1.0, movie_percent / 100.0))
     units_done = (position - 1) + fraction
     overall = (units_done / total * 100.0) if total else 100.0
     elapsed = time.perf_counter() - run_started
     eta = None if units_done <= 0.02 else elapsed / units_done * max(0.0, total - units_done)
-    line = (f"[{position}/{total}] {title} | Movie {movie_percent:5.1f}% | "
-            f"Overall {overall:5.1f}% | ETA {format_duration(eta)}")
-    print("\r" + line.ljust(118), end="", flush=True)
+    width = 24
+    filled = max(0, min(width, int(round(width * fraction))))
+    bar = "█" * filled + "░" * (width - filled)
+    stage_text = stage.strip() or "processing"
+    line = f"[{bar}] {movie_percent:5.1f}% | ETA {format_duration(eta)} | {stage_text}"
+    print("\r" + line.ljust(120), end="", flush=True)
 
 def run_streaming(command: list[str], description: str, cwd: Path | None = None, progress=None) -> None:
     LOGGER.info("START %s | cwd=%s | command=%s", description, cwd, subprocess.list2cmdline(command))
@@ -68,6 +71,9 @@ def run_streaming(command: list[str], description: str, cwd: Path | None = None,
     for raw in process.stdout:
         line = raw.rstrip("\r\n")
         LOGGER.info("%s | %s", description, line)
+        if line.startswith("SAFEVISION_MEMORY "):
+            LOGGER.info("%s | %s", description, line)
+            continue
         if line.startswith("SAFEVISION_PROGRESS ") and progress is not None:
             try:
                 payload = json.loads(line[len("SAFEVISION_PROGRESS "):])
@@ -590,10 +596,13 @@ def main() -> None:
         display_title = f"{item.title} ({item.year or 'unknown'})"
         movie_started = time.perf_counter()
         print(f"\n[{position}/{total_movies}] {display_title}")
-        render_progress(position, total_movies, display_title, 0.0, run_started)
+        displayed_percent = 0.0
+        render_progress(position, total_movies, display_title, displayed_percent, run_started, "starting")
         def progress_update(percent: float, stage: str) -> None:
-            render_progress(position, total_movies, display_title, percent, run_started)
-            LOGGER.info("PROGRESS | %s | %.1f%% | %s", display_title, percent, stage)
+            nonlocal displayed_percent
+            displayed_percent = max(displayed_percent, max(0.0, min(100.0, percent)))
+            render_progress(position, total_movies, display_title, displayed_percent, run_started, stage)
+            LOGGER.info("PROGRESS | %s | %.1f%% | %s", display_title, displayed_percent, stage)
         try:
             integrity = validate_source_integrity(ffmpeg, ffprobe, source)
             LOGGER.info("Source integrity passed: %s (%.3fs, readable to EOF)", source.name, integrity["advertised_duration"])

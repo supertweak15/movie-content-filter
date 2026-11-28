@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import argparse
 import json
@@ -197,7 +197,8 @@ def extract_variant_detections(results, class_names: dict, frame_number: int, cl
 
 def scan_video(video_path: Path, model_path: Path, movie_offset_seconds: float, minimum_confidence: float,
                inference_resolution: int, gamma: float, nms_iou_threshold: float,
-               degraded_recovery: bool = False, recovery_resolution: int = 640, recovery_frame_step: int = 8) -> ScanReport:
+               degraded_recovery: bool = False, recovery_resolution: int = 640, recovery_frame_step: int = 8,
+               frame_step: int = 1, periodic_enhanced_enabled: bool = True) -> ScanReport:
     if not video_path.is_file():
         raise FileNotFoundError(f"Video not found: {video_path}")
     if not model_path.is_file():
@@ -243,6 +244,11 @@ def scan_video(video_path: Path, model_path: Path, movie_offset_seconds: float, 
                 break
             clip_seconds = frame_number / video_fps
             movie_seconds = movie_offset_seconds + clip_seconds
+
+            if frame_step > 1 and frame_number % frame_step != 0:
+                frame_number += 1
+                continue
+
             frame_detections: list[VariantDetection] = []
 
             original_results = model.predict(
@@ -271,7 +277,7 @@ def scan_video(video_path: Path, model_path: Path, movie_offset_seconds: float, 
             # Safety sampling: even when Original is silent, run CLAHE + Gamma
             # every fourth source frame (6 FPS at a 24 FPS source). This preserves
             # periodic opportunities for enhanced-only anatomy recovery.
-            periodic_enhanced = frame_number % 4 == 0
+            periodic_enhanced = periodic_enhanced_enabled and frame_number % 4 == 0
             run_enhanced = original_has_spatial or original_has_context or periodic_enhanced
             if run_enhanced:
                 enhanced_frames += 1
@@ -408,6 +414,17 @@ def main() -> None:
     parser.add_argument("--model", type=Path, default=MODEL_PATH)
     parser.add_argument("--movie-offset", type=float, default=170.0)
     parser.add_argument("--minimum-confidence", type=float, default=0.12)
+    parser.add_argument(
+        "--frame-step",
+        type=int,
+        default=1,
+        help="Run inference every Nth source frame. 1=all frames, 6=4 FPS, 12=2 FPS, 24=1 FPS for 24 FPS video.",
+    )
+    parser.add_argument(
+        "--no-periodic-enhanced",
+        action="store_true",
+        help="Disable periodic CLAHE/gamma safety passes. Enhanced passes still run when the original detector finds spatial/context evidence.",
+    )
     parser.add_argument("--inference-resolution", type=int, default=640)
     parser.add_argument("--gamma", type=float, default=0.70)
     parser.add_argument("--nms-iou", type=float, default=0.45)
@@ -442,6 +459,8 @@ def main() -> None:
         degraded_recovery=args.degraded_recovery,
         recovery_resolution=args.recovery_resolution,
         recovery_frame_step=args.recovery_frame_step,
+        frame_step=args.frame_step,
+        periodic_enhanced_enabled=not args.no_periodic_enhanced,
     )
     args.output.write_text(json.dumps(asdict(report), indent=2), encoding="utf-8")
     print_summary(report)
@@ -450,4 +469,6 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+
 
