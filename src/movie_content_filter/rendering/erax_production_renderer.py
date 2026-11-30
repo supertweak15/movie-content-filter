@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import gc
 import json
+import os
 import shutil
 import subprocess
 import tempfile
@@ -10,7 +11,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import cv2
 import numpy as np
@@ -43,6 +44,18 @@ class Timings:
     render_seconds: float
     mux_seconds: float
     total_seconds: float
+
+PipelineOverlapMode = Literal["sequential", "decode-prefetch"]
+
+@dataclass(frozen=True)
+class PipelineConfig:
+    overlap_mode: PipelineOverlapMode = "sequential"
+    prefetch_workers: int = 1
+    prefetch_depth: int = 1
+    minimum_available_ram_gb: float = 8.0
+    @property
+    def prefetch_enabled(self) -> bool:
+        return self.overlap_mode == "decode-prefetch"
 
 
 def load_json(path: Path) -> dict[str, Any]:
@@ -888,16 +901,20 @@ def nvenc_video_args(video_bitrate: int | None) -> list[str]:
     return ["-c:v", "hevc_nvenc", "-preset", "p6", "-cq", "20"]
 
 
-def open_rawvideo_encoder(source: Path, output: Path, start: float, end: float, fps: float, width: int, height: int, video_bitrate: int | None = None):
+def open_rawvideo_encoder(source: Path, output: Path, start: float, end: float, fps: float, width: int, height: int, video_bitrate: int | None = None, writer_pixel_format: str = "bgr24"):
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise RuntimeError("ffmpeg must be on PATH")
+    if writer_pixel_format not in {"bgr24", "nv12"}:
+        raise ValueError(f"Unsupported writer pixel format: {writer_pixel_format}")
+    if writer_pixel_format == "nv12" and (width % 2 or height % 2):
+        raise ValueError("NV12 writer requires even frame dimensions")
     output.parent.mkdir(parents=True, exist_ok=True)
     video_only = output.with_name(output.name + ".video-only.partial.mkv")
     video_only.unlink(missing_ok=True)
     command = [
         ffmpeg, "-hide_banner", "-loglevel", "warning", "-y",
-        "-f", "rawvideo", "-pix_fmt", "bgr24", "-s:v", f"{width}x{height}",
+        "-f", "rawvideo", "-pix_fmt", writer_pixel_format, "-s:v", f"{width}x{height}",
         "-r", f"{fps:.12f}", "-i", "pipe:0",
         "-map", "0:v:0", "-an",
         *nvenc_video_args(video_bitrate), "-pix_fmt", "yuv420p",
@@ -909,7 +926,8 @@ def open_rawvideo_encoder(source: Path, output: Path, start: float, end: float, 
     return process, video_only
 
 def finish_rawvideo_encoder(
-    process, video_only: Path, output: Path, source: Path, start: float, end: float
+    process, video_only: Path, output: Path, source: Path, start: float, end: float,
+    video_only_output: bool = False,
 ) -> tuple[dict[str, Any], float]:
     ffmpeg = shutil.which("ffmpeg")
     ffprobe = shutil.which("ffprobe")
@@ -922,23 +940,51 @@ def finish_rawvideo_encoder(
     returncode = process.wait(timeout=120)
     stderr = stderr_bytes.decode("utf-8", errors="replace")
     if returncode != 0:
-        raise RuntimeError(f"Video-only FFmpeg encoder failed with exit code {returncode}: {stderr[-2000:]}")
+        raise RuntimeError(
+            f"Video-only FFmpeg encoder failed with exit code {returncode}: "
+            f"{stderr[-2000:]}"
+        )
     if not video_only.is_file() or video_only.stat().st_size <= 0:
         raise RuntimeError(f"Video-only output missing or empty: {video_only}")
     validate_media(ffprobe, video_only)
 
+    if video_only_output:
+        # Candidate segments are video-only. The orchestrator copies the original
+        # audio/subtitles once during final movie assembly. Avoiding a redundant
+        # per-segment audio remux also removes the corrupt Matroska failure mode.
+        output.unlink(missing_ok=True)
+        video_only.replace(output)
+        probe = validate_media(ffprobe, output)
+        return probe, time.perf_counter() - started
+
     duration = end - start
     final_partial = output.with_name(output.name + ".partial.mkv")
-    final_partial.unlink(missing_ok=True)
-    run_command([
-        ffmpeg, "-hide_banner", "-loglevel", "warning", "-y",
-        "-i", str(video_only),
-        "-ss", f"{start:.6f}", "-t", f"{duration:.6f}", "-i", str(source),
-        "-map", "0:v:0", "-map", "1:a:0?",
-        "-map_metadata", "-1", "-map_chapters", "-1",
-        "-c:v", "copy", "-c:a", "copy", "-shortest", str(final_partial),
-    ], "Video/audio stream-copy remux")
-    probe = validate_media(ffprobe, final_partial)
+    last_error: Exception | None = None
+    probe: dict[str, Any] | None = None
+    for attempt in range(1, 3):
+        final_partial.unlink(missing_ok=True)
+        try:
+            run_command([
+                ffmpeg, "-hide_banner", "-loglevel", "warning", "-y",
+                "-i", str(video_only),
+                "-ss", f"{start:.6f}", "-t", f"{duration:.6f}", "-i", str(source),
+                "-map", "0:v:0", "-map", "1:a:0?",
+                "-map_metadata", "-1", "-map_chapters", "-1",
+                "-c:v", "copy", "-c:a", "copy", "-shortest", str(final_partial),
+            ], f"Video/audio stream-copy remux attempt {attempt}")
+            probe = validate_media(ffprobe, final_partial)
+            break
+        except Exception as error:
+            last_error = error
+            final_partial.unlink(missing_ok=True)
+            if attempt < 2:
+                print(
+                    "Segment remux validation failed; retrying with a fresh partial: "
+                    f"{error}",
+                    flush=True,
+                )
+    if probe is None:
+        raise RuntimeError(f"Atomic segment remux failed after 2 attempts: {last_error}")
     output.unlink(missing_ok=True)
     final_partial.replace(output)
     video_only.unlink(missing_ok=True)
@@ -1046,6 +1092,11 @@ def render_chunked(
     dilation: int, blur_kernel: int, feather: int, failsafe_start: float,
     device: torch.device, model_name: str, prompt_shrink: float,
     memory_ceiling_gb: float,
+    writer_pixel_format: str = "bgr24",
+    pipeline_config: PipelineConfig = PipelineConfig(),
+    flow_prune_empty_chunks: bool = False,
+    adaptive_cuda_cache: bool = False,
+    cuda_cache_threshold_gb: float = 8.0,
 ):
     """Bound RAM by decoding, flowing, rendering, and releasing one chunk at a time."""
     total = end_frame - start_frame + 1
@@ -1059,18 +1110,60 @@ def render_chunked(
     chunk_decode_seconds = propagation_seconds = chunk_cleanup_seconds = 0.0
     mask_upscale_combine_seconds = morphology_seconds = gpu_blur_seconds = writer_seconds = 0.0
     chunk_count = 0
+    prefetch_chunks_submitted = prefetch_chunks_completed = 0
+    prefetch_wait_seconds = prefetch_decode_seconds = 0.0
+    maximum_prefetched_frames = 0
+    pipeline_chunk_metrics: list[dict[str, Any]] = []
+    prefetch_pool: ThreadPoolExecutor | None = None
+    prefetched = None
+    prefetched_key: tuple[int, int] | None = None
+    if pipeline_config.prefetch_enabled:
+        prefetch_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="movie-decode-prefetch")
     try:
         for core_start in range(0, total, chunk_frames):
             core_end = min(total, core_start + chunk_frames)
             ext_start = max(0, core_start - overlap_frames)
             ext_end = min(total, core_end + overlap_frames)
             _decode_t = time.perf_counter()
-            frames, _, _, _ = load_frames(
-                source, start_frame + ext_start, start_frame + ext_end - 1
-            )
-            chunk_decode_seconds += time.perf_counter() - _decode_t
+            wanted_key = (start_frame + ext_start, start_frame + ext_end - 1)
+            decode_mode = "sequential"
+            prefetch_wait = 0.0
+            if pipeline_config.prefetch_enabled and prefetched is not None and prefetched_key == wanted_key:
+                wait_started = time.perf_counter()
+                frames, _, _, _ = prefetched.result()
+                prefetch_wait = time.perf_counter() - wait_started
+                prefetch_wait_seconds += prefetch_wait
+                prefetch_chunks_completed += 1
+                decode_mode = "prefetched"
+                prefetched = None
+                prefetched_key = None
+            else:
+                frames, _, _, _ = load_frames(source, *wanted_key)
+            decode_elapsed = time.perf_counter() - _decode_t
+            chunk_decode_seconds += decode_elapsed
+            if decode_mode == "prefetched":
+                prefetch_decode_seconds += decode_elapsed
+            if pipeline_config.prefetch_enabled and prefetch_pool is not None:
+                next_core_start = core_start + chunk_frames
+                if next_core_start < total:
+                    try:
+                        import psutil  # type: ignore
+                        available_gb = psutil.virtual_memory().available / 1024**3
+                        if available_gb < pipeline_config.minimum_available_ram_gb:
+                            raise RuntimeError(f"Insufficient RAM for decode prefetch: {available_gb:.2f} GiB available")
+                    except ImportError:
+                        pass
+                    next_core_end = min(total, next_core_start + chunk_frames)
+                    next_ext_start = max(0, next_core_start - overlap_frames)
+                    next_ext_end = min(total, next_core_end + overlap_frames)
+                    if prefetched is not None:
+                        raise RuntimeError("Prefetch depth violation")
+                    prefetched_key = (start_frame + next_ext_start, start_frame + next_ext_end - 1)
+                    prefetched = prefetch_pool.submit(load_frames, source, *prefetched_key)
+                    prefetch_chunks_submitted += 1
             if not frames:
                 raise RuntimeError(f"Could not decode chunk beginning at scene frame {core_start}")
+            maximum_prefetched_frames = max(maximum_prefetched_frames, len(frames))
             # Clamp the final chunk to what the decoder actually returned. The
             # requested scene end can round one frame beyond physical EOF.
             actual_ext_end = ext_start + len(frames)
@@ -1099,7 +1192,12 @@ def render_chunked(
             tracks = build_spatial_tracks(keyframes)
             total_tracks += len(tracks)
             print(f"Chunk {chunk_count + 1} SAM: {len(keyframes)} keyframes, {len(tracks)} tracks", flush=True)
-            forward, backward, cuts, chunk_flow_seconds = precompute_flows(frames, fps, flow_scale, flow_workers)
+            if flow_prune_empty_chunks and not chunk_detections:
+                forward, backward, cuts = [], [], [False] * max(0, len(frames) - 1)
+                chunk_flow_seconds = 0.0
+                print(f"Chunk {chunk_count + 1}: no detections; optical flow pruned", flush=True)
+            else:
+                forward, backward, cuts, chunk_flow_seconds = precompute_flows(frames, fps, flow_scale, flow_workers)
             flow_seconds += chunk_flow_seconds
             _prop_t = time.perf_counter()
             propagated_tracks: list[list[np.ndarray | None]] = []
@@ -1158,10 +1256,22 @@ def render_chunked(
                     gpu_blur_seconds += time.perf_counter() - _blur_t
                     blurred += 1
                 _write_t = time.perf_counter()
-                writer.write(np.ascontiguousarray(output).tobytes()); written += 1
+                if writer_pixel_format == "nv12":
+                    i420 = cv2.cvtColor(np.ascontiguousarray(output), cv2.COLOR_BGR2YUV_I420).reshape(-1)
+                    y_size = width * height
+                    quarter = y_size // 4
+                    nv12 = np.empty(y_size + 2 * quarter, dtype=np.uint8)
+                    nv12[:y_size] = i420[:y_size]
+                    nv12[y_size::2] = i420[y_size:y_size + quarter]
+                    nv12[y_size + 1::2] = i420[y_size + quarter:y_size + 2 * quarter]
+                    writer.write(nv12.tobytes())
+                else:
+                    writer.write(np.ascontiguousarray(output).tobytes())
+                written += 1
                 writer_seconds += time.perf_counter() - _write_t
             render_seconds += time.perf_counter() - render_started
             chunk_count += 1
+            pipeline_chunk_metrics.append({"sequence": chunk_count - 1, "decode_mode": decode_mode, "decode_seconds": decode_elapsed, "prefetch_wait_seconds": prefetch_wait, "frames": len(frames), "first_frame": wanted_key[0], "last_frame": wanted_key[1]})
             print(
                 f"Chunk {chunk_count}: core {core_start}:{core_end} | "
                 f"extended {ext_start}:{ext_end} | written {written}/{total}",
@@ -1171,9 +1281,14 @@ def render_chunked(
             del frames, forward, backward, cuts, propagated_tracks, tracks, keyframes, chunk_detections
             gc.collect()
             torch.cuda.synchronize()
-            torch.cuda.empty_cache()
+            if not adaptive_cuda_cache or torch.cuda.memory_reserved() / 1024**3 >= cuda_cache_threshold_gb:
+                torch.cuda.empty_cache()
             chunk_cleanup_seconds += time.perf_counter() - _cleanup_t
     finally:
+        if prefetched is not None:
+            prefetched.cancel()
+        if prefetch_pool is not None:
+            prefetch_pool.shutdown(wait=True, cancel_futures=True)
         # OpenCV VideoWriter has release(); an FFmpeg stdin BufferedWriter does not.
         # Raw-pipe finalization is owned by finish_rawvideo_encoder().
         release = getattr(writer, "release", None)
@@ -1182,7 +1297,8 @@ def render_chunked(
     return (written, blurred, 0, 0, failsafe, render_seconds, flow_seconds, chunk_count,
             sam_keyframes_seconds, total_keyframes, keyframe_failures, total_tracks,
             chunk_decode_seconds, propagation_seconds, chunk_cleanup_seconds,
-            mask_upscale_combine_seconds, morphology_seconds, gpu_blur_seconds, writer_seconds)
+            mask_upscale_combine_seconds, morphology_seconds, gpu_blur_seconds, writer_seconds,
+            {"prefetch_chunks_submitted": prefetch_chunks_submitted, "prefetch_chunks_completed": prefetch_chunks_completed, "prefetch_wait_seconds": prefetch_wait_seconds, "prefetch_decode_seconds": prefetch_decode_seconds, "maximum_prefetched_frames": maximum_prefetched_frames, "chunks": pipeline_chunk_metrics})
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="GPU render + Sequential propagation + GPU render + ROI + half-resolution-flow renderer with FPS metrics.")
@@ -1249,11 +1365,40 @@ def main() -> None:
                         help="Abort before another chunk when total system RAM in use exceeds this value.")
     parser.add_argument("--video-bitrate", type=int, default=0,
                         help="Target video bitrate in bits/s (match the source movie). 0 = legacy constant quality (CQ 20).")
+    parser.add_argument(
+        "--writer-pixel-format",
+        choices=("bgr24", "nv12"),
+        default="bgr24",
+        help="Experimental writer transport. Default bgr24 preserves production behavior; nv12 enables the candidate path.",
+    )
+    parser.add_argument("--pipeline-overlap-mode", choices=("sequential", "decode-prefetch"), default=None,
+                        help="sequential preserves production; decode-prefetch overlaps next-chunk decode. CLI overrides MCF_PIPELINE_OVERLAP_MODE.")
+    parser.add_argument("--pipeline-prefetch-workers", type=int, default=1)
+    parser.add_argument("--pipeline-prefetch-depth", type=int, default=1)
+    parser.add_argument("--pipeline-minimum-available-ram-gb", type=float, default=8.0)
+    parser.add_argument("--video-only-output", action="store_true", help="Finalize a validated video-only candidate segment; final orchestrator assembly supplies source audio/subtitles.")
+    parser.add_argument("--vnext-profile", choices=("production", "prefetch", "prefetch-flow-prune", "prefetch-flow-prune-adaptive-cache"), default="production")
+    parser.add_argument("--flow-prune-empty-chunks", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--adaptive-cuda-cache", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--cuda-cache-threshold-gb", type=float, default=8.0)
     parser.add_argument("--output", type=Path,
                         default=Path("reports/lowlight-scene/erax-production-thinned-401-d18.mkv"))
     parser.add_argument("--report", type=Path,
                         default=Path("reports/lowlight-scene/erax-production-thinned-401-d18-report.json"))
     args = parser.parse_args()
+    pipeline_overlap_mode = args.pipeline_overlap_mode or os.getenv("MCF_PIPELINE_OVERLAP_MODE", "sequential").strip().lower()
+    if pipeline_overlap_mode not in {"sequential", "decode-prefetch"}:
+        raise ValueError(f"Invalid pipeline overlap mode: {pipeline_overlap_mode}")
+    if args.pipeline_prefetch_workers != 1 or args.pipeline_prefetch_depth != 1:
+        raise ValueError("Production supports exactly one prefetch worker and depth one")
+    if args.pipeline_minimum_available_ram_gb <= 0:
+        raise ValueError("Minimum available RAM must be positive")
+    pipeline_config = PipelineConfig(pipeline_overlap_mode, args.pipeline_prefetch_workers, args.pipeline_prefetch_depth, args.pipeline_minimum_available_ram_gb)
+    if args.vnext_profile != "production":
+        pipeline_config = PipelineConfig("decode-prefetch", 1, 1, args.pipeline_minimum_available_ram_gb)
+    flow_prune_empty_chunks = args.flow_prune_empty_chunks or args.vnext_profile in {"prefetch-flow-prune", "prefetch-flow-prune-adaptive-cache"}
+    adaptive_cuda_cache = args.adaptive_cuda_cache or args.vnext_profile == "prefetch-flow-prune-adaptive-cache"
+    if args.cuda_cache_threshold_gb <= 0: raise ValueError("--cuda-cache-threshold-gb must be positive")
 
     if args.max_flow_seconds < 0:
         raise ValueError("--max-flow-seconds must be non-negative")
@@ -1314,6 +1459,8 @@ def main() -> None:
 
     print("EraX production GPU renderer - flow050 + anchor stabilization")
     print("=" * 78)
+    print(f"Pipeline overlap:       {pipeline_config.overlap_mode}")
+    print(f"vNext profile:          {args.vnext_profile}")
     print(
         f"Frames: {total_scene_frames} | Source FPS: {fps:.2f} | "
         f"Raw keyframes: {len(raw_detections)} | Retained: {len(detections)} | "
@@ -1332,20 +1479,25 @@ def main() -> None:
     encoder, partial_output = open_rawvideo_encoder(
         args.source_video, args.output, args.scene_start, args.scene_end, fps, width, height,
         video_bitrate=args.video_bitrate or None,
+        writer_pixel_format=args.writer_pixel_format,
     )
     try:
         (written, blurred, forward_uses, backward_uses, failsafe,
          render_seconds, flow_seconds, flow_chunk_count, keyframe_seconds, keyframe_count, failures, total_tracks,
          chunk_decode_seconds, propagation_seconds, chunk_cleanup_seconds,
-         mask_upscale_combine_seconds, morphology_seconds, gpu_blur_seconds, writer_seconds) = render_chunked(
+         mask_upscale_combine_seconds, morphology_seconds, gpu_blur_seconds, writer_seconds,
+         pipeline_runtime) = render_chunked(
             args.source_video, start_frame, end_frame, fps, detections, encoder.stdin, width, height,
             args.flow_scale, args.flow_workers, args.flow_chunk_seconds, overlap_seconds,
             args.max_flow_seconds, args.nipple_max_flow_seconds,
             args.safety_dilation, args.blur_kernel, args.feather,
             args.late_failsafe_start, device, args.model, args.prompt_shrink,
             args.render_memory_ceiling_gb,
+            args.writer_pixel_format,
+            pipeline_config,
+            flow_prune_empty_chunks, adaptive_cuda_cache, args.cuda_cache_threshold_gb,
         )
-        probe, finalize_seconds = finish_rawvideo_encoder(encoder, partial_output, args.output, args.source_video, args.scene_start, args.scene_end)
+        probe, finalize_seconds = finish_rawvideo_encoder(encoder, partial_output, args.output, args.source_video, args.scene_start, args.scene_end, video_only_output=args.video_only_output)
     except Exception:
         try:
             if encoder.stdin and not encoder.stdin.closed: encoder.stdin.close()
@@ -1475,6 +1627,12 @@ def main() -> None:
             "overlap_seconds": overlap_seconds,
             "chunk_count": flow_chunk_count,
         },
+        "pipeline": {"overlap_mode": pipeline_config.overlap_mode, "prefetch_enabled": pipeline_config.prefetch_enabled, "prefetch_workers": pipeline_config.prefetch_workers, "prefetch_depth": pipeline_config.prefetch_depth, "minimum_available_ram_gb": pipeline_config.minimum_available_ram_gb},
+        "pipeline_runtime": pipeline_runtime,
+        "vnext": {"profile": args.vnext_profile, "flow_prune_empty_chunks": flow_prune_empty_chunks, "adaptive_cuda_cache": adaptive_cuda_cache, "cuda_cache_threshold_gb": args.cuda_cache_threshold_gb},
+        "video_only_output": args.video_only_output,
+        "writer_pixel_format": args.writer_pixel_format,
+        "writer_transport_feature_flag": args.writer_pixel_format != "bgr24",
         "render_device": torch.cuda.get_device_name(0),
         "peak_gpu_memory_mib": round(torch.cuda.max_memory_allocated() / 1024**2, 1),
         "processing_fps": round(processing_fps, 3),
@@ -1498,6 +1656,8 @@ def main() -> None:
     print("=" * 78)
     print(f"Source FPS:             {fps:.2f}")
     print(f"Render device:          {torch.cuda.get_device_name(0)}")
+    print(f"Writer pixel format:    {args.writer_pixel_format}")
+    print(f"Pipeline overlap:       {pipeline_config.overlap_mode}")
     print(f"Peak GPU memory:        {torch.cuda.max_memory_allocated() / 1024**2:.1f} MiB")
     print(f"Overall processing FPS: {processing_fps:.2f}")
     print(f"Realtime factor:        {realtime:.3f}x")
