@@ -9,16 +9,38 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$ConsolidationJournal = 'E:\movie-content-filter\reports\v2-full-library\backup-consolidation-journal.json',
-    [string]$PythonExe = 'E:\movie-content-filter\.venv\Scripts\python.exe',
-    [string]$SrcRoot = 'E:\movie-content-filter\src',
-    [string]$PlexToken = 'isdPxL5PvZxE1hHzB2m1',
+    [string]$RepoRoot = (Split-Path -Parent $PSScriptRoot),
+    [string]$ConsolidationJournal = '',
+    [string]$PythonExe = '',
+    [string]$SrcRoot = '',
+    [string]$PlexToken = $env:SAFEVISION_PLEX_TOKEN,
     [string]$KometaDir = 'C:\SafeVision\Kometa',
     [string]$KometaConfig = 'config/config.yml',
     [switch]$SkipKometa
 )
 
+if (-not $ConsolidationJournal) { $ConsolidationJournal = Join-Path $RepoRoot 'reports\v2-full-library\backup-consolidation-journal.json' }
+if (-not $PythonExe) { $PythonExe = Join-Path $RepoRoot '.venv\Scripts\python.exe' }
+if (-not $SrcRoot) { $SrcRoot = Join-Path $RepoRoot 'src' }
+
 $ErrorActionPreference = 'Stop'
+
+# Load .env from repo root if present (without overwriting already-set env vars)
+$dotEnv = Join-Path $RepoRoot '.env'
+if (Test-Path -LiteralPath $dotEnv) {
+    foreach ($line in Get-Content -LiteralPath $dotEnv) {
+        $t = $line.Trim()
+        if ($t -and -not $t.StartsWith('#') -and $t.Contains('=')) {
+            $kv = $t.Split('=', 2)
+            $k = $kv[0].Trim()
+            $v = $kv[1].Trim().Trim('"').Trim("'")
+            if ($k -and -not [Environment]::GetEnvironmentVariable($k)) {
+                [Environment]::SetEnvironmentVariable($k, $v, 'Process')
+            }
+        }
+    }
+    if (-not $PlexToken) { $PlexToken = $env:SAFEVISION_PLEX_TOKEN }
+}
 
 # 1. Run Kometa first so Plex has up-to-date Nudity:Severe / Nudity:Moderate classifications
 if (-not $SkipKometa) {

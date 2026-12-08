@@ -1,10 +1,46 @@
-# SafeVision 2.2 (`movie-content-filter`)
+# SafeVision 2.3 (`movie-content-filter`)
 
-GPU-accelerated, unattended profanity muting and nudity blurring pipeline for Plex movie and TV libraries on Windows (NVIDIA RTX / TensorRT 11.5 / NVDEC / NVOF / NVENC).
+Portable, GPU-accelerated profanity muting and nudity blurring pipeline for movie and TV collections on **Windows and Linux** (NVIDIA RTX / TensorRT 11.5 / NVDEC / NVOF / NVENC). Works standalone on plain media folders, with Plex, or with Plex + Kometa.
 
 ---
 
-## Features
+## Install on Any Machine (3 Steps)
+
+```bash
+git clone https://github.com/supertweak15/movie-content-filter.git
+cd movie-content-filter
+python -m venv .venv
+# Windows: .venv\Scripts\activate   |   Linux: source .venv/bin/activate
+pip install -e .
+```
+
+### 1. Run First-Time Setup (Hardware Check + Local TensorRT Build)
+```bash
+safevision setup
+```
+This creates `safevision.config.json` and `.env` from templates, checks CUDA/FFmpeg/NVENC/TensorRT, and compiles GPU-specific TensorRT engines for your exact NVIDIA GPU (pass `--skip-trt` to use PyTorch/ONNX instead).
+
+### 2. Configure Your Folders & Mode
+Edit `safevision.config.json` (git-ignored) and choose your `library_mode`:
+- **`"folder"`** — Plain local movie/TV folders (no Plex or Kometa required; untouched originals are copied to your backup folder before replacing).
+- **`"plex"`** — Integrates with Plex metadata & refreshes Plex after deployment.
+- **`"plex+kometa"`** — Runs Kometa first to refresh Plex `Nudity:Severe` / `Nudity:Moderate` labels, then processes via Plex.
+
+*(If using `plex` or `plex+kometa`, put `SAFEVISION_PLEX_TOKEN=...` in `.env`.)*
+
+### 3. Run or Monitor Anywhere
+```bash
+safevision run                           # Run or resume full library
+safevision run --mode folder             # Force plain folder mode
+safevision run --skip-kometa             # Skip Kometa pre-step
+safevision process "path/to/movie.mp4"   # Process a single standalone movie
+safevision dashboard                     # Live read-only terminal dashboard
+safevision status                        # One-shot read-only progress snapshot
+```
+
+---
+
+## Pipeline Features
 
 - **Kometa + Plex Integration:** Automatically runs [Kometa](https://kometa.wiki/) (`C:\SafeVision\Kometa\kometa.py`) to refresh `Nudity:Severe` / `Nudity:Moderate` classifications in Plex, reads live Plex/Kometa metadata, skips already-processed or clean items, and updates Plex titles/labels (`[SafeVision Edited]`) after deployment.
 - **5-Stage SafeVision 2.2 Pipeline:**

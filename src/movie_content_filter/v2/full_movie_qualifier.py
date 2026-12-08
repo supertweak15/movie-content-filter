@@ -100,7 +100,12 @@ from .tournament import (
     decode_window_frames_direct,
 )
 
-PROFANITY_PYTHON = Path(r"C:\Users\plexserver\AppData\Local\Programs\Python\Python311\python.exe")
+_LEGACY_PROFANITY_PY = Path(r"C:\Users\plexserver\AppData\Local\Programs\Python\Python311\python.exe")
+PROFANITY_PYTHON = (
+    Path(os.environ["SAFEVISION_PROFANITY_PYTHON"])
+    if os.environ.get("SAFEVISION_PROFANITY_PYTHON")
+    else (_LEGACY_PROFANITY_PY if _LEGACY_PROFANITY_PY.is_file() else Path(sys.executable))
+)
 PROFANITY_WORKER = PROJECT_ROOT / "src" / "movie_content_filter" / "v2" / "profanity_analyze_worker.py"
 ERAX_TRT_ENGINE = PROJECT_ROOT / "models" / "trt" / "erax_nsfw_yolo11m_fp16_s512_b32.engine"
 YOLO26_TRT_ENGINE = PROJECT_ROOT / "models" / "trt" / "yolo26s-nsfw_v2_fp16_s640_b32.engine"

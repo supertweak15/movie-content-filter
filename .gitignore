@@ -1,4 +1,4 @@
-﻿# Python
+# Python
 .venv/
 __pycache__/
 *.py[cod]
@@ -43,6 +43,13 @@ models/*.engine
 # Local configuration / secrets
 .env
 .env.*
+!.env.example
+safevision.config.json
+models/trt/
+.venv-*/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
 config.local.yaml
 *.key
 *.pem

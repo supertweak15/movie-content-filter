@@ -35,7 +35,7 @@ from .clip_verifier import (
     is_illuminated_screen_frame,
 )
 
-PROJECT_ROOT = Path(r"E:\movie-content-filter")
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
 NUDENET_640M_MODEL = PROJECT_ROOT / "models" / "640m.onnx"
 
 # YOLO26s-nsfw_v2 all-class taxonomy
@@ -297,7 +297,7 @@ def _group_detections_into_tracks(
     return tracks
 
 
-NUDENET_640M_TRT_ENGINE = Path(r"E:\movie-content-filter\models\trt\nudenet_640m_fp16_s640_b32.engine")
+NUDENET_640M_TRT_ENGINE = PROJECT_ROOT / "models" / "trt" / "nudenet_640m_fp16_s640_b32.engine"
 _NUDENET_LABELS = (
     "FEMALE_GENITALIA_COVERED",
     "FACE_FEMALE",
