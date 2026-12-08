@@ -1,0 +1,21 @@
+{
+  "folders": [
+    {
+      "id": "default-movies",
+      "name": "Movies",
+      "media_type": "movie",
+      "path": "D:\\Movies",
+      "enabled": true
+    },
+    {
+      "id": "default-tv",
+      "name": "TV Shows",
+      "media_type": "tv",
+      "path": "E:\\TV SHOWS",
+      "enabled": true
+    }
+  ],
+  "cache_root": "E:\\movie-content-filter\\cache\\v2-metadata",
+  "unattended_auto_processing_enabled": true,
+  "plex_base_url": "http://127.0.0.1:32400"
+}
