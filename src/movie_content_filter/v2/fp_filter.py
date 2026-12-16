@@ -197,6 +197,13 @@ class FPFilterConfig:
     low_det_unconfirmed_max_conf: float = 0.65
     low_det_unconfirmed_wide_male_min: float = 0.80
     low_det_unconfirmed_wide_female_max: float = 0.15
+    # v2.8 Optional local llama.cpp VLM FP gate (invoked strictly on ambiguous surviving tracks; fail-open)
+    enable_vlm_fp_gate: bool = False
+    vlm_min_veto_confidence: float = 0.85
+    vlm_max_frames_per_track: int = 2
+    vlm_bypass_dual_erax_conf: float = 0.55
+    vlm_bypass_dual_y26_conf: float = 0.55
+    vlm_bypass_n640_conf: float = 0.60
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -242,11 +249,15 @@ class FPFilterStats:
     tracks_rejected_640m_unconfirmed: int = 0
     tracks_rejected_clip_male_chest: int = 0
     unique_crops_verified_clip: int = 0
+    tracks_rejected_vlm_gate: int = 0
+    tracks_bypassed_vlm_fastpass: int = 0
+    unique_crops_verified_vlm: int = 0
     screen_recovery_candidates_checked: int = 0
     screen_recovery_detections_added: int = 0
     output_detections: int = 0
     verifier_elapsed_sec: float = 0.0
     clip_elapsed_sec: float = 0.0
+    vlm_elapsed_sec: float = 0.0
     veto_reason_counts: dict[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -266,11 +277,15 @@ class FPFilterStats:
             "tracks_rejected_640m_unconfirmed": self.tracks_rejected_640m_unconfirmed,
             "tracks_rejected_clip_male_chest": self.tracks_rejected_clip_male_chest,
             "unique_crops_verified_clip": self.unique_crops_verified_clip,
+            "tracks_rejected_vlm_gate": self.tracks_rejected_vlm_gate,
+            "tracks_bypassed_vlm_fastpass": self.tracks_bypassed_vlm_fastpass,
+            "unique_crops_verified_vlm": self.unique_crops_verified_vlm,
             "screen_recovery_candidates_checked": self.screen_recovery_candidates_checked,
             "screen_recovery_detections_added": self.screen_recovery_detections_added,
             "output_detections": self.output_detections,
             "verifier_elapsed_sec": round(self.verifier_elapsed_sec, 3),
             "clip_elapsed_sec": round(self.clip_elapsed_sec, 3),
+            "vlm_elapsed_sec": round(self.vlm_elapsed_sec, 3),
             "veto_reason_counts": dict(sorted(self.veto_reason_counts.items(), key=lambda x: -x[1])),
         }
 
@@ -772,6 +787,7 @@ def filter_window_detections(
     frames: Sequence[np.ndarray] | None = None,
     verifier_fn: Callable[[np.ndarray], list[tuple[str, float, list[float]]]] | None = None,
     clip_verifier: Any | None = None,
+    vlm_verifier: Any | None = None,
     erax_context_frames: dict[int, float] | None = None,
     fps: float = 23.976,
     window_start_sec: float = 0.0,
@@ -1127,6 +1143,63 @@ def filter_window_detections(
                 wide_female_votes += 1
         stats.clip_elapsed_sec += time.perf_counter() - t_c0
         return wide_male_votes > 0 and wide_female_votes == 0
+
+    def _vlm_vetoes_ambiguous_track(
+        tr_dets: list[dict[str, Any]],
+        cls_name_tr: str,
+        track_sample_fns: list[int],
+        track_by_f_best: dict[int, dict[str, Any]],
+        *,
+        n640_max_score: float = 0.0,
+        male_votes: int = 0,
+    ) -> bool:
+        """v2.8 Optional local llama.cpp VLM FP gate: fast-passes clear dual-detector consensus,
+        only queries VLM on ambiguous surviving tracks (strictly fail-open)."""
+        if not config.enable_vlm_fp_gate or vlm_verifier is None or frames is None:
+            return False
+
+        def _is_y26_det(det: dict[str, Any]) -> bool:
+            return any(str(v).startswith("yolo26") for v in (det.get("variants") or []))
+
+        erax_max_tr = max((float(d["confidence"]) for d in tr_dets if not _is_y26_det(d)), default=0.0)
+        y26_max_tr = max((float(d["confidence"]) for d in tr_dets if _is_y26_det(d)), default=0.0)
+
+        # Fast-pass: strong multi-detector consensus with zero 640m male votes bypasses VLM completely
+        if male_votes == 0 and (
+            (erax_max_tr >= config.vlm_bypass_dual_erax_conf and y26_max_tr >= config.vlm_bypass_dual_y26_conf)
+            or (erax_max_tr >= config.vlm_bypass_dual_erax_conf and n640_max_score >= config.vlm_bypass_n640_conf)
+            or (y26_max_tr >= config.vlm_bypass_dual_y26_conf and n640_max_score >= config.vlm_bypass_n640_conf)
+        ):
+            stats.tracks_bypassed_vlm_fastpass += 1
+            return False
+
+        max_k = max(1, int(config.vlm_max_frames_per_track))
+        # Pick highest-confidence sampled keyframes (up to max_k)
+        ranked_fns = sorted(
+            [fn for fn in track_sample_fns if 0 <= fn < len(frames)],
+            key=lambda fn: float(track_by_f_best[fn]["confidence"]),
+            reverse=True,
+        )[:max_k]
+        if not ranked_fns:
+            return False
+
+        samples = [
+            (frames[fn], track_by_f_best[fn]["box"], float(track_by_f_best[fn]["confidence"]))
+            for fn in ranked_fns
+        ]
+        t_vlm0 = time.perf_counter()
+        decision = vlm_verifier.verify_track(
+            samples,
+            det_class=cls_name_tr,
+            min_veto_confidence=config.vlm_min_veto_confidence,
+        )
+        stats.vlm_elapsed_sec += time.perf_counter() - t_vlm0
+        stats.unique_crops_verified_vlm += len(decision.frame_verdicts)
+        if decision.vetoed:
+            stats.tracks_rejected_vlm_gate += 1
+            _bump_reason(decision.reason or "VLM_FP_VETO")
+            return True
+        return False
 
     def _clip_double_extreme_male_chest(
         track_sample_fns: list[int],
@@ -1602,6 +1675,10 @@ def filter_window_detections(
                 stats.tracks_rejected_640m_non_nude += 1
                 _bump_reason("CLIP_CONFIRMED_NON_GENITAL_VETO")
                 continue
+            if _vlm_vetoes_ambiguous_track(
+                tr, cls_name, sample_fns, by_f_best, n640_max_score=exposed_max_score, male_votes=male_breast_votes
+            ):
+                continue
             stats.tracks_kept_640m_confirmed += 1
             final_detections.extend(tr)
             continue
@@ -1827,6 +1904,10 @@ def filter_window_detections(
                     stats.tracks_rejected_clip_male_chest += 1
                     _bump_reason("CLIP_LOW_DET_WIDE_MALE_VETO")
                     continue
+                if _vlm_vetoes_ambiguous_track(
+                    tr, cls_name, sample_fns, by_f_best, n640_max_score=exposed_max_score, male_votes=male_breast_votes
+                ):
+                    continue
                 stats.tracks_kept_dual_detector_safety += 1
                 final_detections.extend(tr)
                 continue
@@ -1859,6 +1940,10 @@ def filter_window_detections(
                 if _clip_vetoes_nongenital_object(sample_fns, by_f_best):
                     stats.tracks_rejected_640m_non_nude += 1
                     _bump_reason("CLIP_NON_GENITAL_OBJECT_VETO")
+                    continue
+                if _vlm_vetoes_ambiguous_track(
+                    tr, cls_name, sample_fns, by_f_best, n640_max_score=exposed_max_score, male_votes=male_breast_votes
+                ):
                     continue
                 stats.tracks_kept_dual_detector_safety += 1
                 final_detections.extend(tr)

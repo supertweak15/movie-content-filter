@@ -673,8 +673,11 @@ def _create_sam_keyframes_persistent(
     width: int,
     height: int,
     prompt_shrink: float = 0.85,
+    use_bf16: bool | None = None,
 ) -> tuple[list[Keyframe], float]:
     t0 = time.perf_counter()
+    if use_bf16 is None:
+        use_bf16 = os.environ.get("SAFEVISION_SAM_BF16", "0").strip().lower() in ("1", "true", "yes")
     by_frame: dict[int, list[Detection]] = {}
     for d in detections:
         if 0 <= d.frame_number < len(frames):
@@ -694,7 +697,11 @@ def _create_sam_keyframes_persistent(
                 min(float(width - 1), cx + nw * 0.5),
                 min(float(height - 1), cy + nh * 0.5),
             ])
-        results = sam_model.predict(source=frame, bboxes=bboxes, device=0, verbose=False)
+        if use_bf16 and torch.cuda.is_available():
+            with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                results = sam_model.predict(source=frame, bboxes=bboxes, device=0, verbose=False)
+        else:
+            results = sam_model.predict(source=frame, bboxes=bboxes, device=0, verbose=False)
         masks_obj = getattr(results[0], "masks", None) if results else None
         if masks_obj is None or masks_obj.data.shape[0] == 0:
             continue

@@ -291,9 +291,21 @@ def evaluate_record(record: DetectionRecord, cfg: FPFilterConfig) -> tuple[bool,
         return False, "OVERSIZED_LOW_DET_BOX"
 
     if (
+        record.peak_class == "NIPPLE_EXPOSED"
+        and record.clip_tight_male is not None
+        and record.clip_wide_male is not None
+        and record.clip_tight_male >= 0.995
+        and (record.clip_tight_female is None or record.clip_tight_female <= 0.005)
+        and record.clip_wide_male >= 0.995
+        and (record.clip_wide_female is None or record.clip_wide_female <= 0.005)
+    ):
+        return False, "CLIP_DOUBLE_EXTREME_MALE_VETO"
+
+    if (
         "FEMALE_BREAST_COVERED" in record.context_labels
         and record.erax_max < cfg.covered_breast_veto_erax_max
         and record.n640_max < cfg.covered_breast_veto_640m_max
+        and not (record.clip_tight_female is not None and record.clip_tight_female >= cfg.clip_safety_female_min)
     ):
         return False, "COVERED_BREAST_CONTEXT_VETO"
 
@@ -307,11 +319,13 @@ def evaluate_record(record: DetectionRecord, cfg: FPFilterConfig) -> tuple[bool,
             and record.clip_tight_female is not None
             and record.clip_tight_female >= cfg.zero_fullframe_clip_female_rescue
         )
+        and not (cfg.recall_first_mode and record.det_count >= 3 and record.max_conf >= 0.60)
     ):
         return False, "ZERO_FULLFRAME_UNCONFIRMED"
 
     if (
         record.peak_class == "NIPPLE_EXPOSED"
+        and record.n640_max > 0.0
         and record.clip_tight_male is not None
         and record.clip_tight_male >= cfg.clip_extreme_male_min_prob
         and (record.clip_tight_female is None or record.clip_tight_female < cfg.clip_extreme_male_max_female_prob)
@@ -340,6 +354,17 @@ def evaluate_record(record: DetectionRecord, cfg: FPFilterConfig) -> tuple[bool,
             record.det_count >= 5
             and record.clip_tight_female is not None
             and record.clip_tight_female >= cfg.zero_fullframe_clip_female_rescue
+        )
+        and not (
+            cfg.recall_first_mode
+            and (
+                (record.det_count >= 3 and record.max_conf >= 0.60)
+                or (
+                    record.det_count >= 10
+                    and record.clip_tight_female is not None
+                    and record.clip_tight_female >= cfg.clip_safety_female_min
+                )
+            )
         )
     ):
         return False, "WEAK_UNCONFIRMED_TRACK"

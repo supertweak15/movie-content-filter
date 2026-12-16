@@ -90,7 +90,7 @@ from .fp_filter import (
     filter_window_detections,
 )
 from .gpu_compositor import PTSDecoderStream, apply_approved_gpu_blur, cleanup_temp_session_dir
-from .recall_upgrade import run_rescues, run_tiled_pass
+from .recall_upgrade import _fp16_predict_kwargs, run_rescues, run_tiled_pass
 from .reporting import DashboardTelemetryWriter, ReportingMode
 from .sam_streaming_parity import _blur_region_metrics, _decode_exact_window_frames, _measure_best_frame_lag
 from .streaming_server import StreamingServiceConfig, create_streaming_app
@@ -132,9 +132,9 @@ def _load_yolo_detector(pt_path: Path, trt_path: Path, *, imgsz: int) -> tuple[Y
                 imgsz=imgsz,
                 conf=0.5,
                 device=0,
-                half=True,
                 verbose=False,
                 save=False,
+                **_fp16_predict_kwargs(),
             )
             return model, True
         except Exception as exc:
@@ -603,10 +603,10 @@ def _stage2_full_movie_discovery_scan(
         if not batch_imgs:
             return
         e_res = erax_model.predict(
-            source=batch_imgs, imgsz=512, conf=0.12, device=0, half=True, verbose=False, save=False
+            source=batch_imgs, imgsz=512, conf=0.12, device=0, verbose=False, save=False, **_fp16_predict_kwargs()
         )
         y_res = yolo26_model.predict(
-            source=batch_imgs, imgsz=640, conf=0.15, device=0, half=True, verbose=False, save=False
+            source=batch_imgs, imgsz=640, conf=0.15, device=0, verbose=False, save=False, **_fp16_predict_kwargs()
         )
         for f_num, er, yr in zip(batch_idx, e_res, y_res):
             ts = f_num / sample_fps
@@ -937,7 +937,7 @@ def _analyze_chunk_c4_fp_filtered(
         for b_start in range(0, n, batch_size):
             b_frames = frames[b_start : b_start + batch_size]
             results = erax_model.predict(
-                source=b_frames, imgsz=512, conf=0.12, device=0, half=True, verbose=False, save=False
+                source=b_frames, imgsz=512, conf=0.12, device=0, verbose=False, save=False, **_fp16_predict_kwargs()
             )
             for offset, res in enumerate(results):
                 f_idx = b_start + offset
@@ -965,7 +965,7 @@ def _analyze_chunk_c4_fp_filtered(
                     variant_imgs.append(g_img)
                     variant_meta.append((f_idx, "gamma"))
                 results = erax_model.predict(
-                    source=variant_imgs, imgsz=512, conf=0.12, device=0, half=True, verbose=False, save=False
+                    source=variant_imgs, imgsz=512, conf=0.12, device=0, verbose=False, save=False, **_fp16_predict_kwargs()
                 )
                 for res, (f_idx, vname) in zip(results, variant_meta):
                     clip_s = f_idx / fps
@@ -1000,7 +1000,7 @@ def _analyze_chunk_c4_fp_filtered(
         idx_batch = y26_indices[b_start : b_start + batch_size]
         imgs = [frames[i] for i in idx_batch]
         results = yolo26_model.predict(
-            source=imgs, imgsz=640, conf=0.15, device=0, half=True, verbose=False, save=False
+            source=imgs, imgsz=640, conf=0.15, device=0, verbose=False, save=False, **_fp16_predict_kwargs()
         )
         for f_idx, r in zip(idx_batch, results):
             y26_context_by_frame[f_idx] = []

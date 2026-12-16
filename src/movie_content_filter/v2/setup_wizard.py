@@ -69,7 +69,9 @@ def _build_ultralytics_trt(pt_path: Path, engine_path: Path, imgsz: int, batch: 
     engine_path.parent.mkdir(parents=True, exist_ok=True)
     t0 = time.perf_counter()
     model = YOLO(str(pt_path))
-    exported = Path(model.export(format="engine", imgsz=imgsz, batch=batch, half=True, dynamic=True, device=0))
+    from .recall_upgrade import _fp16_predict_kwargs
+
+    exported = Path(model.export(format="engine", imgsz=imgsz, batch=batch, dynamic=True, device=0, **_fp16_predict_kwargs()))
     if exported.is_file() and exported.resolve() != engine_path.resolve():
         shutil.move(str(exported), str(engine_path))
     if engine_path.is_file():

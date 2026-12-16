@@ -44,9 +44,39 @@ _ERAX_NORM = {
 _CONTEXT_CLASSES = ("FACE_FEMALE", "FACE_MALE", "FEMALE_BREAST_EXPOSED", "FEMALE_GENITALIA_EXPOSED", "MALE_BREAST_EXPOSED")
 
 
+def _fp16_predict_kwargs() -> dict[str, Any]:
+    """Use ``quantize=16`` on Ultralytics 8.4.215+ (avoids ``half`` deprecation spam) and ``half=True`` on older releases."""
+    try:
+        from ultralytics.cfg import DEFAULT_CFG_DICT
+
+        if "quantize" in DEFAULT_CFG_DICT:
+            return {"quantize": 16}
+    except Exception:
+        pass
+    return {"half": True}
+
+
+def _grid_starts(total: int, tile: int, min_overlap: int = 120) -> list[int]:
+    """Compute tile start coordinates covering ``[0, total)`` with at least ``min_overlap`` seam overlap."""
+    if total <= tile + 32:
+        return [0]
+    step_max = max(64, tile - min_overlap)
+    n_tiles = max(2, int(np.ceil((total - tile) / float(step_max))) + 1)
+    if n_tiles == 2:
+        return [0, max(0, total - tile)]
+    return sorted({int(round(i * (total - tile) / float(n_tiles - 1))) for i in range(n_tiles)})
+
+
 def make_640m_tiles(frame: np.ndarray) -> list[tuple[int, int, np.ndarray]]:
-    """3x2 overlapping near-1:1 tiles (720x540 -> 120px horizontal seam overlap so subjects at x=640/1280 are never sliced)."""
+    """Overlapping near-1:1 tiles: 3x2 (720x540, 120px overlap) on 1080p; 4K-aware full-coverage grid on >=2560px."""
     h, w = frame.shape[:2]
+    if w >= 2560 or h >= 1440:
+        # 4K-aware tiling: keep ~1:1 to 1.6:1 aspect near 1024-1280px with >=160px seam overlap (zero blind spots)
+        tw = min(w, 1120)
+        th = min(h, 840)
+        xs = _grid_starts(w, tw, min_overlap=160)
+        ys = _grid_starts(h, th, min_overlap=140)
+        return [(x1, y1, frame[y1 : y1 + th, x1 : x1 + tw]) for y1 in ys for x1 in xs]
     tw = min(w, 720)
     th = min(h, max(520, int(round(h * 0.56))))
     xs = [0, (w - tw) // 2, max(0, w - tw)] if w > tw + 64 else [0]
@@ -55,8 +85,14 @@ def make_640m_tiles(frame: np.ndarray) -> list[tuple[int, int, np.ndarray]]:
 
 
 def make_zoom_tiles(frame: np.ndarray) -> list[tuple[int, int, np.ndarray]]:
-    """4x3 overlapping zoomed tiles (~540x420 on 1080p) for distant/dim/edge subjects."""
+    """Overlapping zoomed tiles: 4x3 (~540x420) on 1080p; 4K-aware 5x4 full-coverage grid on >=2560px."""
     h, w = frame.shape[:2]
+    if w >= 2560 or h >= 1440:
+        tw = min(w, 860)
+        th = min(h, 660)
+        xs = _grid_starts(w, tw, min_overlap=120)
+        ys = _grid_starts(h, th, min_overlap=120)
+        return [(x1, y1, frame[y1 : y1 + th, x1 : x1 + tw]) for y1 in ys for x1 in xs]
     tw = min(w, 540)
     th = min(h, 420)
     if w > tw + 64:
@@ -209,7 +245,7 @@ def run_tiled_pass(
                 b_crops = raw_crops[b0 : b0 + batch_size]
                 b_meta = raw_meta[b0 : b0 + batch_size]
                 e_res = erax_model.predict(
-                    source=b_crops, imgsz=512, conf=0.15, device=0, half=True, verbose=False, save=False
+                    source=b_crops, imgsz=512, conf=0.15, device=0, verbose=False, save=False, **_fp16_predict_kwargs()
                 )
                 for (fi, x1, y1, cw, ch, vname), er in zip(b_meta, e_res):
                     if er.boxes is None:
@@ -282,7 +318,7 @@ def run_tiled_pass(
                     b_crops = refine_crops[b0 : b0 + batch_size]
                     b_meta = refine_meta[b0 : b0 + batch_size]
                     e_res = erax_model.predict(
-                        source=b_crops, imgsz=512, conf=0.15, device=0, half=True, verbose=False, save=False
+                        source=b_crops, imgsz=512, conf=0.15, device=0, verbose=False, save=False, **_fp16_predict_kwargs()
                     )
                     for (nfi, rx1, ry1, cw, ch), er in zip(b_meta, e_res):
                         if er.boxes is None:
@@ -398,8 +434,8 @@ def run_tiled_pass(
     for b0 in range(0, len(crops), batch_size):
         b_crops = crops[b0 : b0 + batch_size]
         b_meta = meta[b0 : b0 + batch_size]
-        e_res = erax_model.predict(source=b_crops, imgsz=512, conf=0.15, device=0, half=True, verbose=False, save=False)
-        y_res = yolo26_model.predict(source=b_crops, imgsz=640, conf=0.18, device=0, half=True, verbose=False, save=False)
+        e_res = erax_model.predict(source=b_crops, imgsz=512, conf=0.15, device=0, verbose=False, save=False, **_fp16_predict_kwargs())
+        y_res = yolo26_model.predict(source=b_crops, imgsz=640, conf=0.18, device=0, verbose=False, save=False, **_fp16_predict_kwargs())
         for (fi, x1, y1), er, yr in zip(b_meta, e_res, y_res):
             if er.boxes is not None:
                 for bx, cf, ci in zip(er.boxes.xyxy.cpu().tolist(), er.boxes.conf.cpu().tolist(), er.boxes.cls.cpu().tolist()):
