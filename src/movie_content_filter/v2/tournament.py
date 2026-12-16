@@ -677,7 +677,7 @@ def _create_sam_keyframes_persistent(
 ) -> tuple[list[Keyframe], float]:
     t0 = time.perf_counter()
     if use_bf16 is None:
-        use_bf16 = os.environ.get("SAFEVISION_SAM_BF16", "0").strip().lower() in ("1", "true", "yes")
+        use_bf16 = os.environ.get("SAFEVISION_SAM_BF16", "1").strip().lower() not in ("0", "false", "no")
     by_frame: dict[int, list[Detection]] = {}
     for d in detections:
         if 0 <= d.frame_number < len(frames):

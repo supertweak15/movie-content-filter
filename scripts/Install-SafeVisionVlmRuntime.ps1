@@ -13,7 +13,7 @@ param(
     [string]$RepoRoot = (Split-Path -Parent $PSScriptRoot),
     [string]$ModelUrl = 'https://huggingface.co/ggml-org/Qwen2.5-VL-3B-Instruct-GGUF/resolve/main/Qwen2.5-VL-3B-Instruct-Q4_K_M.gguf',
     [string]$MmprojUrl = 'https://huggingface.co/ggml-org/Qwen2.5-VL-3B-Instruct-GGUF/resolve/main/mmproj-Qwen2.5-VL-3B-Instruct-f16.gguf',
-    [string]$CudaTag = 'cu12.4',
+    [string]$CudaTag = '12.4',
     [switch]$SkipBinary,
     [switch]$SkipWeights,
     [switch]$Force
@@ -44,14 +44,23 @@ if (-not $SkipBinary) {
     if ((Test-Path -LiteralPath $serverExe) -and -not $Force) {
         Write-Host "[VLM Setup] llama-server.exe already installed at $serverExe"
     } else {
-        Write-Host "[VLM Setup] Querying latest ggml-org/llama.cpp Windows CUDA release..."
-        $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/ggml-org/llama.cpp/releases/latest' -Headers @{ 'User-Agent' = 'SafeVision-VLM-Installer/2.8' }
-        $binAsset = $rel.assets | Where-Object { $_.name -like "*bin-win-cuda-$CudaTag-x64.zip" } | Select-Object -First 1
-        if (-not $binAsset) {
-            $binAsset = $rel.assets | Where-Object { $_.name -like "*bin-win-cuda*x64.zip" } | Select-Object -First 1
+        Write-Host "[VLM Setup] Querying latest ggml-org/llama.cpp Windows CUDA ($CudaTag) release..."
+        $rels = Invoke-RestMethod -Uri 'https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=15' -Headers @{ 'User-Agent' = 'SafeVision-VLM-Installer/2.8' }
+        $rel = $null
+        $binAsset = $null
+        foreach ($cand in $rels) {
+            $match = $cand.assets | Where-Object { $_.name -like "llama-*-bin-win-cuda-$CudaTag-x64.zip" } | Select-Object -First 1
+            if (-not $match) {
+                $match = $cand.assets | Where-Object { $_.name -like "llama-*-bin-win-cuda*-x64.zip" } | Select-Object -First 1
+            }
+            if ($match) {
+                $rel = $cand
+                $binAsset = $match
+                break
+            }
         }
         if (-not $binAsset) {
-            throw "Could not find a Windows CUDA x64 release asset in ggml-org/llama.cpp ($($rel.tag_name))."
+            throw "Could not find a Windows CUDA x64 release asset in recent ggml-org/llama.cpp releases."
         }
         $cudaRtAsset = $rel.assets | Where-Object { $_.name -like "cudart-llama-bin-win-cuda-$CudaTag-x64.zip" } | Select-Object -First 1
         $zipPath = Join-Path $toolsDir $binAsset.name

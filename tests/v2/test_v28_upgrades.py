@@ -159,3 +159,12 @@ def test_evaluate_record_double_extreme_male_parity() -> None:
     kept, reason = evaluate_record(rec, cfg)
     assert kept is False
     assert reason == "CLIP_DOUBLE_EXTREME_MALE_VETO"
+
+
+def test_sam_bf16_default_enabled_unless_disabled(monkeypatch) -> None:
+    import inspect
+    from movie_content_filter.v2.tournament import _create_sam_keyframes_persistent
+
+    src = inspect.getsource(_create_sam_keyframes_persistent)
+    assert 'SAFEVISION_SAM_BF16", "1"' in src
+
