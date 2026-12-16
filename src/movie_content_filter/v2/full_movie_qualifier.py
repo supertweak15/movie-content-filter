@@ -480,6 +480,43 @@ def _stage1_profanity_analyze_once(
     }
 
 
+def _build_stage2_chunks(
+    merged_spans: list[tuple[float, float]],
+    adaptive_chunk_sec: float,
+    duration_sec: float,
+    *,
+    overlap_sec: float = 2.0,
+    merge_gap_sec: float = 3.0,
+) -> list[tuple[str, float, float]]:
+    """Bridge nearby spans (<= merge_gap_sec) and split long spans with overlap_sec boundary padding."""
+    bridged: list[tuple[float, float]] = []
+    for s, e in sorted(merged_spans):
+        s_c = max(0.0, float(s))
+        e_c = min(float(duration_sec), float(e))
+        if e_c <= s_c:
+            continue
+        if bridged and s_c <= bridged[-1][1] + float(merge_gap_sec):
+            bridged[-1] = (bridged[-1][0], max(bridged[-1][1], e_c))
+        else:
+            bridged.append((s_c, e_c))
+
+    chunks: list[tuple[str, float, float]] = []
+    ov = max(0.0, min(float(overlap_sec), float(adaptive_chunk_sec) * 0.25))
+    idx = 1
+    for s, e in bridged:
+        cur = s
+        while cur < e - 0.1:
+            nxt = min(e, cur + adaptive_chunk_sec)
+            if (e - nxt) < 2.5 and (nxt - cur) + (e - nxt) <= adaptive_chunk_sec + 2.5:
+                nxt = e
+            chunks.append((f"C{idx:03d}_{int(cur)}s_{int(nxt)}s", round(cur, 3), round(nxt, 3)))
+            idx += 1
+            if nxt >= e - 0.05:
+                break
+            cur = max(s, nxt - ov)
+    return chunks
+
+
 def _stage2_full_movie_discovery_scan(
     *,
     movie_path: Path,
@@ -715,17 +752,13 @@ def _stage2_full_movie_discovery_scan(
     est_bytes_per_sec = max(1.0, float(proxy_w) * float(proxy_h) * 3.0 * 24.0)
     adaptive_chunk_sec = round(max(6.0, min(CHUNK_MAX_SECONDS, (4.5 * (1024 ** 3)) / est_bytes_per_sec)), 2)
 
-    chunks: list[tuple[str, float, float]] = []
-    idx = 1
-    for s, e in merged_spans:
-        cur = s
-        while cur < e - 0.1:
-            nxt = min(e, cur + adaptive_chunk_sec)
-            if (e - nxt) < 2.5 and (nxt - cur) + (e - nxt) <= adaptive_chunk_sec + 2.5:
-                nxt = e
-            chunks.append((f"C{idx:03d}_{int(cur)}s_{int(nxt)}s", round(cur, 3), round(nxt, 3)))
-            idx += 1
-            cur = nxt
+    chunks = _build_stage2_chunks(
+        merged_spans,
+        adaptive_chunk_sec,
+        duration_sec,
+        overlap_sec=2.0,
+        merge_gap_sec=3.0,
+    )
 
     elapsed = round(time.perf_counter() - t0, 3)
     cand_total_sec = round(sum(e - s for _, s, e in chunks), 2)
@@ -1823,7 +1856,9 @@ def run_full_movie_qualification(
             if enable_clip_male_veto or enable_clip_screen_recovery:
                 clip_verifier = ClipSemanticVerifier()
                 clip_verifier._ensure_loaded()
-            fp_cfg = FPFilterConfig(
+            tuned_cfg_path = PROJECT_ROOT / "config" / "fp_filter_tuned.json"
+            fp_cfg = FPFilterConfig.load_json(
+                tuned_cfg_path,
                 enable_clip_male_veto=enable_clip_male_veto,
                 enable_clip_screen_recovery=enable_clip_screen_recovery,
                 recall_first_mode=True,

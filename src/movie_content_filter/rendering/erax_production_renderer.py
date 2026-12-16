@@ -580,7 +580,7 @@ def build_spatial_tracks(
     keyframes: list[Keyframe],
     maximum_frame_gap: int = 12,
     minimum_iou: float = 0.10,
-    maximum_center_distance: float = 220.0,
+    maximum_center_distance: float = 110.0,
 ) -> list[list[Keyframe]]:
     tracks: list[list[Keyframe]] = []
 
@@ -600,7 +600,22 @@ def build_spatial_tracks(
 
             overlap = box_iou(previous.box, keyframe.box)
             distance = box_center_distance(previous.box, keyframe.box)
-            if overlap >= minimum_iou or distance <= maximum_center_distance:
+            prev_dim = max(
+                1.0,
+                float(previous.box[2] - previous.box[0]),
+                float(previous.box[3] - previous.box[1]),
+            )
+            curr_dim = max(
+                1.0,
+                float(keyframe.box[2] - keyframe.box[0]),
+                float(keyframe.box[3] - keyframe.box[1]),
+            )
+            zero_iou_dist_cap = min(
+                maximum_center_distance,
+                max(70.0, 1.25 * max(prev_dim, curr_dim)),
+                40.0 * frame_gap + 35.0,
+            )
+            if overlap >= minimum_iou or distance <= zero_iou_dist_cap:
                 candidates.append((overlap, -distance, track))
 
         if candidates:
@@ -678,6 +693,7 @@ def propagate_track_masks(
         seed = exact.get(index)
         if seed is not None:
             selected_seed = seed.copy()
+            frame_mask = selected_seed
             if (
                 current_mask is not None
                 and index > 0
@@ -688,10 +704,11 @@ def propagate_track_masks(
                     mask_transition_valid(current_mask, predicted, maximum_centroid_jump=max(2.0, 45.0 * propagation_scale), minimum_area_pixels=max(6, round(100 * propagation_scale * propagation_scale)))
                     and mask_iou(predicted, selected_seed) < 0.15
                 ):
-                    selected_seed = predicted
-            current_mask = selected_seed
+                    # Recall-first: never discard a confirmed SAM keyframe seed; union predicted with seed.
+                    frame_mask = selected_seed | predicted if np.any(selected_seed) else predicted
+            current_mask = selected_seed if np.any(selected_seed) else frame_mask
             last_seed = index
-            forward_masks[index] = current_mask.copy()
+            forward_masks[index] = frame_mask.copy()
             continue
         if (
             current_mask is not None
@@ -717,6 +734,7 @@ def propagate_track_masks(
         seed = exact.get(index)
         if seed is not None:
             selected_seed = seed.copy()
+            frame_mask = selected_seed
             if (
                 current_mask is not None
                 and index < total - 1
@@ -727,10 +745,11 @@ def propagate_track_masks(
                     mask_transition_valid(current_mask, predicted, maximum_centroid_jump=max(2.0, 45.0 * propagation_scale), minimum_area_pixels=max(6, round(100 * propagation_scale * propagation_scale)))
                     and mask_iou(predicted, selected_seed) < 0.15
                 ):
-                    selected_seed = predicted
-            current_mask = selected_seed
+                    # Recall-first: never discard a confirmed SAM keyframe seed; union predicted with seed.
+                    frame_mask = selected_seed | predicted if np.any(selected_seed) else predicted
+            current_mask = selected_seed if np.any(selected_seed) else frame_mask
             next_seed = index
-            backward_masks[index] = current_mask.copy()
+            backward_masks[index] = frame_mask.copy()
             continue
         if (
             current_mask is not None
@@ -755,6 +774,9 @@ def propagate_track_masks(
             for mask in (forward_masks[index], backward_masks[index])
             if mask is not None
         ]
+        seed = exact.get(index)
+        if seed is not None and np.any(seed):
+            masks.append(seed)
         if not masks:
             continue
         combined = np.zeros((height, width), dtype=np.bool_)

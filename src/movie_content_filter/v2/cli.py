@@ -193,6 +193,12 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--mode", choices=["folder", "plex", "plex+kometa"], default=None, help="Override library_mode")
     p_run.add_argument("--skip-kometa", action="store_true", help="Skip Kometa pre-step")
     p_run.add_argument("--pause-for-plex", action="store_true", help="Pause while Plex streams are active")
+    p_run.add_argument("--skip-model-update", action="store_true", help="Skip startup model auto-update check")
+
+    p_models = sub.add_parser("check-models", help="Check/download newer detection models and adapt TP/FP thresholds")
+    p_models.add_argument("--force", action="store_true", help="Bypass 24h check interval")
+    p_models.add_argument("--dry-run", action="store_true", help="Check remote versions without downloading")
+    p_models.add_argument("--adapt", action="store_true", help="Force threshold tuning against stored TP/FP baseline")
 
     p_proc = sub.add_parser("process", help="Process a single standalone video file")
     p_proc.add_argument("video", type=Path, help="Input video file")
@@ -234,7 +240,40 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[DONE] Saved edited video -> {out_p}")
         return 0
 
+    if args.command == "check-models":
+        from .model_updater import check_and_update_models, default_model_specs
+
+        rep = check_and_update_models(
+            specs=default_model_specs(cfg.paths.models_dir),
+            state_path=cfg.paths.models_dir / "model_versions.json",
+            baseline_path=cfg.paths.reports_dir / "tp-fp-baseline.json",
+            force=args.force,
+            download=not args.dry_run,
+            always_adapt=args.adapt,
+        )
+        print(json.dumps(rep.to_dict(), indent=2))
+        return 1 if rep.rolled_back else 0
+
     if args.command == "run":
+        if not args.skip_model_update and os.environ.get("SAFEVISION_AUTO_UPDATE_MODELS", "1").strip().lower() not in ("0", "false", "no"):
+            try:
+                from .model_updater import check_and_update_models, default_model_specs
+
+                rep = check_and_update_models(
+                    specs=default_model_specs(cfg.paths.models_dir),
+                    state_path=cfg.paths.models_dir / "model_versions.json",
+                    baseline_path=cfg.paths.reports_dir / "tp-fp-baseline.json",
+                    min_interval_hours=24.0,
+                    force=False,
+                    download=True,
+                    auto_adapt=True,
+                )
+                if rep.any_updated:
+                    print(f"[SafeVision] Updated model weights & adapted thresholds -> {rep.adapted_config_path}")
+                elif rep.rolled_back:
+                    print("[SafeVision] Model update rolled back to preserve 100% TP recall.")
+            except Exception as exc:
+                print(f"[SafeVision] Model update check skipped ({exc})")
         mode = args.mode or cfg.library_mode
         if mode == "folder":
             return _run_folder_mode(cfg)

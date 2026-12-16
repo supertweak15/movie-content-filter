@@ -25,7 +25,12 @@ from movie_content_filter.v2.cache import (
 
 
 def test_kometa_policy_eligibility_rules() -> None:
-    profile = Path(r"E:\movie-content-filter\SafeVision-1.0.0\profiles\Bryan-Production-Approved.json")
+    profile = (
+        Path(__file__).resolve().parents[2]
+        / "SafeVision-1.0.0"
+        / "profiles"
+        / "Bryan-Production-Approved.json"
+    )
     policy = EligibilityPolicy.from_bryan_profile(profile)
 
     # G-rated with no nudity -> SKIP (not processed at all)

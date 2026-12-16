@@ -19,9 +19,10 @@ Layers:
 
 from __future__ import annotations
 
+import json
 import math
 import time
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -156,8 +157,10 @@ class FPFilterConfig:
     genitalia_max_area_frac: float = 0.06
     nipple_max_area_frac: float = 0.10
     nudenet_640m_genitalia_min_conf: float = 0.33
-    clip_clothed_veto_min: float = 0.90
-    clip_clothed_veto_max_female: float = 0.10
+    clip_clothed_veto_min: float = 0.65
+    clip_clothed_veto_max_female: float = 0.25
+    clip_wide_clothed_veto_min: float = 0.45
+    clip_wide_clothed_max_female: float = 0.55
     clip_safety_female_min: float = 0.70
     clip_genitalia_nonnude_veto: float = 0.92
     clip_genitalia_wide_nonnude_veto: float = 0.95
@@ -170,7 +173,56 @@ class FPFilterConfig:
     recall_first_dual_yolo26_min_conf: float = 0.30
     recall_first_yolo26_min_conf: float = 0.65
     recall_first_yolo26_min_frames: int = 2
+    recall_first_yolo26_clip_female_min_conf: float = 0.45
+    recall_first_cross_genitalia_640m_min_conf: float = 0.33
+    recall_first_male_veto_defer_erax_conf: float = 0.24
+    recall_first_yolo26_genitalia_min_conf: float = 0.40
+    recall_first_yolo26_genitalia_min_frames: int = 1
     screen_recovery_male_guard_conf: float = 0.25
+    # v2.5 TP/FP Baseline Precision-Gating Rules (zero-TP-loss tuned against master-blur-ledger)
+    covered_breast_veto_erax_max: float = 0.20
+    covered_breast_veto_640m_max: float = 0.50
+    unconfirmed_erax_floor: float = 0.20
+    unconfirmed_yolo26_floor: float = 0.40
+    unconfirmed_weak_track_max_conf: float = 0.75
+    zero_fullframe_max_conf: float = 0.85
+    oversized_box_area_frac: float = 0.15
+    oversized_box_max_dets: int = 3
+    # v2.5.1 Tight-crop extreme male-chest override, zero-fullframe CLIP rescue, and low-det wide-male guard
+    clip_extreme_male_min_prob: float = 0.95
+    clip_extreme_male_max_female_prob: float = 0.05
+    clip_extreme_male_max_track_conf: float = 0.72
+    zero_fullframe_clip_female_rescue: float = 0.95
+    low_det_unconfirmed_max_dets: int = 3
+    low_det_unconfirmed_max_conf: float = 0.65
+    low_det_unconfirmed_wide_male_min: float = 0.80
+    low_det_unconfirmed_wide_female_max: float = 0.15
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "FPFilterConfig":
+        valid = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
+        return cls(**valid)
+
+    def save_json(self, path: Path, *, metadata: dict[str, Any] | None = None) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload: dict[str, Any] = {"config": self.to_dict()}
+        if metadata:
+            payload["metadata"] = metadata
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        tmp.replace(path)
+
+    @classmethod
+    def load_json(cls, path: Path, **overrides: Any) -> "FPFilterConfig":
+        if not path.is_file():
+            return cls(**overrides)
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        cfg_dict = dict(raw.get("config", raw) if isinstance(raw, dict) else {})
+        cfg_dict.update(overrides)
+        return cls.from_dict(cfg_dict)
 
 
 @dataclass
@@ -857,8 +909,15 @@ def filter_window_detections(
             continue
 
         # 1a. Direct spatial overlap/containment or same-torso proximity with MALE_BREAST_EXPOSED
+        # In recall_first_mode, defer Layer-1 YOLO26 male-chest veto for EraX detections >= defer floor
+        # so Layer-3 / CLIP can adjudicate (recovers 01:21:11 and 00:13:18).
         male_breast_vetoed = False
-        if norm_cls == "NIPPLE_EXPOSED":
+        defer_l1_male_veto = (
+            config.recall_first_mode
+            and not is_yolo26
+            and conf >= config.recall_first_male_veto_defer_erax_conf
+        )
+        if norm_cls == "NIPPLE_EXPOSED" and not defer_l1_male_veto:
             for cname, vconf, vbox in ctx:
                 if cname != "MALE_BREAST_EXPOSED" or vconf < config.male_breast_veto_min_conf:
                     continue
@@ -883,6 +942,9 @@ def filter_window_detections(
         for cname, vconf, vbox in ctx:
             if cname not in YOLO26_NON_NUDE_VETO_CLASSES or vconf < config.non_nude_veto_min_conf:
                 continue
+            # Recall-first: defer FEMALE_BREAST_COVERED to Layer-3/CLIP clothed veto (recovers 01:14:21, 01:14:28).
+            if config.recall_first_mode and cname == "FEMALE_BREAST_COVERED" and norm_cls == "NIPPLE_EXPOSED":
+                continue
             ov = box_iou(box, vbox)
             cont = box_containment(box, vbox)
             if ov >= 0.25 or cont >= 0.45:
@@ -899,7 +961,8 @@ def filter_window_detections(
             continue
 
         # 1c. Person-level male torso context (nipple/breast box directly under FACE_MALE with no FACE_FEMALE above)
-        if norm_cls == "NIPPLE_EXPOSED" and conf < config.male_torso_override_breast_conf:
+        # Recall-first: skip hard Layer-1 UNDER_FACE_MALE kill so intimate couple close-ups (00:14:09) reach Layer 3.
+        if norm_cls == "NIPPLE_EXPOSED" and not config.recall_first_mode and conf < config.male_torso_override_breast_conf:
             male_faces = [vbox for cname, vconf, vbox in ctx if cname == "FACE_MALE" and vconf >= config.male_face_min_conf]
             female_faces = [vbox for cname, vconf, vbox in ctx if cname == "FACE_FEMALE" and vconf >= config.female_face_min_conf]
             under_male = any(_is_below_face(box, mf) for mf in male_faces)
@@ -1001,6 +1064,67 @@ def filter_window_detections(
         stats.clip_elapsed_sec += time.perf_counter() - t_c0
         return clip_male_votes > 0 and clip_male_votes > clip_female_votes
 
+    def _clip_extreme_tight_male_chest(
+        track_sample_fns: list[int],
+        track_by_f_best: dict[int, dict[str, Any]],
+    ) -> bool:
+        if not config.enable_clip_male_veto or active_clip_verifier is None:
+            return False
+        t_c0 = time.perf_counter()
+        extreme_male_votes = 0
+        female_votes = 0
+        for fn in track_sample_fns:
+            if not (0 <= fn < len(frames)):
+                continue
+            ref_box = track_by_f_best[fn]["box"]
+            cscore: ChestClipScore = active_clip_verifier.verify_chest_region(frames[fn], ref_box)
+            stats.unique_crops_verified_clip += 1
+            if (
+                cscore.male_prob >= config.clip_extreme_male_min_prob
+                and cscore.female_breast_prob < config.clip_extreme_male_max_female_prob
+            ):
+                extreme_male_votes += 1
+            elif cscore.female_breast_prob >= 0.25:
+                female_votes += 1
+        stats.clip_elapsed_sec += time.perf_counter() - t_c0
+        return extreme_male_votes > 0 and female_votes == 0
+
+    def _clip_wide_male_veto_low_det(
+        track_sample_fns: list[int],
+        track_by_f_best: dict[int, dict[str, Any]],
+    ) -> bool:
+        if not config.enable_clip_male_veto or active_clip_verifier is None:
+            return False
+        t_c0 = time.perf_counter()
+        wide_male_votes = 0
+        wide_female_votes = 0
+        for fn in track_sample_fns:
+            if not (0 <= fn < len(frames)):
+                continue
+            bx = track_by_f_best[fn]["box"]
+            fh, fw = frames[fn].shape[:2]
+            bw = max(1.0, float(bx[2]) - float(bx[0]))
+            bh = max(1.0, float(bx[3]) - float(bx[1]))
+            cx = 0.5 * (float(bx[0]) + float(bx[2]))
+            cy = 0.5 * (float(bx[1]) + float(bx[3]))
+            wbox = [
+                max(0.0, cx - 1.5 * bw),
+                max(0.0, cy - 1.5 * bh),
+                min(float(fw), cx + 1.5 * bw),
+                min(float(fh), cy + 1.5 * bh),
+            ]
+            wscore: ChestClipScore = active_clip_verifier.verify_chest_region(frames[fn], wbox)
+            stats.unique_crops_verified_clip += 1
+            if (
+                wscore.male_prob >= config.low_det_unconfirmed_wide_male_min
+                and wscore.female_breast_prob < config.low_det_unconfirmed_wide_female_max
+            ):
+                wide_male_votes += 1
+            elif wscore.female_breast_prob >= 0.35:
+                wide_female_votes += 1
+        stats.clip_elapsed_sec += time.perf_counter() - t_c0
+        return wide_male_votes > 0 and wide_female_votes == 0
+
     def _clip_vetoes_clothed_or_robot(
         track_sample_fns: list[int],
         track_by_f_best: dict[int, dict[str, Any]],
@@ -1040,7 +1164,10 @@ def filter_window_detections(
                 min(float(fh), cy + 1.5 * bh),
             ]
             wscore = active_clip_verifier.verify_chest_region(frames[fn], wbox)
-            if wscore.clothed_other_prob >= 0.70 and wscore.female_breast_prob < 0.25:
+            if (
+                wscore.clothed_other_prob >= config.clip_wide_clothed_veto_min
+                and wscore.female_breast_prob < config.clip_wide_clothed_max_female
+            ):
                 votes += 1
         return total > 0 and votes * 2 > total
 
@@ -1086,6 +1213,24 @@ def filter_window_detections(
                 return True
             enh = active_clip_verifier.verify_chest_region(enhance_dark_bgr(frames[fn]), bx)
             if enh.female_breast_prob >= config.clip_safety_female_min:
+                return True
+            fh, fw = frames[fn].shape[:2]
+            bw = max(40.0, float(bx[2]) - float(bx[0]))
+            bh = max(40.0, float(bx[3]) - float(bx[1]))
+            cx = 0.5 * (float(bx[0]) + float(bx[2]))
+            cy = 0.5 * (float(bx[1]) + float(bx[3]))
+            wbox = [
+                max(0.0, cx - 2.2 * bw),
+                max(0.0, cy - 3.2 * bh),
+                min(float(fw), cx + 2.2 * bw),
+                min(float(fh), cy + 1.5 * bh),
+            ]
+            wscore = active_clip_verifier.verify_chest_region(frames[fn], wbox)
+            if (
+                wscore.female_breast_prob >= config.clip_safety_female_min
+                and wscore.clothed_other_prob < 0.30
+                and wscore.male_prob < 0.20
+            ):
                 return True
         return False
 
@@ -1177,6 +1322,11 @@ def filter_window_detections(
         female_face_torso_votes = 0
         non_nude_veto_votes = 0
         non_nude_veto_label = ""
+        track_erax_max = max(
+            (float(d["confidence"]) for d in tr if "yolo26_fullframe" not in (d.get("variants") or [])),
+            default=0.0,
+        )
+        _genitalia_classes = ("FEMALE_GENITALIA_EXPOSED", "MALE_GENITALIA_EXPOSED", "ANUS_EXPOSED")
 
         for fn in sample_fns:
             ref_box = by_f_best[fn]["box"]
@@ -1208,12 +1358,21 @@ def filter_window_detections(
                     male_breast_max_score = max(male_breast_max_score, h_score)
                 elif h_cls in NUDENET_640M_EXPOSED_MAP and h_score >= config.nudenet_640m_exposed_min_conf:
                     mapped = NUDENET_640M_EXPOSED_MAP[h_cls]
-                    if mapped != "NIPPLE_EXPOSED" and h_score < config.nudenet_640m_genitalia_min_conf:
+                    cross_gen_ok = (
+                        config.recall_first_mode
+                        and cls_name in _genitalia_classes
+                        and mapped in _genitalia_classes
+                        and track_erax_max >= config.erax_genitalia_min_conf
+                        and h_score >= config.recall_first_cross_genitalia_640m_min_conf
+                    )
+                    if mapped != "NIPPLE_EXPOSED" and h_score < config.nudenet_640m_genitalia_min_conf and not cross_gen_ok:
                         continue
-                    if mapped == cls_name or (cls_name == "NIPPLE_EXPOSED" and mapped == "NIPPLE_EXPOSED"):
+                    if mapped == cls_name or (cls_name == "NIPPLE_EXPOSED" and mapped == "NIPPLE_EXPOSED") or cross_gen_ok:
                         frame_exposed = True
                         exposed_max_score = max(exposed_max_score, h_score)
                 elif h_cls in NUDENET_640M_NON_NUDE_VETO_CLASSES and h_score >= config.nudenet_640m_non_nude_veto_conf:
+                    if config.recall_first_mode and h_cls == "FEMALE_BREAST_COVERED" and cls_name == "NIPPLE_EXPOSED":
+                        continue
                     if ov >= 0.20 or cont_in >= 0.40 or (
                         h_cls == "FEMALE_BREAST_COVERED" and cls_name == "NIPPLE_EXPOSED" and h_score >= 0.40 and (ov >= 0.08 or dist <= 320.0)
                     ):
@@ -1228,18 +1387,41 @@ def filter_window_detections(
 
         # Decision for this track:
         # 1a. Explicit 640m male-face torso veto (majority vote: chest directly under FACE_MALE)
+        # Recall-first: FACE_MALE alone (or weak 640m male <0.35) must not kill multi-frame EraX
+        # tracks in couple close-ups (00:14:04, 00:14:09) or Venetian-masked scenes (01:21:11).
+        weak_640m_male_only = (
+            male_breast_votes == 0
+            or (config.recall_first_mode and male_breast_max_score < 0.35 and track_erax_max >= 0.30)
+        )
+        rf_erax_multiframe = (
+            config.recall_first_mode
+            and weak_640m_male_only
+            and sum(
+                1
+                for d in tr
+                if "yolo26_fullframe" not in (d.get("variants") or [])
+                and float(d["confidence"]) >= config.recall_first_erax_min_conf
+            )
+            >= config.recall_first_erax_min_frames
+        )
         if (
             cls_name == "NIPPLE_EXPOSED"
             and male_face_torso_votes > 0
             and male_face_torso_votes >= female_face_torso_votes
             and not _clip_strongly_confirms_female_chest(sample_fns, by_f_best)
+            and not rf_erax_multiframe
+            and (
+                not config.recall_first_mode
+                or male_breast_votes > 0
+                or _clip_vetoes_male_chest(sample_fns, by_f_best)
+            )
         ):
             stats.tracks_rejected_640m_male_breast += 1
             _bump_reason("640M_UNDER_FACE_MALE_VETO")
             continue
 
         # 1b. Explicit 640m male-breast veto (male chests NEVER blurred; allow >=0.80 OpenCLIP female override only when 640m male score < 0.65)
-        if cls_name == "NIPPLE_EXPOSED" and male_breast_votes > 0 and (
+        if cls_name == "NIPPLE_EXPOSED" and male_breast_votes > 0 and not rf_erax_multiframe and (
             exposed_confirm_votes == 0
             or male_breast_votes >= exposed_confirm_votes
             or male_breast_max_score >= exposed_max_score
@@ -1252,9 +1434,55 @@ def filter_window_detections(
                 continue
 
         # 2. Explicit 640m non-nude veto (armpits, belly, face, covered breast/groin)
-        if non_nude_veto_votes > 0 and exposed_confirm_votes == 0:
+        # Recall-first: do not let 640m BELLY_EXPOSED hard-kill strong EraX (>=0.45) or strong
+        # YOLO26 genitalia (>=0.40) tracks in dim seated/reclined poses (e.g. 01:21:11).
+        rf_belly_override = (
+            config.recall_first_mode
+            and non_nude_veto_label == "BELLY_EXPOSED"
+            and (
+                (cls_name == "NIPPLE_EXPOSED" and track_erax_max >= 0.45)
+                or (
+                    cls_name in _genitalia_classes
+                    and max(float(d["confidence"]) for d in tr) >= config.recall_first_yolo26_genitalia_min_conf
+                )
+            )
+        )
+        if non_nude_veto_votes > 0 and exposed_confirm_votes == 0 and not rf_belly_override:
             stats.tracks_rejected_640m_non_nude += 1
             _bump_reason(f"640M_{non_nude_veto_label or 'NON_NUDE'}_VETO")
+            continue
+
+        # 2b. v2.5 Oversized low-detection-count box veto (giant over-blur blobs backed by <= oversized_box_max_dets)
+        peak_box = by_f_best[peak_fn]["box"]
+        peak_area_frac = (
+            max(0.0, float(peak_box[2]) - float(peak_box[0]))
+            * max(0.0, float(peak_box[3]) - float(peak_box[1]))
+            / max(1.0, frame_area_px)
+        )
+        if peak_area_frac > config.oversized_box_area_frac and len(tr) <= config.oversized_box_max_dets:
+            stats.dropped_layer2_floor += 1
+            _bump_reason("OVERSIZED_LOW_DET_BOX")
+            continue
+
+        # 2c. v2.5 Covered-breast context veto: when YOLO26 or 640m detects FEMALE_BREAST_COVERED
+        # on this track and EraX + 640m exposed confirmation are both weak, veto clothed cleavage/bra FPs.
+        track_has_covered_breast = any(
+            cname == "FEMALE_BREAST_COVERED" and vconf >= 0.30
+            for fn in sample_fns
+            for cname, vconf, _ in _nearest_context_frame(yolo26_context_by_frame, fn)
+        ) or any(
+            h_cls == "FEMALE_BREAST_COVERED" and h_score >= 0.30
+            for fn in sample_fns
+            for h_cls, h_score, _ in _get_640m(fn)
+        )
+        if (
+            cls_name == "NIPPLE_EXPOSED"
+            and track_has_covered_breast
+            and track_erax_max < config.covered_breast_veto_erax_max
+            and exposed_max_score < config.covered_breast_veto_640m_max
+        ):
+            stats.tracks_rejected_640m_non_nude += 1
+            _bump_reason("COVERED_BREAST_CONTEXT_VETO")
             continue
 
         # 3. Positive 640m exposed confirmation (with optional Fix #1 OpenCLIP person-crop male-chest veto)
@@ -1290,14 +1518,24 @@ def filter_window_detections(
             # v2.4 Recall-First: Never let OpenCLIP male-chest veto override a 640m-confirmed female breast
             # when 640m saw zero MALE_BREAST_EXPOSED (recovers Basic Instinct 00:03:13/01:15:22/01:44:42,
             # 12 Years a Slave 00:29:21/00:29:27, American Beauty 01:47:25, American Pie 2 00:47:36).
+            skip_clip_male_strict = same_person_buttocks or confirmed_female_torso
             skip_clip_male = (
-                same_person_buttocks
-                or confirmed_female_torso
+                skip_clip_male_strict
                 or (config.recall_first_mode and male_breast_votes == 0 and exposed_max_score >= 0.30)
             )
             if cls_name == "NIPPLE_EXPOSED" and not skip_clip_male and _clip_vetoes_male_chest(sample_fns, by_f_best):
                 stats.tracks_rejected_clip_male_chest += 1
                 _bump_reason("CLIP_SHIRTLESS_MALE_VETO")
+                continue
+            if (
+                cls_name == "NIPPLE_EXPOSED"
+                and skip_clip_male
+                and not skip_clip_male_strict
+                and max(float(d["confidence"]) for d in tr) < config.clip_extreme_male_max_track_conf
+                and _clip_extreme_tight_male_chest(sample_fns, by_f_best)
+            ):
+                stats.tracks_rejected_clip_male_chest += 1
+                _bump_reason("CLIP_EXTREME_TIGHT_MALE_VETO")
                 continue
             if cls_name == "NIPPLE_EXPOSED" and _clip_vetoes_clothed_or_robot(
                 sample_fns, by_f_best, strict_weak=(exposed_max_score < 0.45)
@@ -1404,12 +1642,24 @@ def filter_window_detections(
             if "yolo26_fullframe" in (d.get("variants") or [])
             and float(d["confidence"]) >= config.dual_detector_yolo26_min_conf
         }
-        # Also ensure no YOLO26 MALE_BREAST_EXPOSED appeared anywhere on this track's frames
-        track_has_any_male_breast = any(
-            cname == "MALE_BREAST_EXPOSED" and vconf >= 0.25
-            for fn in ordered_frames
-            for cname, vconf, _ in _nearest_context_frame(yolo26_context_by_frame, fn)
-        )
+        # Ensure no YOLO26 MALE_BREAST_EXPOSED overlaps or sits on the same torso as this track's box
+        # (spatially localized so a shirtless man elsewhere in the room does not veto a woman's breast track).
+        track_has_any_male_breast = False
+        for fn in ordered_frames:
+            rb = by_f_best[fn]["box"]
+            for cname, vconf, vbox in _nearest_context_frame(yolo26_context_by_frame, fn):
+                if cname != "MALE_BREAST_EXPOSED" or vconf < 0.25:
+                    continue
+                if (
+                    box_iou(rb, vbox) >= 0.12
+                    or box_containment(rb, vbox) >= 0.35
+                    or box_containment(vbox, rb) >= 0.35
+                    or box_center_distance(rb, vbox) <= config.same_torso_male_pec_dist_px
+                ):
+                    track_has_any_male_breast = True
+                    break
+            if track_has_any_male_breast:
+                break
         if (
             cls_name == "NIPPLE_EXPOSED"
             and len(erax_frames) >= config.dual_detector_min_frames
@@ -1430,16 +1680,18 @@ def filter_window_detections(
             final_detections.extend(tr)
             continue
 
-        # 5b. v2.4 Recall-First Global Rule: allow strong EraX (>=0.30, 2+ frames — only 12% FP rate!),
-        # EraX+YOLO26 dual agreement (>=0.22 + >=0.30, 2+ frames), or strong YOLO26 (>=0.65, 2+ frames)
-        # to pass WITHOUT mandatory 640m confirmation when neither 640m nor YOLO26 vetoed it as male/clothed.
+        # 5b. v2.4/v2.6 Recall-First Global Rule: allow strong EraX, EraX+YOLO26 dual agreement,
+        # or strong YOLO26 to pass WITHOUT mandatory 640m confirmation when not vetoed by 640m/CLIP.
+        # When YOLO26 tagged MALE_BREAST_EXPOSED on a female chest (e.g. 01:21:11, 00:13:18),
+        # let CLIP adjudicate instead of hard-blocking on YOLO26 male-chest context alone.
+        rf_male_ctx_blocked = track_has_any_male_breast and (
+            active_clip_verifier is not None and _clip_vetoes_male_chest(sample_fns, by_f_best)
+        )
         if (
             config.recall_first_mode
             and cls_name == "NIPPLE_EXPOSED"
-            and male_breast_votes == 0
-            and male_face_torso_votes == 0
-            and non_nude_veto_votes == 0
-            and not track_has_any_male_breast
+            and weak_640m_male_only
+            and (non_nude_veto_votes == 0 or rf_belly_override)
         ):
             rf_erax_strong = {
                 int(d["frame_number"])
@@ -1465,12 +1717,48 @@ def filter_window_detections(
                 if "yolo26_fullframe" in (d.get("variants") or [])
                 and float(d["confidence"]) >= config.recall_first_yolo26_min_conf
             }
-            rf_pass = (
-                len(rf_erax_strong) >= config.recall_first_erax_min_frames
-                or (len(rf_erax_dual) >= 2 and len(rf_y26_dual) >= 2)
-                or len(rf_y26_strong) >= config.recall_first_yolo26_min_frames
+            rf_y26_clip_fem = {
+                int(d["frame_number"])
+                for d in tr
+                if "yolo26_fullframe" in (d.get("variants") or [])
+                and float(d["confidence"]) >= config.recall_first_yolo26_clip_female_min_conf
+            }
+            # Strong multi-frame EraX (>=0.48, >=2 frames) or persistent EraX (>=4 frames with 0 640m male votes)
+            # overrides Venetian-mask / couple-edge CLIP male confusion (01:21:11, 00:14:04).
+            strong_erax_overrides_male_ctx = (
+                (track_erax_max >= 0.48 and len(rf_erax_strong) >= 2)
+                or (male_breast_votes == 0 and len(rf_erax_strong) >= 4)
             )
-            if rf_pass and not _clip_vetoes_clothed_or_robot(sample_fns, by_f_best, strict_weak=False):
+            rf_pass = (
+                (not rf_male_ctx_blocked or strong_erax_overrides_male_ctx)
+                and (
+                    len(rf_erax_strong) >= config.recall_first_erax_min_frames
+                    or (len(rf_erax_dual) >= 2 and len(rf_y26_dual) >= 2)
+                    or len(rf_y26_strong) >= config.recall_first_yolo26_min_frames
+                    or (
+                        len(rf_y26_clip_fem) >= config.recall_first_yolo26_min_frames
+                        and active_clip_verifier is not None
+                        and _clip_confirms_female(sample_fns, by_f_best)
+                    )
+                )
+            )
+            # Persistent EraX tracks (>=4 strong frames, e.g. 00:14:04 bottom-edge breast next to a clothed partner)
+            # bypass wide-crop clothed veto so adjacent clothing doesn't kill a confirmed edge breast.
+            clothed_veto = False
+            if rf_pass and len(rf_erax_strong) < 4:
+                clothed_veto = _clip_vetoes_clothed_or_robot(sample_fns, by_f_best, strict_weak=False)
+            if rf_pass and not clothed_veto:
+                track_max_c = max(float(d["confidence"]) for d in tr)
+                if (
+                    len(tr) <= config.low_det_unconfirmed_max_dets
+                    and track_max_c < config.low_det_unconfirmed_max_conf
+                    and len(rf_erax_strong) == 0
+                    and len(rf_erax_dual) == 0
+                    and _clip_wide_male_veto_low_det(sample_fns, by_f_best)
+                ):
+                    stats.tracks_rejected_clip_male_chest += 1
+                    _bump_reason("CLIP_LOW_DET_WIDE_MALE_VETO")
+                    continue
                 stats.tracks_kept_dual_detector_safety += 1
                 final_detections.extend(tr)
                 continue
@@ -1482,7 +1770,20 @@ def filter_window_detections(
                 if float(d["confidence"]) >= config.erax_strong_genitalia_min_conf
                 and int(d.get("variant_count", len(d.get("variants") or []))) >= 2
             }
-            if len(strong_gen_frames) >= config.erax_strong_genitalia_min_frames:
+            rf_y26_gen_frames = {
+                int(d["frame_number"])
+                for d in tr
+                if "yolo26_fullframe" in (d.get("variants") or [])
+                and float(d["confidence"]) >= config.recall_first_yolo26_genitalia_min_conf
+            }
+            if (
+                len(strong_gen_frames) >= config.erax_strong_genitalia_min_frames
+                or (
+                    config.recall_first_mode
+                    and (non_nude_veto_votes == 0 or rf_belly_override)
+                    and len(rf_y26_gen_frames) >= config.recall_first_yolo26_genitalia_min_frames
+                )
+            ):
                 if cls_name == "FEMALE_GENITALIA_EXPOSED" and _clip_vetoes_clothed_torso_above_genitalia(sample_fns, by_f_best):
                     stats.tracks_rejected_640m_non_nude += 1
                     _bump_reason("CLIP_CLOTHED_TORSO_ABOVE_GEN_VETO")
