@@ -72,8 +72,8 @@
     "recall_first_yolo26_genitalia_min_conf": 0.4,
     "recall_first_yolo26_genitalia_min_frames": 1,
     "screen_recovery_male_guard_conf": 0.25,
-    "covered_breast_veto_erax_max": 0.0,
-    "covered_breast_veto_640m_max": 0.0,
+    "covered_breast_veto_erax_max": 0.05,
+    "covered_breast_veto_640m_max": 0.05,
     "unconfirmed_erax_floor": 0.2,
     "unconfirmed_yolo26_floor": 0.4,
     "unconfirmed_weak_track_max_conf": 0.75,
@@ -83,7 +83,7 @@
     "clip_extreme_male_min_prob": 0.95,
     "clip_extreme_male_max_female_prob": 0.05,
     "clip_extreme_male_max_track_conf": 0.72,
-    "zero_fullframe_clip_female_rescue": 0.95,
+    "zero_fullframe_clip_female_rescue": 0.9,
     "low_det_unconfirmed_max_dets": 3,
     "low_det_unconfirmed_max_conf": 0.65,
     "low_det_unconfirmed_wide_male_min": 0.8,
@@ -91,24 +91,15 @@
   },
   "metadata": {
     "baseline_eval": {
-      "tp_total": 51,
-      "tp_kept": 51,
+      "tp_total": 52,
+      "tp_kept": 52,
       "tp_dropped": 0,
       "tp_recall": 1.0,
-      "fp_total": 33,
-      "fp_kept": 6,
-      "fp_dropped": 27,
-      "fp_reduction_rate": 0.8182,
-      "dropped_tp_ids": [],
-      "drop_reasons": {
-        "ZERO_FULLFRAME_UNCONFIRMED": 8,
-        "CLIP_WIDE_CLOTHED_VETO": 6,
-        "WEAK_UNCONFIRMED_TRACK": 3,
-        "OVERSIZED_LOW_DET_BOX": 3,
-        "CLIP_EXTREME_TIGHT_MALE_VETO": 3,
-        "CLIP_TIGHT_CLOTHED_VETO": 2,
-        "LOW_DET_UNCONFIRMED_WIDE_MALE_VETO": 2
-      }
+      "fp_total": 185,
+      "fp_kept": 21,
+      "fp_dropped": 164,
+      "fp_reduction_rate": 0.8865,
+      "dropped_tp_ids": []
     }
   }
 }

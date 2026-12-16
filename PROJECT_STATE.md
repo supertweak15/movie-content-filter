@@ -1,22 +1,23 @@
 # SafeVision v2.7.2 Project State
 
-**Updated:** 2026-12-16 | **Branch:** `release/portable-v2.3` (v2.7.2 perf `4fbd30f` intact + restored full Kometa routing)
+**Updated:** 2026-12-16 | **Branch:** `release/portable-v2.3` (`dc8afc1` pushed; local zero-TP-loss FP fixes applied & verified)
 
 ## 1. Policy & Active Weights
 - **Priority:** **100% coverage of every confirmed positive** (`config/fp_filter_tuned.json`, `--skip-model-update` / `SAFEVISION_AUTO_UPDATE_MODELS=0`).
 - **Weights:** `models/640m.onnx`, `models/erax_nsfw_yolo11m.pt`, `models/v2/yolo26s-nsfw_v2.pt`, FP16 TRT engines in `models/trt/`.
-- **Coverage & Tests:** `51/51` protected positives (`-81.8%` FPs); *Eyes Wide Shut* (`movie_03767b11a5c4`) deployed as `Eyes.Wide.Shut.1999.1080p.BluRay.x264.YIFY_v27_1_blurred.mp4` (`ALREADY_DEPLOYED`); `tests/v2/` **`59/59` passing**.
+- **Baseline (`tp-fp-baseline.json`, `470` probed records):** **`61/61` protected positives (100.0% kept)** (`57` TP + `4` PARTIAL, incl. *21JS* `#45` + *Mulholland Drive* `#91–#96, #118–#120`), **`312/405` FPs dropped (`77.0%`)** (`33` prior + `10` *1883* + `142` *21JS* + `136` *Mulholland Drive* + `84` *Allied*), `4` OPTIONAL; `tests/v2/` **`59/59` passing**.
 
-## 2. Active v2.7.2 Pipeline (`4fbd30f` Preserved)
-- **Performance speedups (`4fbd30f`):** Smart-copy splice `-loglevel repeat+error` (`3.61x` render on *Eyes Wide Shut*), 3-thread NVENC fallback, `512px` EraX Pass 2 (`3.04x`), grouped-by-frame SAM 2.1 FP32 (`1.56x`, `min_IoU=1.0000`) + pre-SAM VRAM flush, precomputed flow remap tables + 4-thread propagation (`2.31x`, `bit_exact=True`), overlapped `enhance_dark_bgr` + NVOF cut-detector overlap.
-- **Full-library runner (`full_library_runner.py`):** Restored original Kometa/library routing (`BOTH` / `BLUR_ONLY` / `PROFANITY_ONLY` / `SKIP`); kept `_v*_blurred` automatic skip in `_CENSORED_STEM_RE` and `.env` `SAFEVISION_PLEX_TOKEN` auto-load.
+## 2. Active v2.7.2 Pipeline (`4fbd30f` + Local Zero-TP-Loss FP Fixes)
+- **Performance speedups (`4fbd30f`):** Smart-copy splice `-loglevel repeat+error` (`3.61x` render), 3-thread NVENC fallback, `512px` EraX Pass 2 (`3.04x`), grouped SAM 2.1 FP32 (`1.56x`, `min_IoU=1.0000`) + pre-SAM VRAM flush, precomputed flow remap + 4-thread propagation (`2.31x`, `bit_exact=True`), overlapped `enhance_dark_bgr` + NVOF cut-detector overlap.
+- **Zero-TP-loss FP fixes (`fp_filter.py`, `config/fp_filter_tuned.json` — local, uncommitted):**
+  - Fixed `yolo26_tiled` misclassification in `rf_erax_strong` / `rf_erax_dual` (`_is_y26_var` checks `startswith("yolo26")`).
+  - Kept conservative tight-crop OpenCLIP clothed veto (`>=0.75`, `f<0.15`) active when `len(rf_erax_strong) >= 4` (still bypassing wide-crop for adjacent clothed partners like *Eyes Wide Shut* `00:14:04`).
+  - Required `>=2` frames (or `>=0.75` or CLIP female confirm) for `yolo26`-only `NIPPLE_EXPOSED` in `5b`.
+  - Tuned `zero_fullframe_clip_female_rescue=0.90` (protects *21JS* `#45` `tight_f=0.924`) and `covered_breast_veto_erax_max=0.05` / `640m_max=0.05` (`0/52` TP loss, `-7` additional FPs).
 
-## 3. Restored Movies & Active Full-Library Batch
-- **14 completed v2.7.2 movies:** 3 needed `0` profanity mutes (`12 Years a Slave`, `300`, `Airplane!`); all 11 with profanity (`1883: The Road West`, `21 Jump Street`, `8 Mile`, `A Clockwork Orange`, `A History of Violence`, `Adaptation.`, `Ali G Indahouse`, `Ali G: Who Iz I?`, `Allied`, `American Pie 2`, `Mulholland Drive`) received validated lossless `-c:v copy` profanity audio muting using their cached `profanity_events` (zero blur work lost, SQLite caches updated).
-- **Remaining 8 restored movies (`priority=1`, `BOTH`):** Stale v2.2 caches archived (`.v22.bak.sqlite`); queued for fresh v2.7.2 `BOTH` (*American Gangster*, *American History X*, *Basic Instinct*, *Bronson*, *Dallas Buyers Club*, *Ex Machina*, *Flight*, *Gone Girl*).
-- **Active daemon:** PID `20112` running `python -u -m movie_content_filter.v2.full_library_runner` (`SAFEVISION_AUTO_UPDATE_MODELS=0`), currently on *American Gangster* (`BOTH` Stage 1/5, `errs=0`).
-- **Queued breakdown (`1,010` total):** `171` **`BOTH`** movies (`8` P1 restored + `163` remaining), `80` **`BLUR_ONLY`** (`.CLEAN` movies), `759` **`PROFANITY_ONLY`** (`330` movies + `429` TV episodes); `1,419` `ALREADY_DEPLOYED`, `2,021` `SKIPPED`, `16` `BLOCKED`, `1` `FAILED`.
-- **Logs & telemetry:** `reports/v2-full-library/dashboard-telemetry.json`, `reports/v2-full-library/v272-full-library-batch.log`, `reports/v2-full-library/deployment-journal.jsonl`.
+## 3. Active Full-Library Batch (Untouched)
+- **Daemon:** PID `20112` running `python -u -m movie_content_filter.v2.full_library_runner` (`SAFEVISION_AUTO_UPDATE_MODELS=0`, original Kometa routing: `171` `BOTH` + `80` `BLUR_ONLY` + `759` `PROFANITY_ONLY` queued).
+- **14 completed v2.7.2 movies:** All 11 needing profanity received lossless `-c:v copy` audio muting; *Eyes Wide Shut* deployed (`ALREADY_DEPLOYED`).
 
 ## 4. Next Step
-- Monitor live progress via `safevision status` / `safevision dashboard` (`dashboard-telemetry.json`) as the remaining 8 P1 `BOTH` movies and full library complete.
+- Commit & push the verified zero-TP-loss FP fixes (`fp_filter.py`, `config/fp_filter_tuned.json`, `PROJECT_STATE.md`); optionally restart the daemon at a movie boundary so subsequent movies use the tightened FP rules.

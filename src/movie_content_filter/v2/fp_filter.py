@@ -1130,6 +1130,7 @@ def filter_window_detections(
         track_by_f_best: dict[int, dict[str, Any]],
         *,
         strict_weak: bool = False,
+        tight_only: bool = False,
     ) -> bool:
         """v2.1: veto robot mesh bodysuits / clothing / food that detectors call exposed breasts."""
         if not config.enable_clip_male_veto or active_clip_verifier is None:
@@ -1142,11 +1143,15 @@ def filter_window_detections(
             bx = track_by_f_best[fn]["box"]
             cscore = active_clip_verifier.verify_chest_region(frames[fn], bx)
             total += 1
+            t_min = max(config.clip_clothed_veto_min, 0.75) if tight_only else config.clip_clothed_veto_min
+            t_fmax = min(config.clip_clothed_veto_max_female, 0.15) if tight_only else config.clip_clothed_veto_max_female
             if (
-                cscore.clothed_other_prob >= config.clip_clothed_veto_min
-                and cscore.female_breast_prob < config.clip_clothed_veto_max_female
+                cscore.clothed_other_prob >= t_min
+                and cscore.female_breast_prob < t_fmax
             ):
                 votes += 1
+                continue
+            if tight_only:
                 continue
             if strict_weak and cscore.clothed_other_prob >= 0.50 and cscore.clothed_other_prob > cscore.female_breast_prob:
                 votes += 1
@@ -1693,34 +1698,43 @@ def filter_window_detections(
             and weak_640m_male_only
             and (non_nude_veto_votes == 0 or rf_belly_override)
         ):
+            def _is_y26_var(det: dict[str, Any]) -> bool:
+                return any(str(v).startswith("yolo26") for v in (det.get("variants") or []))
+
             rf_erax_strong = {
                 int(d["frame_number"])
                 for d in tr
-                if "yolo26_fullframe" not in (d.get("variants") or [])
+                if not _is_y26_var(d)
                 and float(d["confidence"]) >= config.recall_first_erax_min_conf
             }
             rf_erax_dual = {
                 int(d["frame_number"])
                 for d in tr
-                if "yolo26_fullframe" not in (d.get("variants") or [])
+                if not _is_y26_var(d)
                 and float(d["confidence"]) >= config.recall_first_dual_erax_min_conf
             }
             rf_y26_dual = {
                 int(d["frame_number"])
                 for d in tr
-                if "yolo26_fullframe" in (d.get("variants") or [])
+                if _is_y26_var(d)
                 and float(d["confidence"]) >= config.recall_first_dual_yolo26_min_conf
             }
             rf_y26_strong = {
                 int(d["frame_number"])
                 for d in tr
-                if "yolo26_fullframe" in (d.get("variants") or [])
+                if _is_y26_var(d)
                 and float(d["confidence"]) >= config.recall_first_yolo26_min_conf
+            }
+            rf_y26_very_strong = {
+                int(d["frame_number"])
+                for d in tr
+                if _is_y26_var(d)
+                and float(d["confidence"]) >= 0.75
             }
             rf_y26_clip_fem = {
                 int(d["frame_number"])
                 for d in tr
-                if "yolo26_fullframe" in (d.get("variants") or [])
+                if _is_y26_var(d)
                 and float(d["confidence"]) >= config.recall_first_yolo26_clip_female_min_conf
             }
             # Strong multi-frame EraX (>=0.48, >=2 frames) or persistent EraX (>=4 frames with 0 640m male votes)
@@ -1734,7 +1748,8 @@ def filter_window_detections(
                 and (
                     len(rf_erax_strong) >= config.recall_first_erax_min_frames
                     or (len(rf_erax_dual) >= 2 and len(rf_y26_dual) >= 2)
-                    or len(rf_y26_strong) >= config.recall_first_yolo26_min_frames
+                    or len(rf_y26_strong) >= max(2, config.recall_first_yolo26_min_frames)
+                    or len(rf_y26_very_strong) >= 1
                     or (
                         len(rf_y26_clip_fem) >= config.recall_first_yolo26_min_frames
                         and active_clip_verifier is not None
@@ -1743,10 +1758,15 @@ def filter_window_detections(
                 )
             )
             # Persistent EraX tracks (>=4 strong frames, e.g. 00:14:04 bottom-edge breast next to a clothed partner)
-            # bypass wide-crop clothed veto so adjacent clothing doesn't kill a confirmed edge breast.
+            # bypass wide-crop clothed veto, but still enforce conservative tight-crop clothed veto (>=0.75, f<0.15).
             clothed_veto = False
-            if rf_pass and len(rf_erax_strong) < 4:
-                clothed_veto = _clip_vetoes_clothed_or_robot(sample_fns, by_f_best, strict_weak=False)
+            if rf_pass:
+                clothed_veto = _clip_vetoes_clothed_or_robot(
+                    sample_fns,
+                    by_f_best,
+                    strict_weak=False,
+                    tight_only=(len(rf_erax_strong) >= 4),
+                )
             if rf_pass and not clothed_veto:
                 track_max_c = max(float(d["confidence"]) for d in tr)
                 if (
