@@ -169,7 +169,10 @@ def _find_duplicate_video_folders(movies: list[MovieItem]) -> set[str]:
     return ambiguous_paths
 
 
-_CENSORED_STEM_RE = re.compile(r"(?:[\s._\-]+censored\b|_censored\b)", re.IGNORECASE)
+_CENSORED_STEM_RE = re.compile(
+    r"(?:[\s._\-]+censored\b|_censored\b|_v\d+(?:_\d+)*_blurred\b|[\s._\-]+blurred\b)",
+    re.IGNORECASE,
+)
 _CLEAN_ONLY_STEM_RE = re.compile(r"(?:[\s._\-]+clean\b|_clean\b)", re.IGNORECASE)
 
 
@@ -202,12 +205,22 @@ class FullLibraryOrchestrator:
         tv_backup_root: Path = DEFAULT_TV_BACKUP_ROOT,
         update_plex: bool = True,
         pause_for_plex_playback: bool = False,
+        blur_only: bool = False,
+        reuse_existing_cache: bool = True,
     ) -> None:
         self.queue_db_path = Path(queue_db_path).resolve()
         self.reports_dir = Path(reports_dir).resolve()
         self.render_tmp_dir = Path(render_tmp_dir).resolve()
         self.library_config_path = Path(library_config_path).resolve()
-        self.plex_token = plex_token or os.environ.get("SAFEVISION_PLEX_TOKEN") or ""
+        tok = plex_token or os.environ.get("SAFEVISION_PLEX_TOKEN") or ""
+        if not tok:
+            env_file = PROJECT_ROOT / ".env"
+            if env_file.is_file():
+                for ln in env_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if ln.strip().startswith("SAFEVISION_PLEX_TOKEN="):
+                        tok = ln.split("=", 1)[1].strip().strip('"').strip("'")
+                        break
+        self.plex_token = tok
         self.movie_root = Path(movie_root).resolve()
         self.tv_root = Path(tv_root).resolve()
         self.movie_backup_root = Path(movie_backup_root).resolve()
@@ -215,6 +228,8 @@ class FullLibraryOrchestrator:
         self.update_plex = update_plex
         env_pause = os.environ.get("SAFEVISION_PAUSE_FOR_PLEX", "").strip().lower() in ("1", "true", "yes")
         self.pause_for_plex_playback = bool(pause_for_plex_playback or env_pause)
+        self.blur_only = bool(blur_only)
+        self.reuse_existing_cache = bool(reuse_existing_cache)
 
         self.telemetry_path = self.reports_dir / "dashboard-telemetry.json"
         self.deploy_journal_path = self.reports_dir / "deployment-journal.jsonl"
@@ -811,13 +826,13 @@ class FullLibraryOrchestrator:
         media_type = str(row["media_type"])
         file_path = Path(str(row["file_path"]))
         cache_db_path = Path(str(row["cache_db_path"]))
-        run_prof = bool(row["run_profanity"])
-        run_blur = bool(row["run_nudity_blur"])
+        run_prof = False if self.blur_only else bool(row["run_profanity"])
+        run_blur = True if self.blur_only else bool(row["run_nudity_blur"])
         source_fp = str(row["source_fingerprint"])
         file_size = int(row["file_size_bytes"])
         plex_rkey = row["plex_rating_key"]
         year = str(row["year"] or "")
-        mode = str(row["processing_mode"])
+        mode = "BLUR_ONLY" if self.blur_only else str(row["processing_mode"])
 
         t_job = time.perf_counter()
         with self._lock, self._conn:
@@ -855,8 +870,8 @@ class FullLibraryOrchestrator:
             # Start extracting WAV for the NEXT queued Whisper item on CPU while GPU runs this item!
             self._maybe_prefetch_next_wav(job_id)
 
-            # 1. Reuse existing valid SQLite analysis cache if present!
-            reused = self._find_reusable_cache(cache_db_path, source_fp, file_size)
+            # 1. Reuse existing valid SQLite analysis cache if present (unless disabled)!
+            reused = self._find_reusable_cache(cache_db_path, source_fp, file_size) if self.reuse_existing_cache else None
             if reused is not None:
                 active_cache_db, run_id = reused
                 self.emit_dashboard(
@@ -1210,9 +1225,15 @@ class FullLibraryOrchestrator:
             if max_items is not None and processed_count >= max_items:
                 break
             with self._lock:
-                row = self._conn.execute(
-                    "SELECT * FROM full_library_jobs WHERE status = 'QUEUED' ORDER BY priority ASC, job_id ASC LIMIT 1"
-                ).fetchone()
+                if self.blur_only:
+                    row = self._conn.execute(
+                        "SELECT * FROM full_library_jobs WHERE status = 'QUEUED' AND run_nudity_blur = 1 "
+                        "ORDER BY priority ASC, job_id ASC LIMIT 1"
+                    ).fetchone()
+                else:
+                    row = self._conn.execute(
+                        "SELECT * FROM full_library_jobs WHERE status = 'QUEUED' ORDER BY priority ASC, job_id ASC LIMIT 1"
+                    ).fetchone()
             if row is None:
                 break
             self.process_one_job(row)
@@ -1246,19 +1267,23 @@ class FullLibraryOrchestrator:
         return summary
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="SafeVision 2.0 Full-Library Unattended Processor & Deployer")
     parser.add_argument("--queue-db", type=Path, default=DEFAULT_QUEUE_DB)
     parser.add_argument("--reports-dir", type=Path, default=DEFAULT_REPORTS_DIR)
     parser.add_argument("--max-items", type=int, default=None, help="Optional cap for staged verification")
     parser.add_argument("--build-queue-only", action="store_true", help="Build/refresh queue without executing jobs")
     parser.add_argument("--pause-for-plex", action="store_true", help="Pause GPU processing during active Plex playback")
-    args = parser.parse_args()
+    parser.add_argument("--blur-only", action="store_true", help="Process only nudity-blur jobs in BLUR_ONLY mode")
+    parser.add_argument("--no-cache-reuse", action="store_true", help="Force fresh analysis instead of reusing old SQLite caches")
+    args = parser.parse_args(argv)
 
     orch = FullLibraryOrchestrator(
         queue_db_path=args.queue_db,
         reports_dir=args.reports_dir,
         pause_for_plex_playback=bool(args.pause_for_plex),
+        blur_only=bool(args.blur_only),
+        reuse_existing_cache=not bool(args.no_cache_reuse),
     )
     try:
         if args.build_queue_only:
