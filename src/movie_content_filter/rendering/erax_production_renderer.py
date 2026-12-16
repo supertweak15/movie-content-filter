@@ -150,6 +150,8 @@ def valid_mask(mask: np.ndarray, box: list[int]) -> bool:
 
 _GAUSSIAN_1D_CACHE: dict[tuple[int, str], torch.Tensor] = {}
 _STRUCTURING_ELEMENT_7 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+_STRUCTURING_ELEMENT_5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+_WARP_GRID_CACHE: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}
 
 def gaussian_kernel_1d(size: int, device: torch.device) -> torch.Tensor:
     if size % 2 == 0:
@@ -524,25 +526,68 @@ def precompute_flows(
             pool.shutdown(wait=True); cv2.setNumThreads(old_threads)
     return forward,backward,cuts,time.perf_counter()-started
 
+def precompute_flow_remap_tables(
+    flows: list[np.ndarray],
+) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Precompute float32 (map_x, map_y) remap tables once per chunk for reuse across all tracks."""
+    if not flows:
+        return []
+    flow_height, flow_width = flows[0].shape[:2]
+    grid = _WARP_GRID_CACHE.get((flow_width, flow_height))
+    if grid is None:
+        grid = np.meshgrid(
+            np.arange(flow_width, dtype=np.float32),
+            np.arange(flow_height, dtype=np.float32),
+        )
+        _WARP_GRID_CACHE[(flow_width, flow_height)] = grid
+    gx, gy = grid
+    return [
+        (gx + fl[..., 0].astype(np.float32, copy=False), gy + fl[..., 1].astype(np.float32, copy=False))
+        for fl in flows
+    ]
+
+
 def warp(mask: np.ndarray, flow: np.ndarray) -> np.ndarray:
     full_height, full_width = mask.shape
     flow_height, flow_width = flow.shape[:2]
     working_mask = (
         cv2.resize(mask.astype(np.uint8), (flow_width, flow_height), interpolation=cv2.INTER_NEAREST)
         if (flow_width, flow_height) != (full_width, full_height)
-        else mask.astype(np.uint8)
+        else mask.view(np.uint8) if mask.dtype == np.bool_ else mask.astype(np.uint8)
     )
-    gx, gy = np.meshgrid(np.arange(flow_width, dtype=np.float32), np.arange(flow_height, dtype=np.float32))
+    grid = _WARP_GRID_CACHE.get((flow_width, flow_height))
+    if grid is None:
+        grid = np.meshgrid(
+            np.arange(flow_width, dtype=np.float32),
+            np.arange(flow_height, dtype=np.float32),
+        )
+        _WARP_GRID_CACHE[(flow_width, flow_height)] = grid
+    gx, gy = grid
     flow_x = flow[..., 0].astype(np.float32, copy=False)
     flow_y = flow[..., 1].astype(np.float32, copy=False)
     warped = cv2.remap(
         working_mask, gx + flow_x, gy + flow_y, cv2.INTER_NEAREST,
         borderMode=cv2.BORDER_CONSTANT, borderValue=0,
     )
-    warped = cv2.morphologyEx(
-        warped, cv2.MORPH_CLOSE,
-        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)),
+    warped = cv2.morphologyEx(warped, cv2.MORPH_CLOSE, _STRUCTURING_ELEMENT_5)
+    if (flow_width, flow_height) != (full_width, full_height):
+        warped = cv2.resize(warped, (full_width, full_height), interpolation=cv2.INTER_NEAREST)
+    return warped > 0
+
+
+def _warp_precomputed(mask: np.ndarray, map_x: np.ndarray, map_y: np.ndarray) -> np.ndarray:
+    full_height, full_width = mask.shape
+    flow_height, flow_width = map_x.shape[:2]
+    working_mask = (
+        cv2.resize(mask.astype(np.uint8), (flow_width, flow_height), interpolation=cv2.INTER_NEAREST)
+        if (flow_width, flow_height) != (full_width, full_height)
+        else mask.view(np.uint8) if mask.dtype == np.bool_ else mask.astype(np.uint8)
     )
+    warped = cv2.remap(
+        working_mask, map_x, map_y, cv2.INTER_NEAREST,
+        borderMode=cv2.BORDER_CONSTANT, borderValue=0,
+    )
+    warped = cv2.morphologyEx(warped, cv2.MORPH_CLOSE, _STRUCTURING_ELEMENT_5)
     if (flow_width, flow_height) != (full_width, full_height):
         warped = cv2.resize(warped, (full_width, full_height), interpolation=cv2.INTER_NEAREST)
     return warped > 0
@@ -675,6 +720,8 @@ def propagate_track_masks(
     width: int,
     max_distance: int,
     propagation_scale: float = 1.0,
+    forward_maps: list[tuple[np.ndarray, np.ndarray]] | None = None,
+    backward_maps: list[tuple[np.ndarray, np.ndarray]] | None = None,
 ) -> list[np.ndarray | None]:
     exact: dict[int, np.ndarray] = {}
     for keyframe in track:
@@ -685,30 +732,51 @@ def propagate_track_masks(
             )
         exact[keyframe.local_index] = keyframe.mask
 
+    max_jump = max(2.0, 45.0 * propagation_scale)
+    max_jump_sq = max_jump * max_jump
+    min_area = max(6, round(100 * propagation_scale * propagation_scale))
+
+    def _transition_valid(
+        prev_geom: tuple[float, float, int],
+        candidate: np.ndarray,
+    ) -> tuple[bool, tuple[float, float, int]]:
+        cand_geom = mask_geometry(candidate)
+        if prev_geom[2] < min_area or cand_geom[2] < min_area:
+            return False, cand_geom
+        dx = cand_geom[0] - prev_geom[0]
+        dy = cand_geom[1] - prev_geom[1]
+        if (dx * dx + dy * dy) > max_jump_sq:
+            return False, cand_geom
+        area_ratio = cand_geom[2] / prev_geom[2]
+        return (0.55 <= area_ratio <= 1.80), cand_geom
+
     forward_masks: list[np.ndarray | None] = [None] * total
     current_mask: np.ndarray | None = None
+    cur_geom: tuple[float, float, int] = (0.0, 0.0, 0)
     last_seed = -10**9
 
     for index in range(total):
         seed = exact.get(index)
         if seed is not None:
-            selected_seed = seed.copy()
-            frame_mask = selected_seed
+            frame_mask = seed
             if (
                 current_mask is not None
                 and index > 0
                 and not cuts[index - 1]
             ):
-                predicted = warp(current_mask, forward[index - 1])
-                if (
-                    mask_transition_valid(current_mask, predicted, maximum_centroid_jump=max(2.0, 45.0 * propagation_scale), minimum_area_pixels=max(6, round(100 * propagation_scale * propagation_scale)))
-                    and mask_iou(predicted, selected_seed) < 0.15
-                ):
+                predicted = (
+                    _warp_precomputed(current_mask, forward_maps[index - 1][0], forward_maps[index - 1][1])
+                    if forward_maps is not None
+                    else warp(current_mask, forward[index - 1])
+                )
+                valid, _ = _transition_valid(cur_geom, predicted)
+                if valid and mask_iou(predicted, seed) < 0.15:
                     # Recall-first: never discard a confirmed SAM keyframe seed; union predicted with seed.
-                    frame_mask = selected_seed | predicted if np.any(selected_seed) else predicted
-            current_mask = selected_seed if np.any(selected_seed) else frame_mask
+                    frame_mask = (seed | predicted) if np.any(seed) else predicted
+            current_mask = seed if np.any(seed) else frame_mask
+            cur_geom = mask_geometry(current_mask)
             last_seed = index
-            forward_masks[index] = frame_mask.copy()
+            forward_masks[index] = frame_mask
             continue
         if (
             current_mask is not None
@@ -716,11 +784,16 @@ def propagate_track_masks(
             and index > 0
             and not cuts[index - 1]
         ):
-            previous_mask = current_mask
-            candidate_mask = warp(previous_mask, forward[index - 1])
-            if mask_transition_valid(previous_mask, candidate_mask, maximum_centroid_jump=max(2.0, 45.0 * propagation_scale), minimum_area_pixels=max(6, round(100 * propagation_scale * propagation_scale))):
+            candidate_mask = (
+                _warp_precomputed(current_mask, forward_maps[index - 1][0], forward_maps[index - 1][1])
+                if forward_maps is not None
+                else warp(current_mask, forward[index - 1])
+            )
+            valid, cand_geom = _transition_valid(cur_geom, candidate_mask)
+            if valid:
                 current_mask = candidate_mask
-                forward_masks[index] = current_mask.copy()
+                cur_geom = cand_geom
+                forward_masks[index] = candidate_mask
             else:
                 current_mask = None
         else:
@@ -728,28 +801,31 @@ def propagate_track_masks(
 
     backward_masks: list[np.ndarray | None] = [None] * total
     current_mask = None
+    cur_geom = (0.0, 0.0, 0)
     next_seed = 10**9
 
     for index in range(total - 1, -1, -1):
         seed = exact.get(index)
         if seed is not None:
-            selected_seed = seed.copy()
-            frame_mask = selected_seed
+            frame_mask = seed
             if (
                 current_mask is not None
                 and index < total - 1
                 and not cuts[index]
             ):
-                predicted = warp(current_mask, backward[index])
-                if (
-                    mask_transition_valid(current_mask, predicted, maximum_centroid_jump=max(2.0, 45.0 * propagation_scale), minimum_area_pixels=max(6, round(100 * propagation_scale * propagation_scale)))
-                    and mask_iou(predicted, selected_seed) < 0.15
-                ):
+                predicted = (
+                    _warp_precomputed(current_mask, backward_maps[index][0], backward_maps[index][1])
+                    if backward_maps is not None
+                    else warp(current_mask, backward[index])
+                )
+                valid, _ = _transition_valid(cur_geom, predicted)
+                if valid and mask_iou(predicted, seed) < 0.15:
                     # Recall-first: never discard a confirmed SAM keyframe seed; union predicted with seed.
-                    frame_mask = selected_seed | predicted if np.any(selected_seed) else predicted
-            current_mask = selected_seed if np.any(selected_seed) else frame_mask
+                    frame_mask = (seed | predicted) if np.any(seed) else predicted
+            current_mask = seed if np.any(seed) else frame_mask
+            cur_geom = mask_geometry(current_mask)
             next_seed = index
-            backward_masks[index] = frame_mask.copy()
+            backward_masks[index] = frame_mask
             continue
         if (
             current_mask is not None
@@ -757,11 +833,16 @@ def propagate_track_masks(
             and index < total - 1
             and not cuts[index]
         ):
-            previous_mask = current_mask
-            candidate_mask = warp(previous_mask, backward[index])
-            if mask_transition_valid(previous_mask, candidate_mask, maximum_centroid_jump=max(2.0, 45.0 * propagation_scale), minimum_area_pixels=max(6, round(100 * propagation_scale * propagation_scale))):
+            candidate_mask = (
+                _warp_precomputed(current_mask, backward_maps[index][0], backward_maps[index][1])
+                if backward_maps is not None
+                else warp(current_mask, backward[index])
+            )
+            valid, cand_geom = _transition_valid(cur_geom, candidate_mask)
+            if valid:
                 current_mask = candidate_mask
-                backward_masks[index] = current_mask.copy()
+                cur_geom = cand_geom
+                backward_masks[index] = candidate_mask
             else:
                 current_mask = None
         else:
@@ -769,20 +850,25 @@ def propagate_track_masks(
 
     result: list[np.ndarray | None] = [None] * total
     for index in range(total):
-        masks = [
-            mask
-            for mask in (forward_masks[index], backward_masks[index])
-            if mask is not None
-        ]
+        fm = forward_masks[index]
+        bm = backward_masks[index]
         seed = exact.get(index)
-        if seed is not None and np.any(seed):
-            masks.append(seed)
-        if not masks:
+        has_seed = seed is not None and bool(np.any(seed))
+        if fm is None and bm is None and not has_seed:
             continue
-        combined = np.zeros((height, width), dtype=np.bool_)
-        for mask in masks:
-            combined |= mask
-        result[index] = combined
+        if fm is not None and bm is None and not has_seed:
+            result[index] = fm
+        elif bm is not None and fm is None and not has_seed:
+            result[index] = bm
+        else:
+            combined = np.zeros((height, width), dtype=np.bool_)
+            if fm is not None:
+                combined |= fm
+            if bm is not None:
+                combined |= bm
+            if has_seed and seed is not None:
+                combined |= seed
+            result[index] = combined
 
     return result
 

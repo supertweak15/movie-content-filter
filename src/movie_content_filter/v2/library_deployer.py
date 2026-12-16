@@ -567,8 +567,8 @@ def _render_smart_segment_copy(
             seg_f_idx = 0
             base_frame = int(round(seg_s * fps))
             # 3-thread pipelined decode -> ROI GPU blur -> encode (measured 2.56x+ faster on 4K!)
-            q_in: queue.Queue[bytes | None] = queue.Queue(maxsize=4)
-            q_out: queue.Queue[bytes | bytearray | memoryview | None] = queue.Queue(maxsize=4)
+            q_in: queue.Queue[bytes | None] = queue.Queue(maxsize=8)
+            q_out: queue.Queue[bytes | bytearray | memoryview | None] = queue.Queue(maxsize=8)
             wr_broken = [False]
 
             def _seg_reader() -> None:
@@ -744,7 +744,7 @@ def _render_smart_segment_copy(
         for sp_t in splice_pts:
             sp_chk = subprocess.run(
                 [
-                    ffmpeg_bin, "-hide_banner", "-loglevel", "error",
+                    ffmpeg_bin, "-hide_banner", "-loglevel", "repeat+error",
                     "-hwaccel", "cuda",
                     "-ss", f"{max(0.0, sp_t - 1.5):.2f}", "-t", "3.0",
                     "-i", str(out), "-an", "-sn", "-fps_mode", "passthrough", "-f", "null", "-",
@@ -1033,35 +1033,74 @@ def render_full_edited_media(
         frames_blurred = 0
         last_cb = time.perf_counter()
 
+        q_in_full: queue.Queue[tuple[bytes, int | None] | None] = queue.Queue(maxsize=6)
+        q_out_full: queue.Queue[bytes | bytearray | memoryview | None] = queue.Queue(maxsize=6)
+        wr_broken_full = [False]
+
+        def _full_reader() -> None:
+            try:
+                q_in_full.put((first_raw, first_pts_ms))
+                while not wr_broken_full[0]:
+                    buf, p_ms = decoder.read_frame()
+                    if len(buf) < frame_bytes:
+                        break
+                    q_in_full.put((buf, p_ms))
+            finally:
+                q_in_full.put(None)
+
+        def _full_writer() -> None:
+            try:
+                assert enc_proc.stdin is not None
+                while True:
+                    payload = q_out_full.get()
+                    if payload is None:
+                        break
+                    try:
+                        enc_proc.stdin.write(payload)
+                    except BrokenPipeError:
+                        wr_broken_full[0] = True
+                        break
+            finally:
+                if enc_proc.stdin:
+                    try:
+                        enc_proc.stdin.close()
+                    except Exception:
+                        pass
+
+        t_rd_full = threading.Thread(target=_full_reader, daemon=True)
+        t_wr_full = threading.Thread(target=_full_writer, daemon=True)
+        t_rd_full.start()
+        t_wr_full.start()
         try:
-            assert enc_proc.stdin is not None
-            raw = first_raw
-            cur_pts_ms = first_pts_ms
-            while len(raw) == frame_bytes:
+            while True:
+                item = q_in_full.get()
+                if item is None:
+                    break
+                if wr_broken_full[0]:
+                    continue
+                raw, cur_pts_ms = item
                 rec = None
                 if cur_pts_ms is not None:
                     rec, _ = pts_index.lookup(cur_pts_ms, max_delta_ms=half_frame_ms)
                 if rec is None:
                     rec = fallback_masks.get(frames_decoded)
 
-                try:
-                    if rec is not None:
-                        frame_bgr = np.frombuffer(raw, dtype=np.uint8).reshape((height, width, 3))
-                        out_bgr = apply_approved_gpu_blur(
-                            frame_bgr,
-                            rec.decode_mask(),
-                            kernel=rec.blur_kernel,
-                            feather=rec.feather,
-                            dilation=rec.safety_dilation,
-                            device=device,
-                            heavy_blur=True,
-                        )
-                        enc_proc.stdin.write(out_bgr.tobytes())
-                        frames_blurred += 1
-                    else:
-                        enc_proc.stdin.write(raw)
-                except BrokenPipeError:
-                    break
+                if rec is not None:
+                    frame_bgr = np.frombuffer(raw, dtype=np.uint8).reshape((height, width, 3)).copy()
+                    out_bgr = apply_approved_gpu_blur(
+                        frame_bgr,
+                        rec.decode_mask(),
+                        kernel=rec.blur_kernel,
+                        feather=rec.feather,
+                        dilation=rec.safety_dilation,
+                        device=device,
+                        in_place=True,
+                        heavy_blur=True,
+                    )
+                    q_out_full.put(memoryview(out_bgr))
+                    frames_blurred += 1
+                else:
+                    q_out_full.put(raw)
 
                 frames_decoded += 1
                 now = time.perf_counter()
@@ -1073,13 +1112,10 @@ def render_full_edited_media(
                         f"NVENC rendering {frames_decoded}/{total_est_frames} frames ({cur_fps:.1f} FPS, {frames_blurred} blurred)",
                     )
                     last_cb = now
-                raw, cur_pts_ms = decoder.read_frame()
         finally:
-            if enc_proc.stdin:
-                try:
-                    enc_proc.stdin.close()
-                except Exception:
-                    pass
+            q_out_full.put(None)
+            t_rd_full.join(timeout=10.0)
+            t_wr_full.join(timeout=30.0)
             decoder.close()
             enc_rc = enc_proc.wait()
             try:

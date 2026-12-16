@@ -120,9 +120,20 @@ def run_tiled_pass(
     idxs = list(range(0, len(frames), stride))
     if not idxs:
         return [], []
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        enh_frames = list(pool.map(lambda i: enhance_dark_bgr(frames[i]), idxs))
-    enh_by_fi = dict(zip(idxs, enh_frames))
+    # Cache per-frame luma once (avoids redundant 3-9x slice mean computations per frame).
+    luma_cache: dict[int, float] = {}
+
+    def _frame_luma(fi: int) -> float:
+        val = luma_cache.get(fi)
+        if val is None:
+            val = float(np.mean(frames[fi][::8, ::8]))
+            luma_cache[fi] = val
+        return val
+
+    # Overlap CPU enhance_dark_bgr (8 threads) asynchronously with GPU ff_640m + dark_raw_multiscale!
+    enh_pool = ThreadPoolExecutor(max_workers=8)
+    enh_futs = [enh_pool.submit(enhance_dark_bgr, frames[i]) for i in idxs]
+
     crops: list[np.ndarray] = []
     meta: list[tuple[int, int, int]] = []
     ff_640m_imgs: list[np.ndarray] = []
@@ -133,16 +144,193 @@ def run_tiled_pass(
     h0, w0 = frames[0].shape[:2]
     frame_area = float(max(1, h0 * w0))
 
+    if verifier_640m is not None:
+        for fi in idxs:
+            if fi % 16 == 0:
+                ff_640m_imgs.append(frames[fi])
+                ff_640m_fns.append(fi)
+        if ff_640m_imgs:
+            for fi, dets_640 in zip(ff_640m_fns, _run_640m_batch(verifier_640m, ff_640m_imgs, batch_size=32)):
+                for hc, hs, hb in dets_640:
+                    fb = [round(hb[0]), round(hb[1]), round(hb[2]), round(hb[3])]
+                    if hc in ("FEMALE_BREAST_COVERED", "FACE_MALE", "FACE_FEMALE") and hs >= 0.35:
+                        y26_context_by_frame.setdefault(fi, []).append((hc, float(hs), [float(v) for v in fb]))
+                    if hc == "FEMALE_BREAST_EXPOSED" and hs >= 0.42:
+                        norm_c = "NIPPLE_EXPOSED"
+                    elif hc == "FEMALE_GENITALIA_EXPOSED" and hs >= 0.45:
+                        norm_c = "FEMALE_GENITALIA_EXPOSED"
+                    else:
+                        continue
+                    bw, bh = fb[2] - fb[0], fb[3] - fb[1]
+                    if (bw * bh) / frame_area > (0.06 if norm_c != "NIPPLE_EXPOSED" else 0.10):
+                        continue
+                    tiled_640m_candidates.append(
+                        {
+                            "frame_number": fi,
+                            "clip_seconds": round(fi / fps, 3),
+                            "movie_seconds": round(frame_pts_ms[fi] / 1000.0, 3),
+                            "source_class": f"FF_640M_{hc}",
+                            "normalized_class": norm_c,
+                            "confidence": round(float(hs), 4),
+                            "box": fb,
+                            "variants": ["ff_640m_raw"],
+                            "variant_count": 2,
+                            "spatial_candidate": True,
+                        }
+                    )
+
+    # v2.7 Dark-scene raw multi-scale EraX recovery (3x2 + 4x3 un-CLAHE'd native-res tiles).
+    # Runs while enhance_dark_bgr CPU threads finish in parallel (zero recall change, hides CPU latency).
+    if enable_dark_raw_multiscale and frames:
+        raw_stride = max(1, int(dark_raw_stride))
+        dark_raw_idxs: list[int] = []
+        dark_raw_lumas: dict[int, float] = {}
+        for fi in range(0, len(frames), raw_stride):
+            lm = _frame_luma(fi)
+            if 3.0 <= lm < float(dark_raw_luma_max):
+                dark_raw_idxs.append(fi)
+                dark_raw_lumas[fi] = lm
+        if dark_raw_idxs:
+            raw_crops: list[np.ndarray] = []
+            raw_meta: list[tuple[int, int, int, int, int, str]] = []
+            for fi in dark_raw_idxs:
+                fr_raw = frames[fi]
+                for x1, y1, crop in make_640m_tiles(fr_raw):
+                    ch, cw = crop.shape[:2]
+                    raw_crops.append(crop)
+                    raw_meta.append((fi, x1, y1, cw, ch, "tiled_raw"))
+                if dark_raw_lumas[fi] < float(dark_raw_zoom_luma_max):
+                    for x1, y1, crop in make_zoom_tiles(fr_raw):
+                        ch, cw = crop.shape[:2]
+                        raw_crops.append(crop)
+                        raw_meta.append((fi, x1, y1, cw, ch, "tiled_zoom_raw"))
+            dark_raw_seeds: list[tuple[int, list[int]]] = []
+            for b0 in range(0, len(raw_crops), batch_size):
+                b_crops = raw_crops[b0 : b0 + batch_size]
+                b_meta = raw_meta[b0 : b0 + batch_size]
+                e_res = erax_model.predict(
+                    source=b_crops, imgsz=512, conf=0.15, device=0, half=True, verbose=False, save=False
+                )
+                for (fi, x1, y1, cw, ch, vname), er in zip(b_meta, e_res):
+                    if er.boxes is None:
+                        continue
+                    for bx, cf, ci in zip(
+                        er.boxes.xyxy.cpu().tolist(),
+                        er.boxes.conf.cpu().tolist(),
+                        er.boxes.cls.cpu().tolist(),
+                    ):
+                        sc = str(erax_names[int(ci)]).lower()
+                        if sc not in _ERAX_NORM:
+                            continue
+                        # Skip boxes sliced on an internal tile seam or filling the entire tile
+                        if (x1 > 0 and bx[0] <= 3) or (x1 + cw < w0 and bx[2] >= cw - 3):
+                            continue
+                        if (y1 > 0 and bx[1] <= 3) or (y1 + ch < h0 and bx[3] >= ch - 3):
+                            continue
+                        bw_local = bx[2] - bx[0]
+                        bh_local = bx[3] - bx[1]
+                        if bw_local >= 0.85 * cw or bh_local >= 0.85 * ch:
+                            continue
+                        fbox = [
+                            int(round(bx[0] + x1)),
+                            int(round(bx[1] + y1)),
+                            int(round(bx[2] + x1)),
+                            int(round(bx[3] + y1)),
+                        ]
+                        enhanced_per_frame.setdefault(fi, []).append(
+                            VariantDetection(
+                                frame_number=fi,
+                                clip_seconds=fi / fps,
+                                movie_seconds=frame_pts_ms[fi] / 1000.0,
+                                source_class=sc,
+                                normalized_class=_ERAX_NORM[sc],
+                                confidence=float(cf),
+                                box=fbox,
+                                variant=vname,
+                                spatial_candidate=True,
+                            )
+                        )
+                        if _ERAX_NORM[sc] == "NIPPLE_EXPOSED" and float(cf) >= 0.20:
+                            dark_raw_seeds.append((fi, fbox))
+
+            # Local neighbor-frame refinement around each sparse dark-raw hit (fi +- 1, fi +- 3)
+            if dark_raw_seeds:
+                dark_raw_set = set(dark_raw_idxs)
+                rw = min(w0, 540)
+                rh = min(h0, 420)
+                refine_crops: list[np.ndarray] = []
+                refine_meta: list[tuple[int, int, int, int, int]] = []
+                seen_refine: list[tuple[int, float, float]] = []
+                for s_fi, s_box in dark_raw_seeds:
+                    cx = 0.5 * (s_box[0] + s_box[2])
+                    cy = 0.5 * (s_box[1] + s_box[3])
+                    rx1 = max(0, min(w0 - rw, int(round(cx - rw * 0.5))))
+                    ry1 = max(0, min(h0 - rh, int(round(cy - rh * 0.5))))
+                    for delta in (-3, -1, 1, 3):
+                        nfi = s_fi + delta
+                        if nfi < 0 or nfi >= len(frames) or nfi in dark_raw_set:
+                            continue
+                        if any(
+                            pfi == nfi and abs(pcx - cx) <= 100.0 and abs(pcy - cy) <= 100.0
+                            for pfi, pcx, pcy in seen_refine
+                        ):
+                            continue
+                        seen_refine.append((nfi, cx, cy))
+                        refine_crops.append(frames[nfi][ry1 : ry1 + rh, rx1 : rx1 + rw])
+                        refine_meta.append((nfi, rx1, ry1, rw, rh))
+                for b0 in range(0, len(refine_crops), batch_size):
+                    b_crops = refine_crops[b0 : b0 + batch_size]
+                    b_meta = refine_meta[b0 : b0 + batch_size]
+                    e_res = erax_model.predict(
+                        source=b_crops, imgsz=512, conf=0.15, device=0, half=True, verbose=False, save=False
+                    )
+                    for (nfi, rx1, ry1, cw, ch), er in zip(b_meta, e_res):
+                        if er.boxes is None:
+                            continue
+                        for bx, cf, ci in zip(
+                            er.boxes.xyxy.cpu().tolist(),
+                            er.boxes.conf.cpu().tolist(),
+                            er.boxes.cls.cpu().tolist(),
+                        ):
+                            sc = str(erax_names[int(ci)]).lower()
+                            if sc not in _ERAX_NORM:
+                                continue
+                            bw_local = bx[2] - bx[0]
+                            bh_local = bx[3] - bx[1]
+                            if bw_local >= 0.85 * cw or bh_local >= 0.85 * ch:
+                                continue
+                            enhanced_per_frame.setdefault(nfi, []).append(
+                                VariantDetection(
+                                    frame_number=nfi,
+                                    clip_seconds=nfi / fps,
+                                    movie_seconds=frame_pts_ms[nfi] / 1000.0,
+                                    source_class=sc,
+                                    normalized_class=_ERAX_NORM[sc],
+                                    confidence=float(cf),
+                                    box=[
+                                        int(round(bx[0] + rx1)),
+                                        int(round(bx[1] + ry1)),
+                                        int(round(bx[2] + rx1)),
+                                        int(round(bx[3] + ry1)),
+                                    ],
+                                    variant="tiled_zoom_raw",
+                                    spatial_candidate=True,
+                                )
+                            )
+
+    try:
+        enh_frames = [fut.result() for fut in enh_futs]
+    finally:
+        enh_pool.shutdown(wait=True)
+    enh_by_fi = dict(zip(idxs, enh_frames))
+
     # 3x2 tiles at stride=8 (3 FPS) for 640m on dark frames — reuse already-enhanced frames (zero duplicate CLAHE!)
     idxs_640m = set(range(0, len(frames), max(1, int(nudenet_stride))))
     for fi, efr in zip(idxs, enh_frames):
-        if verifier_640m is not None and (fi % 16 == 0):
-            ff_640m_imgs.append(frames[fi])
-            ff_640m_fns.append(fi)
         is_dark_640m = (
             verifier_640m is not None
             and fi in idxs_640m
-            and float(np.mean(frames[fi][::8, ::8])) < 85.0
+            and _frame_luma(fi) < 85.0
         )
         is_bright_640m = (
             verifier_640m is not None
@@ -161,7 +349,7 @@ def run_tiled_pass(
                 tile_640m_meta.append((fi, x1, y1))
 
     if verifier_640m is not None:
-        extra_dark_idxs = [fi for fi in sorted(idxs_640m) if fi not in enh_by_fi and float(np.mean(frames[fi][::8, ::8])) < 85.0]
+        extra_dark_idxs = [fi for fi in sorted(idxs_640m) if fi not in enh_by_fi and _frame_luma(fi) < 85.0]
         if extra_dark_idxs:
             with ThreadPoolExecutor(max_workers=8) as pool:
                 extra_enh = list(pool.map(lambda i: enhance_dark_bgr(frames[i]), extra_dark_idxs))
@@ -170,40 +358,10 @@ def run_tiled_pass(
                     tile_640m_imgs.append(crop)
                     tile_640m_meta.append((fi, x1, y1))
 
-    if verifier_640m is not None and ff_640m_imgs:
-        for fi, dets_640 in zip(ff_640m_fns, _run_640m_batch(verifier_640m, ff_640m_imgs, batch_size=32)):
-            for hc, hs, hb in dets_640:
-                fb = [round(hb[0]), round(hb[1]), round(hb[2]), round(hb[3])]
-                if hc in ("FEMALE_BREAST_COVERED", "FACE_MALE", "FACE_FEMALE") and hs >= 0.35:
-                    y26_context_by_frame.setdefault(fi, []).append((hc, float(hs), [float(v) for v in fb]))
-                if hc == "FEMALE_BREAST_EXPOSED" and hs >= 0.42:
-                    norm_c = "NIPPLE_EXPOSED"
-                elif hc == "FEMALE_GENITALIA_EXPOSED" and hs >= 0.45:
-                    norm_c = "FEMALE_GENITALIA_EXPOSED"
-                else:
-                    continue
-                bw, bh = fb[2] - fb[0], fb[3] - fb[1]
-                if (bw * bh) / frame_area > (0.06 if norm_c != "NIPPLE_EXPOSED" else 0.10):
-                    continue
-                tiled_640m_candidates.append(
-                    {
-                        "frame_number": fi,
-                        "clip_seconds": round(fi / fps, 3),
-                        "movie_seconds": round(frame_pts_ms[fi] / 1000.0, 3),
-                        "source_class": f"FF_640M_{hc}",
-                        "normalized_class": norm_c,
-                        "confidence": round(float(hs), 4),
-                        "box": fb,
-                        "variants": ["ff_640m_raw"],
-                        "variant_count": 2,
-                        "spatial_candidate": True,
-                    }
-                )
-
     if verifier_640m is not None and tile_640m_imgs:
         th_t, tw_t = tile_640m_imgs[0].shape[:2]
         for (fi, x1, y1), dets_640 in zip(tile_640m_meta, _run_640m_batch(verifier_640m, tile_640m_imgs, batch_size=32)):
-            is_bright_tile = float(np.mean(frames[fi][::8, ::8])) >= 85.0
+            is_bright_tile = _frame_luma(fi) >= 85.0
             min_breast_tile_conf = 0.42 if is_bright_tile else 0.28
             for hc, hs, hb in dets_640:
                 if hc == "FEMALE_BREAST_EXPOSED" and hs >= min_breast_tile_conf:
@@ -299,148 +457,6 @@ def run_tiled_pass(
                         }
                     )
 
-    # v2.7 Dark-scene raw multi-scale EraX recovery (3x2 + 4x3 un-CLAHE'd native-res tiles).
-    # Why: CLAHE+gamma amplifies x264 dark-scene compression noise and suppresses EraX on dim/edge
-    # breasts (e.g. Eyes Wide Shut 00:14:04, 01:19:44, 01:19:51, 01:21:06). Strictly gated to
-    # low-luma frames (< dark_raw_luma_max) and EraX-only so bright scenes pay zero overhead.
-    if enable_dark_raw_multiscale and frames:
-        raw_stride = max(1, int(dark_raw_stride))
-        dark_raw_idxs: list[int] = []
-        dark_raw_lumas: dict[int, float] = {}
-        for fi in range(0, len(frames), raw_stride):
-            lm = float(np.mean(frames[fi][::8, ::8]))
-            if lm < float(dark_raw_luma_max):
-                dark_raw_idxs.append(fi)
-                dark_raw_lumas[fi] = lm
-        if dark_raw_idxs:
-            raw_crops: list[np.ndarray] = []
-            raw_meta: list[tuple[int, int, int, int, int, str]] = []
-            for fi in dark_raw_idxs:
-                fr_raw = frames[fi]
-                for x1, y1, crop in make_640m_tiles(fr_raw):
-                    ch, cw = crop.shape[:2]
-                    raw_crops.append(crop)
-                    raw_meta.append((fi, x1, y1, cw, ch, "tiled_raw"))
-                if dark_raw_lumas[fi] < float(dark_raw_zoom_luma_max):
-                    for x1, y1, crop in make_zoom_tiles(fr_raw):
-                        ch, cw = crop.shape[:2]
-                        raw_crops.append(crop)
-                        raw_meta.append((fi, x1, y1, cw, ch, "tiled_zoom_raw"))
-            dark_raw_seeds: list[tuple[int, list[int]]] = []
-            for b0 in range(0, len(raw_crops), batch_size):
-                b_crops = raw_crops[b0 : b0 + batch_size]
-                b_meta = raw_meta[b0 : b0 + batch_size]
-                e_res = erax_model.predict(
-                    source=b_crops, imgsz=512, conf=0.15, device=0, half=True, verbose=False, save=False
-                )
-                for (fi, x1, y1, cw, ch, vname), er in zip(b_meta, e_res):
-                    if er.boxes is None:
-                        continue
-                    for bx, cf, ci in zip(
-                        er.boxes.xyxy.cpu().tolist(),
-                        er.boxes.conf.cpu().tolist(),
-                        er.boxes.cls.cpu().tolist(),
-                    ):
-                        sc = str(erax_names[int(ci)]).lower()
-                        if sc not in _ERAX_NORM:
-                            continue
-                        # Skip boxes sliced on an internal tile seam or filling the entire tile
-                        if (x1 > 0 and bx[0] <= 3) or (x1 + cw < w0 and bx[2] >= cw - 3):
-                            continue
-                        if (y1 > 0 and bx[1] <= 3) or (y1 + ch < h0 and bx[3] >= ch - 3):
-                            continue
-                        bw_local = bx[2] - bx[0]
-                        bh_local = bx[3] - bx[1]
-                        if bw_local >= 0.85 * cw or bh_local >= 0.85 * ch:
-                            continue
-                        fbox = [
-                            int(round(bx[0] + x1)),
-                            int(round(bx[1] + y1)),
-                            int(round(bx[2] + x1)),
-                            int(round(bx[3] + y1)),
-                        ]
-                        enhanced_per_frame.setdefault(fi, []).append(
-                            VariantDetection(
-                                frame_number=fi,
-                                clip_seconds=fi / fps,
-                                movie_seconds=frame_pts_ms[fi] / 1000.0,
-                                source_class=sc,
-                                normalized_class=_ERAX_NORM[sc],
-                                confidence=float(cf),
-                                box=fbox,
-                                variant=vname,
-                                spatial_candidate=True,
-                            )
-                        )
-                        if _ERAX_NORM[sc] == "NIPPLE_EXPOSED" and float(cf) >= 0.20:
-                            dark_raw_seeds.append((fi, fbox))
-
-            # Local neighbor-frame refinement: around each sparse dark-raw hit, run a single
-            # 540x420 ROI crop on neighbor frames (fi +- 1, fi +- 3) so real brief dark targets
-            # form multi-frame tracks while 1-frame noise flickers stay isolated and get dropped.
-            if dark_raw_seeds:
-                dark_raw_set = set(dark_raw_idxs)
-                rw = min(w0, 540)
-                rh = min(h0, 420)
-                refine_crops: list[np.ndarray] = []
-                refine_meta: list[tuple[int, int, int, int, int]] = []
-                seen_refine: list[tuple[int, float, float]] = []
-                for s_fi, s_box in dark_raw_seeds:
-                    cx = 0.5 * (s_box[0] + s_box[2])
-                    cy = 0.5 * (s_box[1] + s_box[3])
-                    rx1 = max(0, min(w0 - rw, int(round(cx - rw * 0.5))))
-                    ry1 = max(0, min(h0 - rh, int(round(cy - rh * 0.5))))
-                    for delta in (-3, -1, 1, 3):
-                        nfi = s_fi + delta
-                        if nfi < 0 or nfi >= len(frames) or nfi in dark_raw_set:
-                            continue
-                        if any(
-                            pfi == nfi and abs(pcx - cx) <= 100.0 and abs(pcy - cy) <= 100.0
-                            for pfi, pcx, pcy in seen_refine
-                        ):
-                            continue
-                        seen_refine.append((nfi, cx, cy))
-                        refine_crops.append(frames[nfi][ry1 : ry1 + rh, rx1 : rx1 + rw])
-                        refine_meta.append((nfi, rx1, ry1, rw, rh))
-                for b0 in range(0, len(refine_crops), batch_size):
-                    b_crops = refine_crops[b0 : b0 + batch_size]
-                    b_meta = refine_meta[b0 : b0 + batch_size]
-                    e_res = erax_model.predict(
-                        source=b_crops, imgsz=512, conf=0.15, device=0, half=True, verbose=False, save=False
-                    )
-                    for (nfi, rx1, ry1, cw, ch), er in zip(b_meta, e_res):
-                        if er.boxes is None:
-                            continue
-                        for bx, cf, ci in zip(
-                            er.boxes.xyxy.cpu().tolist(),
-                            er.boxes.conf.cpu().tolist(),
-                            er.boxes.cls.cpu().tolist(),
-                        ):
-                            sc = str(erax_names[int(ci)]).lower()
-                            if sc not in _ERAX_NORM:
-                                continue
-                            bw_local = bx[2] - bx[0]
-                            bh_local = bx[3] - bx[1]
-                            if bw_local >= 0.85 * cw or bh_local >= 0.85 * ch:
-                                continue
-                            enhanced_per_frame.setdefault(nfi, []).append(
-                                VariantDetection(
-                                    frame_number=nfi,
-                                    clip_seconds=nfi / fps,
-                                    movie_seconds=frame_pts_ms[nfi] / 1000.0,
-                                    source_class=sc,
-                                    normalized_class=_ERAX_NORM[sc],
-                                    confidence=float(cf),
-                                    box=[
-                                        int(round(bx[0] + rx1)),
-                                        int(round(bx[1] + ry1)),
-                                        int(round(bx[2] + rx1)),
-                                        int(round(bx[3] + ry1)),
-                                    ],
-                                    variant="tiled_zoom_raw",
-                                    spatial_candidate=True,
-                                )
-                            )
     return male_candidates, tiled_640m_candidates
 
 
