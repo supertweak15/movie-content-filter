@@ -1,26 +1,22 @@
 # SafeVision v2.7.2 Project State
 
-**Updated:** 2026-12-15 | **Base:** v2.7.1 (`release/portable-v2.3`) + verified perf optimizations (local)
+**Updated:** 2026-12-16 | **Branch:** `release/portable-v2.3` (v2.7.2 perf `4fbd30f` intact + restored full Kometa routing)
 
 ## 1. Policy & Active Weights
-- **Priority:** **100% coverage of every confirmed positive** (`config/fp_filter_tuned.json`, `--skip-model-update`); never sacrifice recall for FPs or speed.
+- **Priority:** **100% coverage of every confirmed positive** (`config/fp_filter_tuned.json`, `--skip-model-update` / `SAFEVISION_AUTO_UPDATE_MODELS=0`).
 - **Weights:** `models/640m.onnx`, `models/erax_nsfw_yolo11m.pt`, `models/v2/yolo26s-nsfw_v2.pt`, FP16 TRT engines in `models/trt/`.
-- **v2.7.1 Coverage Preserved:** `51/51` protected positives (`-81.8%` FPs); *Eyes Wide Shut* (`movie_03767b11a5c4`) `10/10` prior `TRUE` + `11/11` `missed_blurs` (`00:14:04`, `01:19:44/51`, `01:21:11` verified `7/7`).
+- **Coverage & Tests:** `51/51` protected positives (`-81.8%` FPs); *Eyes Wide Shut* (`movie_03767b11a5c4`) deployed as `Eyes.Wide.Shut.1999.1080p.BluRay.x264.YIFY_v27_1_blurred.mp4` (`ALREADY_DEPLOYED`); `tests/v2/` **`59/59` passing**.
 
-## 2. v2.7.1 Bottleneck Profile (*Eyes Wide Shut*: `52.39m` qual + `43.33m` render = `95.72m`)
-- **Render (`43.33m`):** Smart segment-copy completed, then threw `ValidationFailedError` at `t=212.13s` because FFmpeg collapsed a repeated benign DTS warning into `"Last message repeated 1 times"`, forcing a 228,768-frame single-threaded `bgr24` full-NVENC fallback (`87.99 fps`).
-- **Stage 3 Qual (`50.51m` of `52.39m`, avg GPU `39%`):** `tiled_recall` `15.68m` (DarkRaw EraX + 640m tiles + CPU CLAHE), `sam_keyframes` `11.06m` (`14,095` boxes on `9,010` unique frames = `1.56x`), `erax_dense` `8.06m` (1080p CPU CLAHE+gamma Pass 2), `mask_propagation` `4.13m` (per-call `np.meshgrid` + structuring element), `optical_flow` `3.86m`, `fp_filter_3layer` `3.07m`, `sqlite_write` `0.05m`.
+## 2. Active v2.7.2 Pipeline (`4fbd30f` Preserved)
+- **Performance speedups (`4fbd30f`):** Smart-copy splice `-loglevel repeat+error` (`3.61x` render on *Eyes Wide Shut*), 3-thread NVENC fallback, `512px` EraX Pass 2 (`3.04x`), grouped-by-frame SAM 2.1 FP32 (`1.56x`, `min_IoU=1.0000`) + pre-SAM VRAM flush, precomputed flow remap tables + 4-thread propagation (`2.31x`, `bit_exact=True`), overlapped `enhance_dark_bgr` + NVOF cut-detector overlap.
+- **Full-library runner (`full_library_runner.py`):** Restored original Kometa/library routing (`BOTH` / `BLUR_ONLY` / `PROFANITY_ONLY` / `SKIP`); kept `_v*_blurred` automatic skip in `_CENSORED_STEM_RE` and `.env` `SAFEVISION_PLEX_TOKEN` auto-load.
 
-## 3. Applied Recall-Preserving Speedups
-- **`library_deployer.py`:** Splice verifier uses `-loglevel repeat+error` (fixes false fallback); full-NVENC fallback upgraded to 3-thread pipelined decode/blur/encode + `memoryview`. **Measured *Eyes Wide Shut* render: `43.33m -> 11.99m` (`3.61x`, `-31.34m`, `SMART_SEGMENT_COPY_NVENC` 75.2% copy).**
-- **`full_movie_qualifier.py`:**
-  - EraX Pass 2 resizes to native `512px` before CLAHE+gamma (`3.04x` faster Pass 2, `~4.0m` saved).
-  - Grouped-by-frame SAM 2.1 FP32 (`1` encoder pass/frame, `min_IoU=1.0000`, `1.56x`, `~4.0m` saved) + pre-SAM `torch.cuda.empty_cache()` to prevent 12 GB VRAM spillover.
-  - Overlapped CPU cut detector with Hardware NVOF (`100%` bit-exact, `~0.5-1.0m` saved).
-- **`erax_production_renderer.py` + `full_movie_qualifier.py`:** Precomputed float32 flow remap tables, cached `(5,5)` kernel & previous mask geometry, 4-thread track propagation (**`2.31x` faster, `bit_exact=True`**, `~2.3m` saved).
-- **`recall_upgrade.py`:** Overlapped 8-thread `enhance_dark_bgr` with GPU `ff_640m` + `dark_raw_multiscale`, cached per-frame luma, skipped pitch-black (`luma < 3.0`) dark-raw frames (`~1.3m` saved).
-- **Projected Total (*Eyes Wide Shut*):** `95.72m -> ~52m` (**`~44m` saved/movie**; `~14.5h` saved per 20-movie batch).
+## 3. Restored Movies & Active Full-Library Batch
+- **14 completed v2.7.2 movies:** 3 needed `0` profanity mutes (`12 Years a Slave`, `300`, `Airplane!`); all 11 with profanity (`1883: The Road West`, `21 Jump Street`, `8 Mile`, `A Clockwork Orange`, `A History of Violence`, `Adaptation.`, `Ali G Indahouse`, `Ali G: Who Iz I?`, `Allied`, `American Pie 2`, `Mulholland Drive`) received validated lossless `-c:v copy` profanity audio muting using their cached `profanity_events` (zero blur work lost, SQLite caches updated).
+- **Remaining 8 restored movies (`priority=1`, `BOTH`):** Stale v2.2 caches archived (`.v22.bak.sqlite`); queued for fresh v2.7.2 `BOTH` (*American Gangster*, *American History X*, *Basic Instinct*, *Bronson*, *Dallas Buyers Club*, *Ex Machina*, *Flight*, *Gone Girl*).
+- **Active daemon:** PID `20112` running `python -u -m movie_content_filter.v2.full_library_runner` (`SAFEVISION_AUTO_UPDATE_MODELS=0`), currently on *American Gangster* (`BOTH` Stage 1/5, `errs=0`).
+- **Queued breakdown (`1,010` total):** `171` **`BOTH`** movies (`8` P1 restored + `163` remaining), `80` **`BLUR_ONLY`** (`.CLEAN` movies), `759` **`PROFANITY_ONLY`** (`330` movies + `429` TV episodes); `1,419` `ALREADY_DEPLOYED`, `2,021` `SKIPPED`, `16` `BLOCKED`, `1` `FAILED`.
+- **Logs & telemetry:** `reports/v2-full-library/dashboard-telemetry.json`, `reports/v2-full-library/v272-full-library-batch.log`, `reports/v2-full-library/deployment-journal.jsonl`.
 
-## 4. Verification & Next Step
-- **Unit tests (`tests/v2/`):** `59/59` passing (`3.47s`); *Eyes Wide Shut* critical windows (`00:14:04`, `01:19:44/51`, `01:21:11`) `7/7` covered; Smart Segment-Copy render verified end-to-end (`11.99m`).
-- **Next:** Commit & push v2.7.2 perf fixes, then restore nudity-filtered movies in `D:\Movies` from originals/backups and launch batch reprocessing (`--skip-model-update`).
+## 4. Next Step
+- Monitor live progress via `safevision status` / `safevision dashboard` (`dashboard-telemetry.json`) as the remaining 8 P1 `BOTH` movies and full library complete.

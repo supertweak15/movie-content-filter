@@ -205,8 +205,6 @@ class FullLibraryOrchestrator:
         tv_backup_root: Path = DEFAULT_TV_BACKUP_ROOT,
         update_plex: bool = True,
         pause_for_plex_playback: bool = False,
-        blur_only: bool = False,
-        reuse_existing_cache: bool = True,
     ) -> None:
         self.queue_db_path = Path(queue_db_path).resolve()
         self.reports_dir = Path(reports_dir).resolve()
@@ -228,8 +226,6 @@ class FullLibraryOrchestrator:
         self.update_plex = update_plex
         env_pause = os.environ.get("SAFEVISION_PAUSE_FOR_PLEX", "").strip().lower() in ("1", "true", "yes")
         self.pause_for_plex_playback = bool(pause_for_plex_playback or env_pause)
-        self.blur_only = bool(blur_only)
-        self.reuse_existing_cache = bool(reuse_existing_cache)
 
         self.telemetry_path = self.reports_dir / "dashboard-telemetry.json"
         self.deploy_journal_path = self.reports_dir / "deployment-journal.jsonl"
@@ -826,13 +822,13 @@ class FullLibraryOrchestrator:
         media_type = str(row["media_type"])
         file_path = Path(str(row["file_path"]))
         cache_db_path = Path(str(row["cache_db_path"]))
-        run_prof = False if self.blur_only else bool(row["run_profanity"])
-        run_blur = True if self.blur_only else bool(row["run_nudity_blur"])
+        run_prof = bool(row["run_profanity"])
+        run_blur = bool(row["run_nudity_blur"])
         source_fp = str(row["source_fingerprint"])
         file_size = int(row["file_size_bytes"])
         plex_rkey = row["plex_rating_key"]
         year = str(row["year"] or "")
-        mode = "BLUR_ONLY" if self.blur_only else str(row["processing_mode"])
+        mode = str(row["processing_mode"])
 
         t_job = time.perf_counter()
         with self._lock, self._conn:
@@ -870,8 +866,8 @@ class FullLibraryOrchestrator:
             # Start extracting WAV for the NEXT queued Whisper item on CPU while GPU runs this item!
             self._maybe_prefetch_next_wav(job_id)
 
-            # 1. Reuse existing valid SQLite analysis cache if present (unless disabled)!
-            reused = self._find_reusable_cache(cache_db_path, source_fp, file_size) if self.reuse_existing_cache else None
+            # 1. Reuse existing valid SQLite analysis cache if present!
+            reused = self._find_reusable_cache(cache_db_path, source_fp, file_size)
             if reused is not None:
                 active_cache_db, run_id = reused
                 self.emit_dashboard(
@@ -1225,15 +1221,9 @@ class FullLibraryOrchestrator:
             if max_items is not None and processed_count >= max_items:
                 break
             with self._lock:
-                if self.blur_only:
-                    row = self._conn.execute(
-                        "SELECT * FROM full_library_jobs WHERE status = 'QUEUED' AND run_nudity_blur = 1 "
-                        "ORDER BY priority ASC, job_id ASC LIMIT 1"
-                    ).fetchone()
-                else:
-                    row = self._conn.execute(
-                        "SELECT * FROM full_library_jobs WHERE status = 'QUEUED' ORDER BY priority ASC, job_id ASC LIMIT 1"
-                    ).fetchone()
+                row = self._conn.execute(
+                    "SELECT * FROM full_library_jobs WHERE status = 'QUEUED' ORDER BY priority ASC, job_id ASC LIMIT 1"
+                ).fetchone()
             if row is None:
                 break
             self.process_one_job(row)
@@ -1274,16 +1264,12 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--max-items", type=int, default=None, help="Optional cap for staged verification")
     parser.add_argument("--build-queue-only", action="store_true", help="Build/refresh queue without executing jobs")
     parser.add_argument("--pause-for-plex", action="store_true", help="Pause GPU processing during active Plex playback")
-    parser.add_argument("--blur-only", action="store_true", help="Process only nudity-blur jobs in BLUR_ONLY mode")
-    parser.add_argument("--no-cache-reuse", action="store_true", help="Force fresh analysis instead of reusing old SQLite caches")
     args = parser.parse_args(argv)
 
     orch = FullLibraryOrchestrator(
         queue_db_path=args.queue_db,
         reports_dir=args.reports_dir,
         pause_for_plex_playback=bool(args.pause_for_plex),
-        blur_only=bool(args.blur_only),
-        reuse_existing_cache=not bool(args.no_cache_reuse),
     )
     try:
         if args.build_queue_only:
