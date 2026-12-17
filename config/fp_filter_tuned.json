@@ -88,7 +88,7 @@
     "low_det_unconfirmed_max_conf": 0.65,
     "low_det_unconfirmed_wide_male_min": 0.8,
     "low_det_unconfirmed_wide_female_max": 0.15,
-    "enable_vlm_fp_gate": true
+    "enable_vlm_fp_gate": false
   },
   "metadata": {
     "baseline_eval": {
