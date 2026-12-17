@@ -458,9 +458,13 @@ def _render_smart_segment_copy(
         # 2. Keep COPY parts untouched; NVDEC-decode, GPU-blur, & NVENC-encode ONLY BLUR parts with exact PTS offset!
         blur_indices = [i for i, (k, _, _) in enumerate(segments) if k == "BLUR"]
         blur_done = 0
+        prev_seg_end_pts: float | None = None
         for idx, (kind, seg_s, seg_e) in enumerate(segments):
             p_in = raw_parts[idx]
             if kind == "COPY":
+                copy_pts = _read_part_pts(p_in)
+                if copy_pts:
+                    prev_seg_end_pts = copy_pts[-1]
                 seg_files.append(p_in)
                 continue
 
@@ -527,13 +531,17 @@ def _render_smart_segment_copy(
                 dec_proc.wait()
                 raise RuntimeError(f"Smart BLUR segment {idx} decoded 0 frames from {p_in.name}")
 
-            # Read exact first DTS of p_in (x264 B-frames have DTS ~2 frames earlier than PTS!) so our
-            # zero-B-frame (-bf 0) NVENC segment ends strictly BEFORE the next COPY segment's first DTS!
+            # Read exact first DTS of p_in (x264 B-frames have DTS ~2 frames earlier than PTS),
+            # but clamp >= prev_seg_end_pts + 1/fps so a -bf 0 NVENC BLUR segment's first PTS never
+            # lands earlier than the preceding COPY segment's last PTS under -fflags +genpts+igndts.
             with av.open(str(p_in)) as ci_dts:
                 st_dts = ci_dts.streams.video[0]
                 tb_dts = float(st_dts.time_base)
                 dts_vals = [float(pkt.dts * tb_dts) for pkt in ci_dts.demux(st_dts) if pkt.dts is not None]
             first_dts = min(dts_vals) if dts_vals else max(0.0, first_pts - 0.085)
+            blur_ts_offset = first_dts
+            if prev_seg_end_pts is not None:
+                blur_ts_offset = max(blur_ts_offset, prev_seg_end_pts + (1.0 / max(fps, 1.0)))
 
             enc_cmd = [
                 ffmpeg_bin,
@@ -552,7 +560,7 @@ def _render_smart_segment_copy(
                 "-i",
                 "pipe:0",
                 "-output_ts_offset",
-                f"{first_dts:.6f}",
+                f"{blur_ts_offset:.6f}",
                 "-muxdelay",
                 "0",
                 "-muxpreload",
@@ -667,6 +675,7 @@ def _render_smart_segment_copy(
                 raise RuntimeError(f"Smart BLUR segment {idx} encode failed (rc={enc_rc}): {err_txt[-400:]}")
             # Remove replaced original BLUR .ts part immediately to save disk space
             p_in.unlink(missing_ok=True)
+            prev_seg_end_pts = blur_ts_offset + (max(0, seg_f_idx - 1) / max(fps, 1.0))
             seg_files.append(seg_path)
 
         # 3. Binary join all MPEG-TS segments (exact DTS-aligned seams + zero SPS/PPS concat errors!)
