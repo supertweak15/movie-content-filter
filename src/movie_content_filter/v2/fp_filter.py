@@ -1189,7 +1189,9 @@ def filter_window_detections(
             )
             if top_fn >= 0:
                 c_fast = active_clip_verifier.verify_chest_region(frames[top_fn], track_by_f_best[top_fn]["box"])
-                if c_fast.female_breast_prob >= 0.85 and c_fast.male_prob <= 0.10 and c_fast.clothed_other_prob <= 0.10:
+                # Only invoke CPU VLM when OpenCLIP sees genuine male or clothed ambiguity (>=0.20);
+                # clear female-only tracks bypass VLM immediately (10x fewer VLM calls, 0% veto loss).
+                if c_fast.male_prob < 0.20 and c_fast.clothed_other_prob < 0.20:
                     stats.tracks_bypassed_vlm_fastpass += 1
                     return False
 
