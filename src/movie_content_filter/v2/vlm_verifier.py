@@ -285,6 +285,7 @@ class LlamaServerVlmVerifier:
             str(port),
             "--n-gpu-layers",
             str(self.n_gpu_layers),
+            "--no-mmproj-offload",
             "--ctx-size",
             str(self.ctx_size),
             "--batch-size",
