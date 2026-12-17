@@ -37,23 +37,22 @@ DEFAULT_VLM_MODEL_PATH = PROJECT_ROOT / "models" / "vlm" / "Qwen2.5-VL-3B-Instru
 DEFAULT_VLM_MMPROJ_PATH = PROJECT_ROOT / "models" / "vlm" / "mmproj-Qwen2.5-VL-3B-Instruct-f16.gguf"
 
 _SYSTEM_PROMPT = (
-    "You are a precision content-moderation vision verifier for a movie nudity-blurring pipeline. "
-    "You are shown a side-by-side image: LEFT is the movie scene with a RED box around a candidate region; "
-    "RIGHT is a zoomed crop of that exact candidate region. "
-    "Decide whether the RED-boxed region actually contains EXPOSED bare human female breasts/nipples "
-    "or EXPOSED bare human genitalia/anus, versus a false positive (a shirtless man's chest/pectorals, "
-    "clothed fabric/bra/bikini/sheer top, hands, arms, face, belly, shadow, or non-human object). "
-    "Be conservative about false negatives: if there is any genuine doubt that bare female breasts or "
-    "bare genitalia may be visible, set the corresponding exposed_* field to true. "
-    "Respond ONLY with a single compact JSON object with keys: "
-    '{"exposed_female_breast": bool, "exposed_genitalia": bool, "is_shirtless_male": bool, '
-    '"is_clothed_or_non_nude": bool, "confidence": float_0_to_1, "reason": "short_phrase"}.'
+    "You are an independent visual classifier inspecting a movie frame. "
+    "The image has two panels side by side: LEFT is the full scene with a RED box; "
+    "RIGHT is a zoomed crop of the RED box with a GREEN outline. "
+    "Classify ONLY what is actually visible inside the RED/GREEN box into ONE of these exact categories:\n"
+    '- "exposed_female_breast": bare uncovered human female breast or female nipple is visible\n'
+    '- "exposed_genitalia": bare uncovered human genitalia or anus is visible\n'
+    '- "shirtless_male": a shirtless man showing a bare male chest/pectorals (no female nudity)\n'
+    '- "clothed_or_non_nude": clothed person (shirt, bra, bikini, dress), face, hands, arms, belly, background, or object with no bare nudity\n'
+    '- "uncertain": too dark, blurry, or ambiguous to be sure\n'
+    "Respond ONLY with compact JSON: "
+    '{"category": "...", "confidence": 0.0_to_1.0, "reason": "short_phrase"}'
 )
 
 _USER_PROMPT_TEMPLATE = (
-    "Inspect the RED-boxed candidate region (detector class: {det_class}, max_conf: {conf:.2f}). "
-    "Does the RED-boxed region show genuinely exposed bare female breast/nipple or exposed bare genitalia, "
-    "or is it a shirtless man / clothed person / non-nude false positive? Return JSON only."
+    "Look closely at the region inside the RED box (left) and GREEN outline (right). "
+    "Classify it into one exact category and return JSON only."
 )
 
 _JSON_BLOCK_RE = re.compile(r"\{[^{}]*\}", re.DOTALL)
@@ -99,8 +98,8 @@ def build_vlm_composite_jpeg(
     frame_bgr: np.ndarray,
     box: Sequence[float],
     *,
-    panel_size: int = 448,
-    jpeg_quality: int = 88,
+    panel_size: int = 336,
+    jpeg_quality: int = 85,
 ) -> bytes:
     """Render a side-by-side (context + zoomed crop) JPEG for VLM spatial reasoning."""
     h, w = frame_bgr.shape[:2]
@@ -169,11 +168,22 @@ def parse_vlm_json_response(text: str, elapsed_ms: float = 0.0) -> VlmFrameVerdi
         )
     try:
         data = json.loads(m.group(0))
+        cat = str(data.get("category") or "").strip().lower()
+        if cat:
+            exposed_fb = cat in ("exposed_female_breast", "uncertain")
+            exposed_gen = cat == "exposed_genitalia"
+            shirtless_m = cat == "shirtless_male"
+            clothed = cat == "clothed_or_non_nude"
+        else:
+            exposed_fb = bool(data.get("exposed_female_breast", False))
+            exposed_gen = bool(data.get("exposed_genitalia", False))
+            shirtless_m = bool(data.get("is_shirtless_male", False))
+            clothed = bool(data.get("is_clothed_or_non_nude", False))
         return VlmFrameVerdict(
-            exposed_female_breast=bool(data.get("exposed_female_breast", False)),
-            exposed_genitalia=bool(data.get("exposed_genitalia", False)),
-            is_shirtless_male=bool(data.get("is_shirtless_male", False)),
-            is_clothed_or_non_nude=bool(data.get("is_clothed_or_non_nude", False)),
+            exposed_female_breast=exposed_fb,
+            exposed_genitalia=exposed_gen,
+            is_shirtless_male=shirtless_m,
+            is_clothed_or_non_nude=clothed,
             confidence=max(0.0, min(1.0, float(data.get("confidence", 0.0)))),
             reason=str(data.get("reason", ""))[:120],
             raw_text=raw,
@@ -208,8 +218,8 @@ class LlamaServerVlmVerifier:
         model_path: Path | str | None = None,
         mmproj_path: Path | str | None = None,
         base_url: str | None = None,
-        n_gpu_layers: int = 99,
-        ctx_size: int = 2048,
+        n_gpu_layers: int = 36,
+        ctx_size: int = 768,
         startup_timeout_sec: float = 45.0,
         request_timeout_sec: float = 20.0,
     ) -> None:
@@ -277,6 +287,12 @@ class LlamaServerVlmVerifier:
             str(self.n_gpu_layers),
             "--ctx-size",
             str(self.ctx_size),
+            "--batch-size",
+            "512",
+            "--ubatch-size",
+            "512",
+            "--parallel",
+            "1",
             "--flash-attn",
             "on",
             "--log-disable",
@@ -344,6 +360,7 @@ class LlamaServerVlmVerifier:
             "model": "local-vlm",
             "temperature": 0.0,
             "max_tokens": 96,
+            "response_format": {"type": "json_object"},
             "messages": [
                 {"role": "system", "content": _SYSTEM_PROMPT},
                 {
@@ -352,7 +369,7 @@ class LlamaServerVlmVerifier:
                         {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
                         {
                             "type": "text",
-                            "text": _USER_PROMPT_TEMPLATE.format(det_class=det_class, conf=float(conf)),
+                            "text": _USER_PROMPT_TEMPLATE,
                         },
                     ],
                 },

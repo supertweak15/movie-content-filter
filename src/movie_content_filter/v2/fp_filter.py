@@ -258,6 +258,7 @@ class FPFilterStats:
     verifier_elapsed_sec: float = 0.0
     clip_elapsed_sec: float = 0.0
     vlm_elapsed_sec: float = 0.0
+    vlm_vetoed_tracks: list[dict[str, Any]] = field(default_factory=list)
     veto_reason_counts: dict[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -286,6 +287,7 @@ class FPFilterStats:
             "verifier_elapsed_sec": round(self.verifier_elapsed_sec, 3),
             "clip_elapsed_sec": round(self.clip_elapsed_sec, 3),
             "vlm_elapsed_sec": round(self.vlm_elapsed_sec, 3),
+            "vlm_vetoed_tracks": list(self.vlm_vetoed_tracks),
             "veto_reason_counts": dict(sorted(self.veto_reason_counts.items(), key=lambda x: -x[1])),
         }
 
@@ -1173,6 +1175,24 @@ def filter_window_detections(
             stats.tracks_bypassed_vlm_fastpass += 1
             return False
 
+        # Fast-pass 2: high-confidence OpenCLIP female breast (5 ms) skips VLM with zero male/clothed ambiguity
+        if (
+            cls_name_tr == "NIPPLE_EXPOSED"
+            and male_votes == 0
+            and active_clip_verifier is not None
+            and track_sample_fns
+        ):
+            top_fn = max(
+                (fn for fn in track_sample_fns if 0 <= fn < len(frames)),
+                key=lambda fn: float(track_by_f_best[fn]["confidence"]),
+                default=-1,
+            )
+            if top_fn >= 0:
+                c_fast = active_clip_verifier.verify_chest_region(frames[top_fn], track_by_f_best[top_fn]["box"])
+                if c_fast.female_breast_prob >= 0.85 and c_fast.male_prob <= 0.10 and c_fast.clothed_other_prob <= 0.10:
+                    stats.tracks_bypassed_vlm_fastpass += 1
+                    return False
+
         max_k = max(1, int(config.vlm_max_frames_per_track))
         # Pick highest-confidence sampled keyframes (up to max_k)
         ranked_fns = sorted(
@@ -1198,6 +1218,19 @@ def filter_window_detections(
         if decision.vetoed:
             stats.tracks_rejected_vlm_gate += 1
             _bump_reason(decision.reason or "VLM_FP_VETO")
+            secs = [float(d.get("movie_seconds", window_start_sec + float(d["frame_number"]) / max(1.0, fps))) for d in tr_dets]
+            stats.vlm_vetoed_tracks.append(
+                {
+                    "start_sec": round(min(secs), 2) if secs else round(window_start_sec, 2),
+                    "end_sec": round(max(secs), 2) if secs else round(window_start_sec, 2),
+                    "det_class": cls_name_tr,
+                    "det_count": len(tr_dets),
+                    "max_conf": round(max(float(d["confidence"]) for d in tr_dets), 4),
+                    "reason": decision.reason or "VLM_FP_VETO",
+                    "vlm_confidence": round(min((v.confidence for v in decision.frame_verdicts), default=0.0), 3),
+                    "vlm_reasons": [v.reason for v in decision.frame_verdicts if v.reason],
+                }
+            )
             return True
         return False
 

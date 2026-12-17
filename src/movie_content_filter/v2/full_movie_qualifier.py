@@ -78,6 +78,7 @@ from .cache import (
 )
 from .c4_visual_review import _draw_panel_banner, _fmt_ts
 from .clip_verifier import ClipSemanticVerifier
+from .vlm_verifier import LlamaServerVlmVerifier
 from .extractors import APPROVED_MODELS, APPROVED_PROFANITY_PARAMS, APPROVED_RENDERER_PARAMS, probe_movie_identity
 from .fp_filter import (
     FPFilterConfig,
@@ -824,14 +825,21 @@ def _create_sam_keyframes_grouped(
         prompt = clamp_box(shrink_box(box, prompt_shrink), width, height)
         by_frame.setdefault(local, []).append((orig_idx, det, box, prompt))
 
+    use_bf16 = os.environ.get("SAFEVISION_SAM_BF16", "1").strip().lower() not in ("0", "false", "no")
     ordered_results: list[tuple[int, Keyframe]] = []
     for local, items in by_frame.items():
         prompts = [p for _, _, _, p in items]
         batch_masks: np.ndarray | None = None
         try:
-            results = sam_model.predict(
-                source=frames[local], bboxes=prompts, device=0, verbose=False, save=False
-            )
+            if use_bf16 and torch.cuda.is_available():
+                with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                    results = sam_model.predict(
+                        source=frames[local], bboxes=prompts, device=0, verbose=False, save=False
+                    )
+            else:
+                results = sam_model.predict(
+                    source=frames[local], bboxes=prompts, device=0, verbose=False, save=False
+                )
             if results and results[0].masks is not None:
                 mdata = results[0].masks.data.detach().float().cpu().numpy() > 0.5
                 if mdata.ndim == 3 and mdata.shape[0] == len(items):
@@ -849,9 +857,15 @@ def _create_sam_keyframes_grouped(
                 # Fallback to single-box SAM if multi-box shape mismatch, else expanded box mask
                 if batch_masks is None:
                     try:
-                        res1 = sam_model.predict(
-                            source=frames[local], bboxes=[prompt], device=0, verbose=False, save=False
-                        )
+                        if use_bf16 and torch.cuda.is_available():
+                            with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                                res1 = sam_model.predict(
+                                    source=frames[local], bboxes=[prompt], device=0, verbose=False, save=False
+                                )
+                        else:
+                            res1 = sam_model.predict(
+                                source=frames[local], bboxes=[prompt], device=0, verbose=False, save=False
+                            )
                         if res1 and res1[0].masks is not None:
                             md1 = res1[0].masks.data
                             best_i = int(torch.argmax(md1.sum(dim=(1, 2))).item())
@@ -885,6 +899,7 @@ def _analyze_chunk_c4_fp_filtered(
     fp_cfg: FPFilterConfig,
     next_track_id: int,
     clip_verifier: Any | None = None,
+    vlm_verifier: Any | None = None,
 ) -> dict[str, Any]:
     """Run the EXACT visually approved C4_fp_filtered pipeline on one RAM-bounded chunk."""
     stage_t = {
@@ -1072,6 +1087,7 @@ def _analyze_chunk_c4_fp_filtered(
         frames=frames,
         verifier_fn=verifier_640m.detect_frame,
         clip_verifier=clip_verifier,
+        vlm_verifier=vlm_verifier,
         erax_context_frames=erax_context_frames,
         fps=fps,
         window_start_sec=start_sec,
@@ -1980,12 +1996,26 @@ def run_full_movie_qualification(
                 clip_verifier = ClipSemanticVerifier()
                 clip_verifier._ensure_loaded()
             tuned_cfg_path = PROJECT_ROOT / "config" / "fp_filter_tuned.json"
-            fp_cfg = FPFilterConfig.load_json(
-                tuned_cfg_path,
-                enable_clip_male_veto=enable_clip_male_veto,
-                enable_clip_screen_recovery=enable_clip_screen_recovery,
-                recall_first_mode=True,
-            )
+            fp_overrides: dict[str, Any] = {
+                "enable_clip_male_veto": enable_clip_male_veto,
+                "enable_clip_screen_recovery": enable_clip_screen_recovery,
+                "recall_first_mode": True,
+            }
+            vlm_env = os.environ.get("SAFEVISION_ENABLE_VLM_GATE", "").strip().lower()
+            if vlm_env in ("1", "true", "yes"):
+                fp_overrides["enable_vlm_fp_gate"] = True
+            elif vlm_env in ("0", "false", "no"):
+                fp_overrides["enable_vlm_fp_gate"] = False
+            vlm_conf_env = os.environ.get("SAFEVISION_VLM_MIN_VETO_CONF", "").strip()
+            if vlm_conf_env:
+                fp_overrides["vlm_min_veto_confidence"] = float(vlm_conf_env)
+            fp_cfg = FPFilterConfig.load_json(tuned_cfg_path, **fp_overrides)
+            vlm_verifier: LlamaServerVlmVerifier | None = None
+            if fp_cfg.enable_vlm_fp_gate:
+                vlm_verifier = LlamaServerVlmVerifier()
+                if not vlm_verifier.is_available():
+                    vlm_verifier = None
+            vlm_vetoed_all: list[dict[str, Any]] = []
             clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
             gamma_lut = np.clip(np.power(np.arange(256, dtype=np.float32) / 255.0, 0.70) * 255.0, 0, 255).astype(np.uint8)
             stage_seconds["model_load_sam_nvof"] = round(time.perf_counter() - t_sam_load, 3)
@@ -2069,7 +2099,11 @@ def run_full_movie_qualification(
                             fp_cfg=fp_cfg,
                             next_track_id=next_track_id,
                             clip_verifier=clip_verifier,
+                            vlm_verifier=vlm_verifier,
                         )
+                        vlm_vetoed_chunk = (res.get("fp_stats") or {}).get("vlm_vetoed_tracks") or []
+                        if vlm_vetoed_chunk:
+                            vlm_vetoed_all.extend(vlm_vetoed_chunk)
                         next_track_id = res["next_track_id"]
                         for k, v in res["stage_t"].items():
                             s3_sub[k] += v
@@ -2123,7 +2157,15 @@ def run_full_movie_qualification(
                         )
             finally:
                 nvof.close()
+                if vlm_verifier is not None:
+                    vlm_verifier.close()
+                    vlm_verifier = None
                 clip_verifier = None
+                if vlm_vetoed_all:
+                    (qual_dir / "vlm-vetoed-tracks.json").write_text(
+                        json.dumps({"count": len(vlm_vetoed_all), "tracks": vlm_vetoed_all}, indent=2),
+                        encoding="utf-8",
+                    )
                 del erax_model, yolo26_model, sam_model, verifier_640m
                 gc.collect()
                 torch.cuda.synchronize()
