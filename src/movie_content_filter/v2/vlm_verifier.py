@@ -1484,6 +1484,318 @@ def post_stage3_buttocks_trt_scan(
     }
 
 
+def post_stage3_combined_buttocks_and_rcb8x_scan(
+    *,
+    movie_path: Path,
+    cache_db: Path,
+    run_id: str,
+    candidate_windows: Sequence[tuple[float, float]],
+    stride_sec: float = 0.5,
+    buttocks_conf: float = 0.22,
+    rcb_conf: float = 0.72,
+    rcb_imgsz: int = 1280,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Single-pass hardware NVDEC 2 FPS scan running BOTH Tiled Buttocks TRT (1.4 GiB) and R_CB8x TRT b4 (3.5 GiB).
+
+    Uses ``fps={1/stride}:start_time=0:round=near`` on GPU NVDEC so timestamps align bit-exact on 0.0/0.5/1.0s
+    (never phase-shifting past 00:06:03.0 or 01:13:06.0), decoding the movie ONCE on GPU instead of twice on CPU!
+    """
+    import bisect
+    import queue
+    import sqlite3
+    import threading
+    import torch
+    from ultralytics import YOLO
+    from .recall_upgrade import _fp16_predict_kwargs
+
+    t0 = time.perf_counter()
+    con = sqlite3.connect(str(cache_db), timeout=30)
+    movie_row = con.execute(
+        "SELECT m.duration_seconds, m.width, m.height, m.fps_num, m.fps_den FROM movies m JOIN analysis_runs r "
+        "ON m.source_fingerprint = r.source_fingerprint WHERE r.run_id=?",
+        (run_id,),
+    ).fetchone()
+    if not movie_row:
+        con.close()
+        empty_b = {"scanned": 0, "buttocks_ts": [], "buttocks_hits": [], "elapsed_sec": 0.0}
+        empty_r = {"model": "", "scanned": 0, "raw_hits": 0, "candidates": [], "elapsed_sec": 0.0}
+        return empty_b, empty_r
+    duration_sec = float(movie_row[0])
+    vid_w, vid_h = int(movie_row[1]), int(movie_row[2])
+    src_fps = float(movie_row[3]) / max(1.0, float(movie_row[4])) if (movie_row[3] and movie_row[4]) else 23.976
+    if src_fps <= 1.0 or src_fps > 120.0:
+        src_fps = 23.976
+    step_frames = max(1, int(round(src_fps * float(stride_sec))))
+    existing_ts = [
+        float(r[0])
+        for r in con.execute(
+            "SELECT timestamp_sec FROM frame_masks WHERE run_id=? ORDER BY timestamp_sec ASC", (run_id,)
+        ).fetchall()
+    ]
+    con.close()
+
+    def _is_masked(t: float, tol: float = 0.45) -> bool:
+        if not existing_ts:
+            return False
+        idx = bisect.bisect_left(existing_ts, t)
+        if idx < len(existing_ts) and abs(existing_ts[idx] - t) <= tol:
+            return True
+        if idx > 0 and abs(existing_ts[idx - 1] - t) <= tol:
+            return True
+        return False
+
+    windows = sorted((max(0.0, float(w0)), min(duration_sec - 0.1, float(w1))) for w0, w1 in (candidate_windows or []))
+    merged_w: list[list[float]] = []
+    for w0, w1 in windows:
+        if w1 < w0:
+            continue
+        if not merged_w or w0 > merged_w[-1][1] + 0.1:
+            merged_w.append([w0, w1])
+        else:
+            merged_w[-1][1] = max(merged_w[-1][1], w1)
+
+    trt_640 = PROJECT_ROOT / "models" / "trt" / "nudenet_640m_fp16_s640_b32.engine"
+    rcb_resolved = _resolve_adet_genitalia_model_path(None)
+    b_model = YOLO(str(trt_640), task="detect") if (trt_640.is_file() and merged_w) else None
+    r_model = YOLO(str(rcb_resolved), task="segment") if rcb_resolved is not None else None
+    r_is_engine = rcb_resolved is not None and rcb_resolved.suffix.lower() == ".engine"
+    r_fp16_kw = {} if r_is_engine else _fp16_predict_kwargs()
+    r_batch_size = 4 if (r_is_engine and "_b4" in rcb_resolved.name) else 1
+
+    scale = 640.0 / float(max(1, vid_w, vid_h))
+    nw = max(1, int(round(vid_w * scale)))
+    nh = max(1, int(round(vid_h * scale)))
+    ox = (640 - nw) // 2
+    oy = (640 - nh) // 2
+    use_tiles = vid_w > vid_h
+    tile_scale = 640.0 / float(max(1, vid_h))
+
+    buttocks_ts: list[float] = []
+    buttocks_ts_seen: set[float] = set()
+    buttocks_hits: list[dict[str, Any]] = []
+    b_canvases: list[np.ndarray] = []
+    b_meta: list[tuple[float, float, float, float, float, float]] = []
+    b_scanned = 0
+
+    r_raw_hits: list[dict[str, Any]] = []
+    r_batch_frames: list[np.ndarray] = []
+    r_batch_ts: list[float] = []
+    r_static_follow: dict[float, list[float]] = {}
+    r_scanned = 0
+
+    def _flush_b32() -> None:
+        if not b_canvases or b_model is None:
+            return
+        results = b_model.predict(b_canvases, imgsz=640, conf=buttocks_conf, classes=[2], verbose=False, device=0)
+        for (ts_val, src_ox, src_oy, sc, p_ox, p_oy), res in zip(b_meta, results):
+            if res.boxes is not None and len(res.boxes) > 0:
+                if ts_val not in buttocks_ts_seen:
+                    buttocks_ts_seen.add(ts_val)
+                    buttocks_ts.append(ts_val)
+                for b in res.boxes:
+                    x1, y1, x2, y2 = b.xyxy[0].tolist()
+                    fx1 = max(0.0, min(float(vid_w), src_ox + (x1 - p_ox) / sc))
+                    fy1 = max(0.0, min(float(vid_h), src_oy + (y1 - p_oy) / sc))
+                    fx2 = max(fx1 + 2.0, min(float(vid_w), src_ox + (x2 - p_ox) / sc))
+                    fy2 = max(fy1 + 2.0, min(float(vid_h), src_oy + (y2 - p_oy) / sc))
+                    buttocks_hits.append(
+                        {
+                            "timestamp_sec": ts_val,
+                            "conf": round(float(b.conf.item()), 3),
+                            "box": [round(fx1, 1), round(fy1, 1), round(fx2, 1), round(fy2, 1)],
+                        }
+                    )
+        b_canvases.clear()
+        b_meta.clear()
+
+    def _flush_rcb() -> None:
+        if not r_batch_frames or r_model is None:
+            return
+        results = r_model.predict(
+            r_batch_frames, imgsz=rcb_imgsz, conf=rcb_conf, verbose=False, device=0, **r_fp16_kw
+        )
+        for ts_val, res in zip(r_batch_ts, results):
+            if res.boxes is not None and len(res.boxes) > 0:
+                best = max(res.boxes, key=lambda b: float(b.conf.item()))
+                hit_conf = round(float(best.conf.item()), 3)
+                hit_box = [round(float(x), 1) for x in best.xyxy[0].tolist()]
+                r_ts = round(ts_val, 2)
+                r_raw_hits.append({"timestamp_sec": r_ts, "conf": hit_conf, "box": hit_box})
+                for dup_ts in r_static_follow.get(r_ts, ()):
+                    r_raw_hits.append({"timestamp_sec": dup_ts, "conf": hit_conf, "box": hit_box})
+        r_batch_frames.clear()
+        r_batch_ts.clear()
+
+    # Single-pass threaded hardware NVDEC using exact mod(n, step) + BT.709 bgr24 (with OpenCV fallback).
+    # Exact frame alignment matches OpenCV fi % step == 0 (never phase-shifts past 00:06:03.0) and avoids
+    # BT.601 NV12->BGR color distortion while decoding ONCE on GPU!
+    out_w = int(vid_w)
+    out_h = int(vid_h)
+    frame_bytes = out_w * out_h * 3
+    cmd = [
+        "ffmpeg", "-hide_banner", "-loglevel", "error",
+        "-hwaccel", "cuda",
+        "-i", str(movie_path),
+        "-an", "-sn", "-vsync", "0",
+        "-vf", f"select=not(mod(n\\,{step_frames})),format=bgr24",
+        "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1",
+    ]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    first_raw = proc.stdout.read(frame_bytes) if proc.stdout else b""
+    use_nvdec = len(first_raw) == frame_bytes
+    frame_q: queue.Queue[tuple[float, np.ndarray, bool, bool] | None] = queue.Queue(maxsize=16)
+    stop_ev = threading.Event()
+
+    w_idx = [0]
+
+    def _in_w(ts_v: float) -> bool:
+        if not merged_w:
+            return False
+        while w_idx[0] < len(merged_w) and ts_v > merged_w[w_idx[0]][1] + 0.05:
+            w_idx[0] += 1
+        return w_idx[0] < len(merged_w) and merged_w[w_idx[0]][0] - 0.05 <= ts_v <= merged_w[w_idx[0]][1] + 0.05
+
+    def _reader() -> None:
+        if use_nvdec:
+            idx = 0
+            raw = first_raw
+            try:
+                while len(raw) == frame_bytes and not stop_ev.is_set():
+                    ts = round((idx * step_frames) / src_fps, 2)
+                    if ts >= duration_sec - 0.05:
+                        break
+                    need_b = b_model is not None and _in_w(ts)
+                    need_r = r_model is not None and not _is_masked(ts)
+                    if need_b or need_r:
+                        bgr = np.frombuffer(raw, dtype=np.uint8).reshape((out_h, out_w, 3)).copy()
+                        frame_q.put((ts, bgr, need_b, need_r))
+                    idx += 1
+                    raw = proc.stdout.read(frame_bytes) if proc.stdout else b""
+            finally:
+                frame_q.put(None)
+        else:
+            cap = cv2.VideoCapture(str(movie_path))
+            try:
+                fps = float(cap.get(cv2.CAP_PROP_FPS) or 23.976)
+                if fps <= 1.0 or fps > 120.0:
+                    fps = 23.976
+                step = max(1, int(round(fps * float(stride_sec))))
+                fi = 0
+                while not stop_ev.is_set():
+                    if not cap.grab():
+                        break
+                    if fi % step == 0:
+                        ts = round(fi / fps, 2)
+                        if ts >= duration_sec - 0.05:
+                            break
+                        need_b = b_model is not None and _in_w(ts)
+                        need_r = r_model is not None and not _is_masked(ts)
+                        if need_b or need_r:
+                            ok, fr = cap.retrieve()
+                            if ok and fr is not None:
+                                frame_q.put((ts, fr, need_b, need_r))
+                    fi += 1
+            finally:
+                cap.release()
+                frame_q.put(None)
+
+    if not use_nvdec:
+        try:
+            proc.kill()
+            proc.wait(timeout=2.0)
+        except Exception:
+            pass
+
+    rd_t = threading.Thread(target=_reader, daemon=True)
+    rd_t.start()
+    try:
+        b_prev_thumb: np.ndarray | None = None
+        b_prev_ts = -999.0
+        r_prev_thumb: np.ndarray | None = None
+        r_prev_ts = -999.0
+        while True:
+            item = frame_q.get()
+            if item is None:
+                break
+            ts, fr, need_b, need_r = item
+            thumb = cv2.resize(cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY), (64, 36), interpolation=cv2.INTER_AREA).astype(np.float32)
+            if need_b:
+                if not (b_prev_thumb is not None and (ts - b_prev_ts) <= 1.5 and float(np.mean(np.abs(thumb - b_prev_thumb))) < 2.0):
+                    b_prev_thumb = thumb
+                    b_prev_ts = ts
+                    b_scanned += 1
+                    canvas = np.zeros((640, 640, 3), dtype=np.uint8)
+                    canvas[oy : oy + nh, ox : ox + nw] = cv2.resize(fr, (nw, nh), interpolation=cv2.INTER_AREA)
+                    b_canvases.append(canvas)
+                    b_meta.append((ts, 0.0, 0.0, scale, float(ox), float(oy)))
+                    if use_tiles:
+                        b_canvases.append(cv2.resize(fr[:, :vid_h], (640, 640), interpolation=cv2.INTER_AREA))
+                        b_meta.append((ts, 0.0, 0.0, tile_scale, 0.0, 0.0))
+                        b_canvases.append(cv2.resize(fr[:, vid_w - vid_h :], (640, 640), interpolation=cv2.INTER_AREA))
+                        b_meta.append((ts, float(vid_w - vid_h), 0.0, tile_scale, 0.0, 0.0))
+                    if len(b_canvases) >= 30:
+                        _flush_b32()
+            if need_r:
+                if r_prev_thumb is not None and (ts - r_prev_ts) <= 2.0 and float(np.mean(np.abs(thumb - r_prev_thumb))) < 2.0:
+                    r_static_follow.setdefault(round(r_prev_ts, 2), []).append(round(ts, 2))
+                else:
+                    r_prev_thumb = thumb
+                    r_prev_ts = ts
+                    r_scanned += 1
+                    r_batch_frames.append(fr)
+                    r_batch_ts.append(ts)
+                    if len(r_batch_frames) >= r_batch_size:
+                        _flush_rcb()
+        _flush_b32()
+        _flush_rcb()
+    finally:
+        stop_ev.set()
+        if use_nvdec:
+            try:
+                if proc.stdout:
+                    proc.stdout.close()
+            except Exception:
+                pass
+            try:
+                proc.terminate()
+                proc.wait(timeout=3.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        rd_t.join(timeout=3.0)
+        del b_model, r_model
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    candidates: list[dict[str, Any]] = []
+    for h in r_raw_hits:
+        if not candidates or (h["timestamp_sec"] - candidates[-1]["end_sec"]) > 2.0:
+            candidates.append({"start_sec": h["timestamp_sec"], "end_sec": h["timestamp_sec"], "hits": [h]})
+        else:
+            candidates[-1]["end_sec"] = h["timestamp_sec"]
+            candidates[-1]["hits"].append(h)
+
+    elapsed = round(time.perf_counter() - t0, 2)
+    bscan_out = {
+        "scanned": b_scanned,
+        "buttocks_ts": buttocks_ts,
+        "buttocks_hits": buttocks_hits,
+        "elapsed_sec": elapsed,
+        "decoder": "nvdec_combined" if use_nvdec else "opencv_combined",
+    }
+    rcb_out = {
+        "model": rcb_resolved.name if rcb_resolved else "",
+        "scanned": r_scanned,
+        "raw_hits": len(r_raw_hits),
+        "candidates": candidates,
+        "elapsed_sec": elapsed,
+        "decoder": "nvdec_combined" if use_nvdec else "opencv_combined",
+    }
+    return bscan_out, rcb_out
+
+
 def post_stage3_verify_and_blur_buttocks(
     *,
     movie_path: Path,
@@ -1784,7 +2096,7 @@ def post_stage3_targeted_vlm_recovery(
     prev_ts: float = -999.0
     static_follow_map: dict[float, list[float]] = {}
     last_eval_ts: float | None = None
-    for ts in sorted(active_ts_set):
+    for idx_t, ts in enumerate(sorted(active_ts_set)):
         # Skip already-masked frames so Zoom8B focuses strictly on recovering unmasked occlusions/edge frames!
         if _has_mask_near(ts, tol=0.35):
             continue
@@ -1792,6 +2104,9 @@ def post_stage3_targeted_vlm_recovery(
         if fr is None:
             continue
         raw_luma = float(np.mean(fr[::8, ::8]))
+        # Keep full 1.0s stride on dark scenes (luma < 60), subsample bright scenes to 2.0s stride (2x faster Zoom8B!)
+        if raw_luma >= 60.0 and (idx_t % 2 == 1):
+            continue
         enh = enhance_dark_bgr(fr)
         fh, fw = enh.shape[:2]
         thumb = cv2.resize(cv2.cvtColor(enh, cv2.COLOR_BGR2GRAY), (64, 36), interpolation=cv2.INTER_AREA).astype(np.float32)

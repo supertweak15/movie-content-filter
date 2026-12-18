@@ -167,12 +167,16 @@ def run_tiled_pass(
         return val
 
     # Filter static duplicate frames on the main tiled pass (diff < 1.8) with hit carry-forward,
-    # and skip CPU enhance_dark_bgr on bright daylight frames (luma >= 95.0).
+    # subsample bright daylight frames (luma >= 85.0) to 1 FPS (every 2nd stride), and skip CPU enhance_dark_bgr on bright frames.
     eval_idxs: list[int] = []
     tiled_static_follow: dict[int, list[int]] = {}
     prev_t_thumb: np.ndarray | None = None
     prev_t_fi: int = -999
-    for fi in idxs:
+    for pos, fi in enumerate(idxs):
+        if (pos % 2 == 1) and _frame_luma(fi) >= 85.0:
+            if prev_t_fi >= 0:
+                tiled_static_follow.setdefault(prev_t_fi, []).append(fi)
+            continue
         th = cv2.resize(cv2.cvtColor(frames[fi], cv2.COLOR_BGR2GRAY), (64, 36), interpolation=cv2.INTER_AREA).astype(np.float32)
         if prev_t_thumb is not None and (fi - prev_t_fi) <= (stride * 2) and float(np.mean(np.abs(th - prev_t_thumb))) < 1.8:
             tiled_static_follow.setdefault(prev_t_fi, []).append(fi)

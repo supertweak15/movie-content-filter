@@ -60,8 +60,7 @@ def _run_phase1(args: argparse.Namespace) -> int:
         run_full_movie_qualification,
     )
     from .vlm_verifier import (
-        post_stage3_buttocks_trt_scan,
-        post_stage3_genitalia_yolo_scan,
+        post_stage3_combined_buttocks_and_rcb8x_scan,
     )
 
     movie_path = Path(args.movie)
@@ -103,7 +102,11 @@ def _run_phase1(args: argparse.Namespace) -> int:
     if cw_file.is_file():
         try:
             cw_data = json.loads(cw_file.read_text(encoding="utf-8"))
-            raw_w = cw_data if isinstance(cw_data, list) else (cw_data.get("windows") or cw_data.get("candidate_windows") or [])
+            raw_w = (
+                cw_data
+                if isinstance(cw_data, list)
+                else (cw_data.get("chunks") or cw_data.get("windows") or cw_data.get("candidate_windows") or [])
+            )
             for w in raw_w:
                 if isinstance(w, dict) and "start_sec" in w and "end_sec" in w:
                     cand_windows.append((float(w["start_sec"]), float(w["end_sec"])))
@@ -113,38 +116,28 @@ def _run_phase1(args: argparse.Namespace) -> int:
             pass
 
     _write_worker_progress(
-        qual_dir, 1, "Tiled Buttocks TRT 640m", 90.0, f"Scanning {len(cand_windows)} candidate windows for buttocks"
+        qual_dir,
+        1,
+        "NVDEC Combined Buttocks + R_CB8x TRT",
+        92.0,
+        f"Single-pass NVDEC 2 FPS scan ({len(cand_windows)} windows + genitalia)",
     )
-    bscan = post_stage3_buttocks_trt_scan(
+    bscan, rcb = post_stage3_combined_buttocks_and_rcb8x_scan(
         movie_path=movie_path,
         cache_db=cache_db,
         run_id=run_id,
         candidate_windows=cand_windows,
         stride_sec=0.5,
         buttocks_conf=0.22,
-    )
-
-    _write_worker_progress(
-        qual_dir,
-        1,
-        "R_CockAndBallYolo8x @1280 TRT",
-        95.0,
-        f"Buttocks TRT done ({len(bscan.get('buttocks_hits', []))} hits); scanning genitalia",
-    )
-    rcb = post_stage3_genitalia_yolo_scan(
-        movie_path=movie_path,
-        cache_db=cache_db,
-        run_id=run_id,
-        stride_sec=0.5,
-        conf=0.72,
-        imgsz=1280,
+        rcb_conf=0.72,
+        rcb_imgsz=1280,
     )
     _write_worker_progress(
         qual_dir,
         1,
         "Phase 1 Complete",
         100.0,
-        f"Buttocks={len(bscan.get('buttocks_hits', []))}, R_CB8x={len(rcb.get('candidates', []))} cands",
+        f"Buttocks={len(bscan.get('buttocks_hits', []))}, R_CB8x={len(rcb.get('candidates', []))} cands ({bscan.get('elapsed_sec', 0)}s)",
     )
 
     state: dict[str, Any] = {
@@ -189,99 +182,206 @@ def _run_phase2(args: argparse.Namespace) -> int:
     cand_windows = [tuple(w) for w in p1.get("cand_windows", [])]
 
     t0 = time.perf_counter()
-    _write_worker_progress(qual_dir, 2, "Loading Qwen3-VL-8B (--parallel 4)", 5.0, "Starting llama-server for Phase 2 VLM")
-    mp, mmp = _resolve_post_stage3_vlm_paths(prefer_8b=True)
-    with (
-        LlamaServerVlmVerifier(
-            model_path=mp,
-            mmproj_path=mmp,
-            n_gpu_layers=99,
-            offload_mmproj=True,
-            ctx_size=1536,
-            parallel=4,
-        ) as vlm,
-        _ReusedAvFrameReader(movie_path) as reader,
-    ):
-        _write_worker_progress(
-            qual_dir,
-            2,
-            "Buttocks VLM Verify",
-            15.0,
-            f"Verifying {len(p1['bscan'].get('buttocks_hits', []))} buttocks candidates",
-        )
-        bver = post_stage3_verify_and_blur_buttocks(
-            movie_path=movie_path,
-            cache_db=db,
-            run_id=rid,
-            buttocks_hits=p1["bscan"].get("buttocks_hits", []),
-            vlm=vlm,
-            reader=reader,
-            out_json=qual_dir / "buttocks-vlm-verified.json",
-        )
-        # Only ground VLM-confirmed buttocks timestamps (skips 80%+ rejected clothed events)
-        confirmed_buttocks_ts = bver.get("confirmed_ts", [])
-        _write_worker_progress(
-            qual_dir,
-            2,
-            "Buttocks VLM Grounding",
-            30.0,
-            f"Grounding {len(confirmed_buttocks_ts)} confirmed buttocks timestamps",
-        )
-        bgnd = post_stage3_buttocks_triggered_vlm_ground(
-            movie_path=movie_path,
-            cache_db=db,
-            run_id=rid,
-            buttocks_timestamps=confirmed_buttocks_ts,
-            vlm=vlm,
-            reader=reader,
-            out_json=qual_dir / "vlm-buttocks-grounding.json",
-        )
-        _write_worker_progress(
-            qual_dir,
-            2,
-            "R_CB8x Genitalia VLM Verify",
-            45.0,
-            f"Verifying {len(p1['rcb'].get('candidates', []))} genitalia candidates",
-        )
-        gver = post_stage3_verify_genitalia_candidates(
-            movie_path=movie_path,
-            cache_db=db,
-            run_id=rid,
-            candidates=p1["rcb"].get("candidates", []),
-            vlm=vlm,
-            reader=reader,
-            out_json=qual_dir / "rcb8x-vlm-verified.json",
-        )
-        # Run VLM Prune BEFORE Zoom8B so Zoom8B never wastes minutes scanning around FP tracks!
-        _write_worker_progress(qual_dir, 2, "VLM Prune FP Tracks", 60.0, "Pruning false-positive tracks with Qwen3-VL-8B")
-        prune = post_stage3_vlm_prune(
-            movie_path=movie_path,
-            cache_db=db,
-            run_id=rid,
-            out_json=qual_dir / "vlm-vetoed-tracks.json",
-            min_veto_confidence=0.85,
-            vlm=vlm,
-            reader=reader,
-        )
-        _write_worker_progress(
-            qual_dir,
-            2,
-            "Zoom8B Occlusion Recovery",
-            80.0,
-            f"Pruned {prune['vetoed']}/{prune['checked']} tracks; running dark-zoom recovery",
-        )
-        trec = post_stage3_targeted_vlm_recovery(
-            movie_path=movie_path,
-            cache_db=db,
-            run_id=rid,
-            candidate_windows=cand_windows,
-            vlm=vlm,
-            reader=reader,
-            active_scene_stride_sec=1.0,
-            genitalia_window_stride_sec=0.0,
-            genitalia_global_stride_sec=0.0,
-            out_json=qual_dir / "vlm-targeted-recovery.json",
-        )
+    mp8, mmp8 = _resolve_post_stage3_vlm_paths(prefer_8b=True)
+    mp4, mmp4 = _resolve_post_stage3_vlm_paths(prefer_8b=False)
+    use_hybrid_4b = (mp4 != mp8) and mp4.is_file() and mmp4.is_file()
+
+    with _ReusedAvFrameReader(movie_path) as reader:
+        if use_hybrid_4b:
+            # Fast pass (Qwen3-VL-4B --parallel 6, 2.2x faster): Buttocks Verify + VLM Prune
+            _write_worker_progress(
+                qual_dir, 2, "Loading Qwen3-VL-4B (--parallel 6)", 5.0, "Starting fast 4B VLM for Buttocks Verify & Prune"
+            )
+            with LlamaServerVlmVerifier(
+                model_path=mp4,
+                mmproj_path=mmp4,
+                n_gpu_layers=99,
+                offload_mmproj=True,
+                ctx_size=1536,
+                parallel=6,
+            ) as vlm4:
+                _write_worker_progress(
+                    qual_dir,
+                    2,
+                    "Buttocks VLM Verify (4B)",
+                    15.0,
+                    f"Verifying {len(p1['bscan'].get('buttocks_hits', []))} buttocks candidates",
+                )
+                bver = post_stage3_verify_and_blur_buttocks(
+                    movie_path=movie_path,
+                    cache_db=db,
+                    run_id=rid,
+                    buttocks_hits=p1["bscan"].get("buttocks_hits", []),
+                    vlm=vlm4,
+                    reader=reader,
+                    out_json=qual_dir / "buttocks-vlm-verified.json",
+                )
+                _write_worker_progress(
+                    qual_dir, 2, "VLM Prune FP Tracks (4B)", 35.0, "Pruning false-positive tracks with Qwen3-VL-4B"
+                )
+                prune = post_stage3_vlm_prune(
+                    movie_path=movie_path,
+                    cache_db=db,
+                    run_id=rid,
+                    out_json=qual_dir / "vlm-vetoed-tracks.json",
+                    min_veto_confidence=0.85,
+                    vlm=vlm4,
+                    reader=reader,
+                )
+
+            # Precision pass (Qwen3-VL-8B --parallel 4): Buttocks Grounding + R_CB8x Genitalia + Zoom8B
+            _write_worker_progress(
+                qual_dir, 2, "Loading Qwen3-VL-8B (--parallel 4)", 50.0, "Starting 8B VLM for Grounding, R_CB8x & Zoom8B"
+            )
+            with LlamaServerVlmVerifier(
+                model_path=mp8,
+                mmproj_path=mmp8,
+                n_gpu_layers=99,
+                offload_mmproj=True,
+                ctx_size=1536,
+                parallel=4,
+            ) as vlm8:
+                confirmed_buttocks_ts = bver.get("confirmed_ts", [])
+                _write_worker_progress(
+                    qual_dir,
+                    2,
+                    "Buttocks VLM Grounding (8B)",
+                    55.0,
+                    f"Grounding {len(confirmed_buttocks_ts)} confirmed buttocks timestamps",
+                )
+                bgnd = post_stage3_buttocks_triggered_vlm_ground(
+                    movie_path=movie_path,
+                    cache_db=db,
+                    run_id=rid,
+                    buttocks_timestamps=confirmed_buttocks_ts,
+                    vlm=vlm8,
+                    reader=reader,
+                    out_json=qual_dir / "vlm-buttocks-grounding.json",
+                )
+                _write_worker_progress(
+                    qual_dir,
+                    2,
+                    "R_CB8x Genitalia VLM Verify (8B)",
+                    65.0,
+                    f"Verifying {len(p1['rcb'].get('candidates', []))} genitalia candidates",
+                )
+                gver = post_stage3_verify_genitalia_candidates(
+                    movie_path=movie_path,
+                    cache_db=db,
+                    run_id=rid,
+                    candidates=p1["rcb"].get("candidates", []),
+                    vlm=vlm8,
+                    reader=reader,
+                    out_json=qual_dir / "rcb8x-vlm-verified.json",
+                )
+                _write_worker_progress(
+                    qual_dir,
+                    2,
+                    "Zoom8B Occlusion Recovery (8B)",
+                    80.0,
+                    f"Pruned {prune['vetoed']}/{prune['checked']} tracks; running dark-zoom recovery",
+                )
+                trec = post_stage3_targeted_vlm_recovery(
+                    movie_path=movie_path,
+                    cache_db=db,
+                    run_id=rid,
+                    candidate_windows=cand_windows,
+                    vlm=vlm8,
+                    reader=reader,
+                    active_scene_stride_sec=1.0,
+                    genitalia_window_stride_sec=0.0,
+                    genitalia_global_stride_sec=0.0,
+                    out_json=qual_dir / "vlm-targeted-recovery.json",
+                )
+        else:
+            _write_worker_progress(qual_dir, 2, "Loading Qwen3-VL-8B (--parallel 4)", 5.0, "Starting llama-server for Phase 2 VLM")
+            with LlamaServerVlmVerifier(
+                model_path=mp8,
+                mmproj_path=mmp8,
+                n_gpu_layers=99,
+                offload_mmproj=True,
+                ctx_size=1536,
+                parallel=4,
+            ) as vlm:
+                _write_worker_progress(
+                    qual_dir,
+                    2,
+                    "Buttocks VLM Verify",
+                    15.0,
+                    f"Verifying {len(p1['bscan'].get('buttocks_hits', []))} buttocks candidates",
+                )
+                bver = post_stage3_verify_and_blur_buttocks(
+                    movie_path=movie_path,
+                    cache_db=db,
+                    run_id=rid,
+                    buttocks_hits=p1["bscan"].get("buttocks_hits", []),
+                    vlm=vlm,
+                    reader=reader,
+                    out_json=qual_dir / "buttocks-vlm-verified.json",
+                )
+                confirmed_buttocks_ts = bver.get("confirmed_ts", [])
+                _write_worker_progress(
+                    qual_dir,
+                    2,
+                    "Buttocks VLM Grounding",
+                    30.0,
+                    f"Grounding {len(confirmed_buttocks_ts)} confirmed buttocks timestamps",
+                )
+                bgnd = post_stage3_buttocks_triggered_vlm_ground(
+                    movie_path=movie_path,
+                    cache_db=db,
+                    run_id=rid,
+                    buttocks_timestamps=confirmed_buttocks_ts,
+                    vlm=vlm,
+                    reader=reader,
+                    out_json=qual_dir / "vlm-buttocks-grounding.json",
+                )
+                _write_worker_progress(
+                    qual_dir,
+                    2,
+                    "R_CB8x Genitalia VLM Verify",
+                    45.0,
+                    f"Verifying {len(p1['rcb'].get('candidates', []))} genitalia candidates",
+                )
+                gver = post_stage3_verify_genitalia_candidates(
+                    movie_path=movie_path,
+                    cache_db=db,
+                    run_id=rid,
+                    candidates=p1["rcb"].get("candidates", []),
+                    vlm=vlm,
+                    reader=reader,
+                    out_json=qual_dir / "rcb8x-vlm-verified.json",
+                )
+                _write_worker_progress(qual_dir, 2, "VLM Prune FP Tracks", 60.0, "Pruning false-positive tracks with Qwen3-VL-8B")
+                prune = post_stage3_vlm_prune(
+                    movie_path=movie_path,
+                    cache_db=db,
+                    run_id=rid,
+                    out_json=qual_dir / "vlm-vetoed-tracks.json",
+                    min_veto_confidence=0.85,
+                    vlm=vlm,
+                    reader=reader,
+                )
+                _write_worker_progress(
+                    qual_dir,
+                    2,
+                    "Zoom8B Occlusion Recovery",
+                    80.0,
+                    f"Pruned {prune['vetoed']}/{prune['checked']} tracks; running dark-zoom recovery",
+                )
+                trec = post_stage3_targeted_vlm_recovery(
+                    movie_path=movie_path,
+                    cache_db=db,
+                    run_id=rid,
+                    candidate_windows=cand_windows,
+                    vlm=vlm,
+                    reader=reader,
+                    active_scene_stride_sec=1.0,
+                    genitalia_window_stride_sec=0.0,
+                    genitalia_global_stride_sec=0.0,
+                    out_json=qual_dir / "vlm-targeted-recovery.json",
+                )
+    mp = mp8
     _write_worker_progress(qual_dir, 2, "Phase 2 Complete", 100.0, f"Zoom8B +{trec['frames_added']}f; syncing final masks")
 
     p2_sec = round(time.perf_counter() - t0, 2)

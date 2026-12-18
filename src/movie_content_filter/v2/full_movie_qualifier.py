@@ -118,7 +118,7 @@ ERAX_TRT_ENGINE_B16 = PROJECT_ROOT / "models" / "trt" / "erax_nsfw_yolo11m_fp16_
 YOLO26_TRT_ENGINE_B16 = PROJECT_ROOT / "models" / "trt" / "yolo26s-nsfw_v2_fp16_s640_b16.engine"
 ERAX_TRT_ENGINE = PROJECT_ROOT / "models" / "trt" / "erax_nsfw_yolo11m_fp16_s512_b32.engine"
 YOLO26_TRT_ENGINE = PROJECT_ROOT / "models" / "trt" / "yolo26s-nsfw_v2_fp16_s640_b32.engine"
-DEFAULT_WHISPER_MODEL = "large-v3"
+DEFAULT_WHISPER_MODEL = "large-v3-turbo"
 DEFAULT_WHISPER_BATCH_SIZE = 16
 DEFAULT_WHISPER_BEAM_SIZE = 5
 
