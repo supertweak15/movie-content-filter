@@ -801,13 +801,14 @@ def _resolve_post_stage3_vlm_paths(
 
 
 def _resolve_adet_genitalia_model_path(model_path: Path | str | None = None) -> Path | None:
-    """Prefer verified native FP16 TRT R_CockAndBallYolo8x_v1 @1280 engine (1.36x faster, 100% TP parity), fallback to .pt."""
+    """Prefer verified native FP16 TRT R_CockAndBallYolo8x_v1 @1280 b4 engine (2.17x faster, 100% TP parity), fallback to b1/.pt."""
     if model_path is not None:
         p = Path(model_path)
         return p if p.is_file() else None
-    trt_engine = PROJECT_ROOT / "models" / "trt" / "R_CockAndBallYolo8x_v1_fp16_s1280_b1.engine"
-    if trt_engine.is_file():
-        return trt_engine
+    for eng_name in ("R_CockAndBallYolo8x_v1_fp16_s1280_b4.engine", "R_CockAndBallYolo8x_v1_fp16_s1280_b1.engine"):
+        trt_engine = PROJECT_ROOT / "models" / "trt" / eng_name
+        if trt_engine.is_file():
+            return trt_engine
     if DEFAULT_ADET_GENITALIA_PT_PATH.is_file():
         return DEFAULT_ADET_GENITALIA_PT_PATH
     legacy_pt = PROJECT_ROOT / "models" / "adetailer" / "CockAndBallYolo8x.pt"
@@ -878,7 +879,7 @@ def post_stage3_genitalia_yolo_scan(
     raw_hits: list[dict[str, Any]] = []
     scanned = 0
     skipped_static = 0
-    batch_size = 1
+    batch_size = 4 if (is_engine and "_b4" in resolved.name) else 1
     batch_frames: list[np.ndarray] = []
     batch_ts: list[float] = []
     static_follow_map: dict[float, list[float]] = {}

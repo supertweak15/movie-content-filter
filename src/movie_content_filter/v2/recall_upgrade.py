@@ -144,7 +144,7 @@ def run_tiled_pass(
     verifier_640m: Any | None = None,
     batch_size: int = 32,
     stride: int = TILED_STRIDE,
-    nudenet_stride: int = 8,
+    nudenet_stride: int = 12,
     enable_dark_raw_multiscale: bool = True,
     dark_raw_luma_max: float = DARK_RAW_TILE_LUMA_MAX,
     dark_raw_zoom_luma_max: float = DARK_RAW_ZOOM_LUMA_MAX,
@@ -166,9 +166,27 @@ def run_tiled_pass(
             luma_cache[fi] = val
         return val
 
+    # Filter static duplicate frames on the main tiled pass (diff < 1.8) with hit carry-forward,
+    # and skip CPU enhance_dark_bgr on bright daylight frames (luma >= 95.0).
+    eval_idxs: list[int] = []
+    tiled_static_follow: dict[int, list[int]] = {}
+    prev_t_thumb: np.ndarray | None = None
+    prev_t_fi: int = -999
+    for fi in idxs:
+        th = cv2.resize(cv2.cvtColor(frames[fi], cv2.COLOR_BGR2GRAY), (64, 36), interpolation=cv2.INTER_AREA).astype(np.float32)
+        if prev_t_thumb is not None and (fi - prev_t_fi) <= (stride * 2) and float(np.mean(np.abs(th - prev_t_thumb))) < 1.8:
+            tiled_static_follow.setdefault(prev_t_fi, []).append(fi)
+        else:
+            prev_t_thumb = th
+            prev_t_fi = fi
+            eval_idxs.append(fi)
+
     # Overlap CPU enhance_dark_bgr (8 threads) asynchronously with GPU ff_640m + dark_raw_multiscale!
+    def _maybe_enhance(fi: int) -> np.ndarray:
+        return frames[fi] if _frame_luma(fi) >= 95.0 else enhance_dark_bgr(frames[fi])
+
     enh_pool = ThreadPoolExecutor(max_workers=8)
-    enh_futs = [enh_pool.submit(enhance_dark_bgr, frames[i]) for i in idxs]
+    enh_futs = [enh_pool.submit(_maybe_enhance, i) for i in eval_idxs]
 
     crops: list[np.ndarray] = []
     meta: list[tuple[int, int, int]] = []
@@ -396,11 +414,11 @@ def run_tiled_pass(
         enh_frames = [fut.result() for fut in enh_futs]
     finally:
         enh_pool.shutdown(wait=True)
-    enh_by_fi = dict(zip(idxs, enh_frames))
+    enh_by_fi = dict(zip(eval_idxs, enh_frames))
 
-    # 3x2 tiles at stride=8 (3 FPS) for 640m on dark frames — reuse already-enhanced frames (zero duplicate CLAHE!)
+    # 3x2 tiles at stride=12 (2 FPS) for 640m on dark frames — reuse already-enhanced frames (zero duplicate CLAHE!)
     idxs_640m = set(range(0, len(frames), max(1, int(nudenet_stride))))
-    for fi, efr in zip(idxs, enh_frames):
+    for fi, efr in zip(eval_idxs, enh_frames):
         is_dark_640m = (
             verifier_640m is not None
             and fi in idxs_640m
@@ -480,6 +498,7 @@ def run_tiled_pass(
                     sc = str(erax_names[int(ci)]).lower()
                     if sc not in _ERAX_NORM:
                         continue
+                    fbox_e = [int(round(bx[0] + x1)), int(round(bx[1] + y1)), int(round(bx[2] + x1)), int(round(bx[3] + y1))]
                     enhanced_per_frame.setdefault(fi, []).append(
                         VariantDetection(
                             frame_number=fi,
@@ -488,11 +507,25 @@ def run_tiled_pass(
                             source_class=sc,
                             normalized_class=_ERAX_NORM[sc],
                             confidence=float(cf),
-                            box=[int(round(bx[0] + x1)), int(round(bx[1] + y1)), int(round(bx[2] + x1)), int(round(bx[3] + y1))],
+                            box=fbox_e,
                             variant="tiled_enh",
                             spatial_candidate=True,
                         )
                     )
+                    for dup_fi in tiled_static_follow.get(fi, ()):
+                        enhanced_per_frame.setdefault(dup_fi, []).append(
+                            VariantDetection(
+                                frame_number=dup_fi,
+                                clip_seconds=dup_fi / fps,
+                                movie_seconds=frame_pts_ms[dup_fi] / 1000.0,
+                                source_class=sc,
+                                normalized_class=_ERAX_NORM[sc],
+                                confidence=float(cf),
+                                box=list(fbox_e),
+                                variant="tiled_enh",
+                                spatial_candidate=True,
+                            )
+                        )
             if yr.boxes is None:
                 continue
             for bx, cf, ci in zip(yr.boxes.xyxy.cpu().tolist(), yr.boxes.conf.cpu().tolist(), yr.boxes.cls.cpu().tolist()):

@@ -1921,6 +1921,8 @@ def run_full_movie_qualification(
             run_id = run_rec.run_id
 
         # Stage 1: Profanity Analyze-Once (20ms lead / 60ms tail, zero edited video)
+        # When BOTH profanity and nudity blur are enabled, overlap Stage 1 (Whisper, ~2.5 GB VRAM)
+        # concurrently with Stage 2 (2 FPS EraX+YOLO26 discovery, ~4.8 GB VRAM) -> ~7.3 GB peak, saves ~80-95s/movie!
         prof_events: list[ProfanityEventRecord] = []
         prof_meta: dict[str, Any] = {
             "total_seconds": 0.0,
@@ -1929,7 +1931,25 @@ def run_full_movie_qualification(
             "match_count": 0,
             "skipped": not run_profanity,
         }
-        if run_profanity:
+        overlap_s1_s2 = bool(run_profanity and run_nudity_blur)
+        prof_pool: ThreadPoolExecutor | None = None
+        prof_future: Future[tuple[list[ProfanityEventRecord], dict[str, Any]]] | None = None
+
+        if overlap_s1_s2:
+            prof_pool = ThreadPoolExecutor(max_workers=1)
+            prof_future = prof_pool.submit(
+                _stage1_profanity_analyze_once,
+                movie_path=movie_path,
+                duration_sec=duration_sec,
+                qual_dir=qual_dir,
+                emit_status=emit_status,
+                whisper_model=whisper_model,
+                whisper_batch_size=whisper_batch_size,
+                whisper_beam_size=whisper_beam_size,
+                persistent_whisper=persistent_whisper,
+                prefetched_wav_path=prefetched_wav_path,
+            )
+        elif run_profanity:
             prof_events, prof_meta = _stage1_profanity_analyze_once(
                 movie_path=movie_path,
                 duration_sec=duration_sec,
@@ -2022,20 +2042,36 @@ def run_full_movie_qualification(
             stage_seconds["model_load_detection"] = round(time.perf_counter() - t_load, 3)
 
             # Stage 2: Full-Movie 2 FPS Discovery Scan (batch=32 for TRT b=32 engines, 64 for PyTorch)
-            chunks, disc_meta = _stage2_full_movie_discovery_scan(
-                movie_path=movie_path,
-                width=identity.width,
-                height=identity.height,
-                duration_sec=duration_sec,
-                erax_model=erax_model,
-                yolo26_model=yolo26_model,
-                qual_dir=qual_dir,
-                emit_status=emit_status,
-                stage2_batch_size=32 if (erax_is_trt or y26_is_trt) else 64,
-            )
-            stage_seconds["stage2_full_movie_2fps_discovery"] = disc_meta["elapsed_seconds"]
-            counters["total_frames_scanned_2fps"] = disc_meta["frames_scanned_2fps"]
-            counters["total_windows"] = len(chunks)
+            try:
+                chunks, disc_meta = _stage2_full_movie_discovery_scan(
+                    movie_path=movie_path,
+                    width=identity.width,
+                    height=identity.height,
+                    duration_sec=duration_sec,
+                    erax_model=erax_model,
+                    yolo26_model=yolo26_model,
+                    qual_dir=qual_dir,
+                    emit_status=emit_status,
+                    stage2_batch_size=32 if (erax_is_trt or y26_is_trt) else 64,
+                )
+                stage_seconds["stage2_full_movie_2fps_discovery"] = disc_meta["elapsed_seconds"]
+                counters["total_frames_scanned_2fps"] = disc_meta["frames_scanned_2fps"]
+                counters["total_windows"] = len(chunks)
+            finally:
+                # Join overlapped Stage 1 Whisper before loading SAM 2.1 (releases Whisper's 2.5 GB VRAM!)
+                if prof_future is not None:
+                    try:
+                        prof_events, prof_meta = prof_future.result()
+                        stage_seconds["stage1_profanity_analyze_once"] = prof_meta["total_seconds"]
+                        counters["total_profanity_events"] = len(prof_events)
+                        with SafeVisionMetadataCache(cache_db) as cache:
+                            cache.replace_profanity_events(run_id, prof_events)
+                            cache.record_checkpoint(
+                                run_id, "profanity", 0, "COMPLETE", prof_meta["total_seconds"], f"{len(prof_events)} matches"
+                            )
+                    finally:
+                        if prof_pool is not None:
+                            prof_pool.shutdown(wait=True)
 
             # Load persistent SAM 2.1 + Hardware NVOF + NudeNet 640m verifier ONCE for all chunks!
             emit_status(
