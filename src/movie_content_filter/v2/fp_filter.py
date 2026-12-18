@@ -949,7 +949,16 @@ def filter_window_detections(
                     male_breast_vetoed = True
                     break
                 # Same shirtless male torso (e.g. far pec adjacent to near pec flagged as MALE_BREAST_EXPOSED)
-                if dist <= config.same_torso_male_pec_dist_px and vconf >= 0.45:
+                # Guard: never let a weaker adjacent MALE_BREAST_EXPOSED hard-kill a strong (>=0.70) female breast
+                # when FACE_FEMALE is on the same frame (e.g. couple intimacy BI 00:36:41); let Qwen3-VL decide!
+                has_female_face_l1 = any(
+                    c == "FACE_FEMALE" and s >= config.female_face_min_conf for c, s, _ in ctx
+                )
+                if (
+                    dist <= config.same_torso_male_pec_dist_px
+                    and vconf >= 0.45
+                    and not (norm_cls == "NIPPLE_EXPOSED" and conf >= 0.70 and conf >= vconf + 0.15 and has_female_face_l1)
+                ):
                     male_breast_vetoed = True
                     break
         if male_breast_vetoed:

@@ -877,9 +877,10 @@ def _create_sam_keyframes_grouped(
                 if mask is None:
                     expanded = clamp_box([box[0] - 12, box[1] - 12, box[2] + 12, box[3] + 12], width, height)
                     mask = box_mask(height, width, expanded)
-            # v2.9: Union SAM mask with a generously padded detection box on breasts/genitalia so
-            # occluding bars, scarves, or shadows (e.g. iron bedpost at 00:03:24) can never split
-            # the SAM mask and leave a nipple or genitalia partially uncovered.
+            # v2.9: Clamp SAM 2.1 mask to a bounded envelope around box (±65%) so SAM can never
+            # leak across kissing faces or background walls (e.g. BI 00:36:57), then union with a
+            # generously padded detection box (+25% nipple / +18% gen/buttocks) so occluding bars
+            # or shadows (e.g. 00:03:24) never leave a nipple or genitalia partially uncovered.
             if det.class_name in {
                 "NIPPLE_EXPOSED",
                 "FEMALE_GENITALIA_EXPOSED",
@@ -887,6 +888,8 @@ def _create_sam_keyframes_grouped(
                 "ANUS_EXPOSED",
                 "BUTTOCKS_EXPOSED",
             }:
+                max_env = clamp_box(expand_box_fraction(box, 0.65, width, height), width, height)
+                mask = mask & box_mask(height, width, max_env)
                 pad_frac = 0.25 if det.class_name == "NIPPLE_EXPOSED" else 0.18
                 padded_box = clamp_box(expand_box_fraction(box, pad_frac, width, height), width, height)
                 mask = mask | box_mask(height, width, padded_box)

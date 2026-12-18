@@ -1690,14 +1690,14 @@ def post_stage3_targeted_vlm_recovery(
             grp.append(dt)
         else:
             if len(grp) >= 3:
-                active_intervals.append((max(0.0, grp[0] - 3.0), min(duration_sec - 0.1, grp[-1] + 3.0)))
+                active_intervals.append((max(0.0, grp[0] - 10.0), min(duration_sec - 0.1, grp[-1] + 10.0)))
             grp = [dt]
     if len(grp) >= 3:
-        active_intervals.append((max(0.0, grp[0] - 3.0), min(duration_sec - 0.1, grp[-1] + 3.0)))
+        active_intervals.append((max(0.0, grp[0] - 10.0), min(duration_sec - 0.1, grp[-1] + 10.0)))
 
     hits: list[dict[str, Any]] = []
 
-    # Pass R1: Active-scene occlusion/bar breast recovery (zoomed + dark-enhanced Qwen3-VL-8B!)
+    # Pass R1: Active-scene breast/occlusion recovery (dark-enhanced full-frame + dark center-torso zoom Qwen3-VL-8B!)
     from concurrent.futures import ThreadPoolExecutor
     from .clip_verifier import enhance_dark_bgr
 
@@ -1708,7 +1708,26 @@ def post_stage3_targeted_vlm_recovery(
             active_ts_set.add(round(t, 2))
             t += active_scene_stride_sec
 
+    # Track already-masked timestamps so the secondary dark-zoom crop only runs on unmasked frames (top speed!)
+    masked_ts_list = [
+        float(r[0])
+        for r in con.execute("SELECT timestamp_sec FROM frame_masks WHERE run_id=? ORDER BY timestamp_sec ASC", (run_id,)).fetchall()
+    ]
+    import bisect
+
+    def _has_mask_near(t_val: float, tol: float = 0.35) -> bool:
+        if not masked_ts_list:
+            return False
+        idx = bisect.bisect_left(masked_ts_list, t_val)
+        if idx < len(masked_ts_list) and abs(masked_ts_list[idx] - t_val) <= tol:
+            return True
+        if idx > 0 and abs(masked_ts_list[idx - 1] - t_val) <= tol:
+            return True
+        return False
+
     # Prefetch on main thread (PyAV reader is single-threaded) and skip static duplicate frames (diff < 2.0)
+    # Full-frame dark-enhanced catches left/bottom-edge breasts (e.g. 00:36:41, 00:36:51, 00:37:24);
+    # dark center-torso zoom (luma < 55, unmasked frames only) additionally catches barred breasts (e.g. 00:03:47).
     work_items: list[tuple[float, np.ndarray, int, int]] = []
     skipped_static = 0
     prev_thumb: np.ndarray | None = None
@@ -1719,12 +1738,10 @@ def post_stage3_targeted_vlm_recovery(
         fr = reader.grab(ts)
         if fr is None:
             continue
+        raw_luma = float(np.mean(fr[::8, ::8]))
         enh = enhance_dark_bgr(fr)
         fh, fw = enh.shape[:2]
-        cy1, cy2 = int(fh * 0.42), int(fh * 0.94)
-        cx1, cx2 = int(fw * 0.32), int(fw * 0.80)
-        crop = enh[cy1:cy2, cx1:cx2]
-        thumb = cv2.resize(cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY), (64, 64), interpolation=cv2.INTER_AREA).astype(np.float32)
+        thumb = cv2.resize(cv2.cvtColor(enh, cv2.COLOR_BGR2GRAY), (64, 36), interpolation=cv2.INTER_AREA).astype(np.float32)
         if prev_thumb is not None and (ts - prev_ts) <= 2.0 and float(np.mean(np.abs(thumb - prev_thumb))) < 2.0:
             skipped_static += 1
             if last_eval_ts is not None:
@@ -1733,7 +1750,13 @@ def post_stage3_targeted_vlm_recovery(
         prev_thumb = thumb
         prev_ts = ts
         last_eval_ts = ts
-        work_items.append((ts, crop, cx1, cy1))
+        # Full-frame dark-enhanced scan (zero blind spots on left/right/bottom edges!)
+        work_items.append((ts, enh, 0, 0))
+        if raw_luma < 55.0 and not _has_mask_near(ts):
+            # Dark occluded unmasked scenes (e.g. iron bars at 00:03:47) also get zoomed center-torso crop
+            cy1, cy2 = int(fh * 0.42), int(fh * 0.94)
+            cx1, cx2 = int(fw * 0.32), int(fw * 0.80)
+            work_items.append((ts, enh[cy1:cy2, cx1:cx2], cx1, cy1))
 
     active_scanned = len(work_items)
     n_workers = max(1, min(getattr(vlm, "parallel", 1), 4))
