@@ -817,6 +817,69 @@ def _resolve_adet_genitalia_model_path(model_path: Path | str | None = None) -> 
     return None
 
 
+def _iter_nvdec_sampled_frames(
+    movie_path: Path,
+    *,
+    stride_sec: float,
+    vid_w: int,
+    vid_h: int,
+    max_sec: float,
+    ts_filter: Any | None = None,
+):
+    """Yield ``(timestamp_sec, bgr_frame)`` at exact ``stride_sec`` ticks via threaded sequential OpenCV decode.
+
+    Uses exact ``fi % step == 0`` frame alignment (matching 00:06:03.0 / 01:13:06.0 without ffmpeg fps=2.0
+    half-period phase shift) while overlapping CPU decode in a background thread with GPU TRT inference,
+    and skipping ``cap.retrieve()`` whenever ``ts_filter(ts)`` is False.
+    """
+    import queue
+    import threading
+
+    frame_q: queue.Queue[tuple[float, np.ndarray] | None] = queue.Queue(maxsize=16)
+    stop_ev = threading.Event()
+
+    def _reader() -> None:
+        cap = cv2.VideoCapture(str(movie_path))
+        try:
+            fps = float(cap.get(cv2.CAP_PROP_FPS) or 23.976)
+            if fps <= 1.0 or fps > 120.0:
+                fps = 23.976
+            step = max(1, int(round(fps * float(stride_sec))))
+            fi = 0
+            while not stop_ev.is_set():
+                if not cap.grab():
+                    break
+                if fi % step == 0:
+                    ts = round(fi / fps, 2)
+                    if ts > max_sec + 0.05:
+                        break
+                    if ts_filter is None or ts_filter(ts):
+                        ok, fr = cap.retrieve()
+                        if ok and fr is not None:
+                            frame_q.put((ts, fr))
+                fi += 1
+        finally:
+            cap.release()
+            frame_q.put(None)
+
+    rd_t = threading.Thread(target=_reader, daemon=True)
+    rd_t.start()
+    try:
+        while True:
+            item = frame_q.get()
+            if item is None:
+                break
+            yield item
+    finally:
+        stop_ev.set()
+        while not frame_q.empty():
+            try:
+                frame_q.get_nowait()
+            except Exception:
+                break
+        rd_t.join(timeout=3.0)
+
+
 def post_stage3_genitalia_yolo_scan(
     *,
     movie_path: Path,
@@ -845,7 +908,7 @@ def post_stage3_genitalia_yolo_scan(
 
     con = sqlite3.connect(str(cache_db), timeout=30)
     movie_row = con.execute(
-        "SELECT m.duration_seconds FROM movies m JOIN analysis_runs r "
+        "SELECT m.duration_seconds, m.width, m.height FROM movies m JOIN analysis_runs r "
         "ON m.source_fingerprint = r.source_fingerprint WHERE r.run_id=?",
         (run_id,),
     ).fetchone()
@@ -853,6 +916,7 @@ def post_stage3_genitalia_yolo_scan(
         con.close()
         return {"model": resolved.name, "scanned": 0, "raw_hits": 0, "candidates": [], "elapsed_sec": 0.0}
     duration_sec = float(movie_row[0])
+    vid_w, vid_h = int(movie_row[1]), int(movie_row[2])
     existing_ts = [
         float(r[0])
         for r in con.execute(
@@ -907,41 +971,32 @@ def post_stage3_genitalia_yolo_scan(
         batch_frames.clear()
         batch_ts.clear()
 
-    cap = cv2.VideoCapture(str(movie_path))
     try:
-        fps = float(cap.get(cv2.CAP_PROP_FPS) or 23.976)
-        if fps <= 1.0 or fps > 120.0:
-            fps = 23.976
-        step = max(1, int(round(fps * float(stride_sec))))
         prev_thumb: np.ndarray | None = None
         prev_eval_ts: float = -999.0
-        fi = 0
-        while True:
-            if not cap.grab():
-                break
-            if fi % step == 0:
-                t = fi / fps
-                if t >= duration_sec - 0.05:
-                    break
-                if not _is_masked(t):
-                    ok, fr = cap.retrieve()
-                    if ok and fr is not None:
-                        thumb = cv2.resize(cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY), (64, 36), interpolation=cv2.INTER_AREA).astype(np.float32)
-                        if prev_thumb is not None and (t - prev_eval_ts) <= 2.0 and float(np.mean(np.abs(thumb - prev_thumb))) < 2.0:
-                            skipped_static += 1
-                            static_follow_map.setdefault(round(prev_eval_ts, 2), []).append(round(t, 2))
-                        else:
-                            prev_thumb = thumb
-                            prev_eval_ts = t
-                            scanned += 1
-                            batch_frames.append(fr)
-                            batch_ts.append(t)
-                            if len(batch_frames) >= batch_size:
-                                _flush_batch()
-            fi += 1
+        for t, fr in _iter_nvdec_sampled_frames(
+            movie_path,
+            stride_sec=float(stride_sec),
+            vid_w=vid_w,
+            vid_h=vid_h,
+            max_sec=duration_sec - 0.05,
+            ts_filter=lambda ts_v: not _is_masked(ts_v),
+        ):
+            if True:
+                thumb = cv2.resize(cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY), (64, 36), interpolation=cv2.INTER_AREA).astype(np.float32)
+                if prev_thumb is not None and (t - prev_eval_ts) <= 2.0 and float(np.mean(np.abs(thumb - prev_thumb))) < 2.0:
+                    skipped_static += 1
+                    static_follow_map.setdefault(round(prev_eval_ts, 2), []).append(round(t, 2))
+                else:
+                    prev_thumb = thumb
+                    prev_eval_ts = t
+                    scanned += 1
+                    batch_frames.append(fr)
+                    batch_ts.append(t)
+                    if len(batch_frames) >= batch_size:
+                        _flush_batch()
         _flush_batch()
     finally:
-        cap.release()
         del model
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -1345,13 +1400,8 @@ def post_stage3_buttocks_trt_scan(
     ox = (640 - nw) // 2
     oy = (640 - nh) // 2
     scanned = 0
-    cap = cv2.VideoCapture(str(movie_path))
     try:
-        fps = float(cap.get(cv2.CAP_PROP_FPS) or 23.976)
-        if fps <= 1.0 or fps > 120.0:
-            fps = 23.976
-        step = max(1, int(round(fps * float(stride_sec))))
-        # NudeNet 640m class index 2 == BUTTOCKS_EXPOSED (full letterbox + left/right square tiles, sequential decode + b30!)
+        # NudeNet 640m class index 2 == BUTTOCKS_EXPOSED (full letterbox + left/right square tiles, NVDEC + b30!)
         b_canvases: list[np.ndarray] = []
         # Each meta entry: (ts, offset_x_src, offset_y_src, scale_to_640, pad_ox_640, pad_oy_640)
         b_meta: list[tuple[float, float, float, float, float, float]] = []
@@ -1384,45 +1434,44 @@ def post_stage3_buttocks_trt_scan(
             b_canvases.clear()
             b_meta.clear()
 
-        w_idx = 0
-        fi = 0
+        w_idx = [0]
         max_end = merged_w[-1][1]
         b_prev_thumb: np.ndarray | None = None
         b_prev_ts: float = -999.0
-        while True:
-            if not cap.grab():
-                break
-            if fi % step == 0:
-                ts = round(fi / fps, 2)
-                if ts > max_end + 0.05:
-                    break
-                while w_idx < len(merged_w) and ts > merged_w[w_idx][1] + 0.05:
-                    w_idx += 1
-                if w_idx < len(merged_w) and merged_w[w_idx][0] - 0.05 <= ts <= merged_w[w_idx][1] + 0.05:
-                    ok, fr = cap.retrieve()
-                    if ok and fr is not None:
-                        thumb = cv2.resize(cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY), (64, 36), interpolation=cv2.INTER_AREA).astype(np.float32)
-                        if b_prev_thumb is not None and (ts - b_prev_ts) <= 1.5 and float(np.mean(np.abs(thumb - b_prev_thumb))) < 2.0:
-                            fi += 1
-                            continue
-                        b_prev_thumb = thumb
-                        b_prev_ts = ts
-                        scanned += 1
-                        canvas = np.zeros((640, 640, 3), dtype=np.uint8)
-                        canvas[oy : oy + nh, ox : ox + nw] = cv2.resize(fr, (nw, nh), interpolation=cv2.INTER_AREA)
-                        b_canvases.append(canvas)
-                        b_meta.append((ts, 0.0, 0.0, scale, float(ox), float(oy)))
-                        if use_tiles:
-                            b_canvases.append(cv2.resize(fr[:, :vid_h], (640, 640), interpolation=cv2.INTER_AREA))
-                            b_meta.append((ts, 0.0, 0.0, tile_scale, 0.0, 0.0))
-                            b_canvases.append(cv2.resize(fr[:, vid_w - vid_h :], (640, 640), interpolation=cv2.INTER_AREA))
-                            b_meta.append((ts, float(vid_w - vid_h), 0.0, tile_scale, 0.0, 0.0))
-                        if len(b_canvases) >= 30:
-                            _flush_b32()
-            fi += 1
+
+        def _in_merged_window(ts_v: float) -> bool:
+            while w_idx[0] < len(merged_w) and ts_v > merged_w[w_idx[0]][1] + 0.05:
+                w_idx[0] += 1
+            return w_idx[0] < len(merged_w) and merged_w[w_idx[0]][0] - 0.05 <= ts_v <= merged_w[w_idx[0]][1] + 0.05
+
+        for ts, fr in _iter_nvdec_sampled_frames(
+            movie_path,
+            stride_sec=float(stride_sec),
+            vid_w=vid_w,
+            vid_h=vid_h,
+            max_sec=max_end,
+            ts_filter=_in_merged_window,
+        ):
+            if True:
+                thumb = cv2.resize(cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY), (64, 36), interpolation=cv2.INTER_AREA).astype(np.float32)
+                if b_prev_thumb is not None and (ts - b_prev_ts) <= 1.5 and float(np.mean(np.abs(thumb - b_prev_thumb))) < 2.0:
+                    continue
+                b_prev_thumb = thumb
+                b_prev_ts = ts
+                scanned += 1
+                canvas = np.zeros((640, 640, 3), dtype=np.uint8)
+                canvas[oy : oy + nh, ox : ox + nw] = cv2.resize(fr, (nw, nh), interpolation=cv2.INTER_AREA)
+                b_canvases.append(canvas)
+                b_meta.append((ts, 0.0, 0.0, scale, float(ox), float(oy)))
+                if use_tiles:
+                    b_canvases.append(cv2.resize(fr[:, :vid_h], (640, 640), interpolation=cv2.INTER_AREA))
+                    b_meta.append((ts, 0.0, 0.0, tile_scale, 0.0, 0.0))
+                    b_canvases.append(cv2.resize(fr[:, vid_w - vid_h :], (640, 640), interpolation=cv2.INTER_AREA))
+                    b_meta.append((ts, float(vid_w - vid_h), 0.0, tile_scale, 0.0, 0.0))
+                if len(b_canvases) >= 30:
+                    _flush_b32()
         _flush_b32()
     finally:
-        cap.release()
         del model
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -1676,11 +1725,12 @@ def post_stage3_targeted_vlm_recovery(
         mask_w = max(32, (round(vid_w * 0.20) // 16) * 16)
         mask_h = max(32, (round(vid_h * 0.20) // 16) * 16)
 
-    # Active confirmed nudity intervals from existing detections (>=3 dets in a 2.5s group)
+    # Active confirmed nudity intervals from SURVIVING post-prune frame_masks (>=5 frames in a 2.5s group).
+    # Reading frame_masks (not nudity_detections) guarantees Zoom8B skips all tracks already pruned by VLM Prune!
     det_ts = [
         float(r[0])
         for r in con.execute(
-            "SELECT timestamp_sec FROM nudity_detections WHERE run_id=? ORDER BY timestamp_sec ASC", (run_id,)
+            "SELECT timestamp_sec FROM frame_masks WHERE run_id=? ORDER BY timestamp_sec ASC", (run_id,)
         ).fetchall()
     ]
     active_intervals: list[tuple[float, float]] = []
@@ -1703,7 +1753,7 @@ def post_stage3_targeted_vlm_recovery(
 
     active_ts_set: set[float] = set()
     for a0, a1 in active_intervals:
-        t = round(a0, 1)
+        t = float(int(a0))
         while t <= a1:
             active_ts_set.add(round(t, 2))
             t += active_scene_stride_sec
@@ -1735,6 +1785,9 @@ def post_stage3_targeted_vlm_recovery(
     static_follow_map: dict[float, list[float]] = {}
     last_eval_ts: float | None = None
     for ts in sorted(active_ts_set):
+        # Skip already-masked frames so Zoom8B focuses strictly on recovering unmasked occlusions/edge frames!
+        if _has_mask_near(ts, tol=0.35):
+            continue
         fr = reader.grab(ts)
         if fr is None:
             continue
@@ -1752,7 +1805,7 @@ def post_stage3_targeted_vlm_recovery(
         last_eval_ts = ts
         # Full-frame dark-enhanced scan (zero blind spots on left/right/bottom edges!)
         work_items.append((ts, enh, 0, 0))
-        if raw_luma < 55.0 and not _has_mask_near(ts):
+        if raw_luma < 55.0:
             # Dark occluded unmasked scenes (e.g. iron bars at 00:03:47) also get zoomed center-torso crop
             cy1, cy2 = int(fh * 0.42), int(fh * 0.94)
             cx1, cx2 = int(fw * 0.32), int(fw * 0.80)

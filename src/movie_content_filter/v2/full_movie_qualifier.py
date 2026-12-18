@@ -114,6 +114,8 @@ PROFANITY_PYTHON = (
     else (_LEGACY_PROFANITY_PY if _LEGACY_PROFANITY_PY.is_file() else Path(sys.executable))
 )
 PROFANITY_WORKER = PROJECT_ROOT / "src" / "movie_content_filter" / "v2" / "profanity_analyze_worker.py"
+ERAX_TRT_ENGINE_B16 = PROJECT_ROOT / "models" / "trt" / "erax_nsfw_yolo11m_fp16_s512_b16.engine"
+YOLO26_TRT_ENGINE_B16 = PROJECT_ROOT / "models" / "trt" / "yolo26s-nsfw_v2_fp16_s640_b16.engine"
 ERAX_TRT_ENGINE = PROJECT_ROOT / "models" / "trt" / "erax_nsfw_yolo11m_fp16_s512_b32.engine"
 YOLO26_TRT_ENGINE = PROJECT_ROOT / "models" / "trt" / "yolo26s-nsfw_v2_fp16_s640_b32.engine"
 DEFAULT_WHISPER_MODEL = "large-v3"
@@ -121,26 +123,36 @@ DEFAULT_WHISPER_BATCH_SIZE = 16
 DEFAULT_WHISPER_BEAM_SIZE = 5
 
 
-def _load_yolo_detector(pt_path: Path, trt_path: Path, *, imgsz: int) -> tuple[YOLO, bool]:
-    """Load compiled FP16 TensorRT engine (b=32) when available, with automatic PyTorch .pt fallback."""
+def _load_yolo_detector(pt_path: Path, trt_path: Path, *, imgsz: int, prefer_b16_path: Path | None = None) -> tuple[YOLO, int]:
+    """Load compiled FP16 TensorRT engine (preferring b=16 to prevent 12 GB VRAM paging) with PyTorch fallback.
+
+    Returns ``(model, max_batch_size)`` where ``max_batch_size`` is 16/32 for TRT or 0 for PyTorch.
+    """
     disable_trt = os.environ.get("SAFEVISION_DISABLE_TRT", "").strip().lower() in ("1", "true", "yes")
-    if not disable_trt and trt_path.is_file() and torch.cuda.is_available():
-        try:
-            model = YOLO(str(trt_path), task="detect")
-            # Warm up predictor once so model.names never triggers a duplicate AutoBackend load
-            model.predict(
-                source=[np.zeros((64, 64, 3), dtype=np.uint8)],
-                imgsz=imgsz,
-                conf=0.5,
-                device=0,
-                verbose=False,
-                save=False,
-                **_fp16_predict_kwargs(),
-            )
-            return model, True
-        except Exception as exc:
-            print(f"[SafeVision][TRT] Falling back to PyTorch {pt_path.name} ({exc})", file=sys.stderr, flush=True)
-    return YOLO(str(pt_path)), False
+    candidates: list[tuple[Path, int]] = []
+    if prefer_b16_path is not None:
+        candidates.append((prefer_b16_path, 16))
+    candidates.append((trt_path, 32))
+    if not disable_trt and torch.cuda.is_available():
+        for eng_path, max_b in candidates:
+            if not eng_path.is_file():
+                continue
+            try:
+                model = YOLO(str(eng_path), task="detect")
+                # Warm up predictor once so model.names never triggers a duplicate AutoBackend load
+                model.predict(
+                    source=[np.zeros((64, 64, 3), dtype=np.uint8)],
+                    imgsz=imgsz,
+                    conf=0.5,
+                    device=0,
+                    verbose=False,
+                    save=False,
+                    **_fp16_predict_kwargs(),
+                )
+                return model, max_b
+            except Exception as exc:
+                print(f"[SafeVision][TRT] Engine {eng_path.name} failed ({exc}); trying fallback", file=sys.stderr, flush=True)
+    return YOLO(str(pt_path)), 0
 
 
 class PersistentWhisperClient:
@@ -596,7 +608,8 @@ def _stage2_full_movie_discovery_scan(
     erax_names = erax_model.names
     y26_names = yolo26_model.names
     frames_scanned = 0
-    triggered_times: list[float] = []
+    strong_times: list[float] = []
+    weak_times: list[float] = []
     male_vetoed_discovery_hits = 0
 
     def _eval_batch(batch_imgs: list[np.ndarray], batch_idx: list[int]) -> None:
@@ -632,7 +645,7 @@ def _stage2_full_movie_discovery_scan(
                     return True
                 return False
 
-            hit = False
+            hit_strength = 0  # 0=none, 1=weak (needs 2+ hits in 2.5s), 2=strong (1 hit opens window)
             # Recall-safe EraX trigger
             if er.boxes is not None:
                 for bx, cf, ci in zip(er.boxes.xyxy.cpu().tolist(), er.boxes.conf.cpu().tolist(), er.boxes.cls.cpu().tolist()):
@@ -642,13 +655,15 @@ def _stage2_full_movie_discovery_scan(
                         if _is_obvious_male_chest(box_f, sc == "nipple"):
                             male_vetoed_discovery_hits += 1
                         else:
-                            hit = True
-                            break
+                            hit_strength = max(hit_strength, 2 if float(cf) >= 0.28 else 1)
+                            if hit_strength == 2:
+                                break
                     elif sc == "make_love" and float(cf) >= 0.25:
-                        hit = True
-                        break
+                        hit_strength = max(hit_strength, 2 if float(cf) >= 0.45 else 1)
+                        if hit_strength == 2:
+                            break
             # Recall-safe YOLO26 exposed trigger
-            if not hit:
+            if hit_strength < 2:
                 for cn, cf, box_f in y_all:
                     if cn in YOLO26_EXPOSED_CLASS_MAP:
                         min_c = 0.25 if cn == "FEMALE_BREAST_EXPOSED" else 0.28
@@ -656,10 +671,13 @@ def _stage2_full_movie_discovery_scan(
                             if _is_obvious_male_chest(box_f, cn == "FEMALE_BREAST_EXPOSED"):
                                 male_vetoed_discovery_hits += 1
                             else:
-                                hit = True
-                                break
-            if hit:
-                triggered_times.append(ts)
+                                hit_strength = max(hit_strength, 2 if cf >= 0.30 else 1)
+                                if hit_strength == 2:
+                                    break
+            if hit_strength == 2:
+                strong_times.append(ts)
+            elif hit_strength == 1:
+                weak_times.append(ts)
 
     last_frame_t = [time.perf_counter()]
     stalled = [False]
@@ -722,7 +740,7 @@ def _stage2_full_movie_discovery_scan(
                     overall_pct=pct,
                     completed_movie_sec=comp_sec,
                     eta_confidence="MEDIUM",
-                    latest_action=f"Scanned {frames_scanned:,}/{expected_frames:,} 2-FPS frames ({len(triggered_times)} candidate hits)",
+                    latest_action=f"Scanned {frames_scanned:,}/{expected_frames:,} 2-FPS frames ({len(strong_times) + len(weak_times)} candidate hits)",
                 )
     finally:
         stop_wd.set()
@@ -744,13 +762,20 @@ def _stage2_full_movie_discovery_scan(
             f"Damaged/truncated video stream: Stage 2 decoded only {frames_scanned}/{expected_frames} frames ({100.0*frames_scanned/expected_frames:.1f}%)"
         )
 
-    # Merge triggered timestamps (gap <= 10.0s) with +/- 12.0s safety pad so active nude scenes
-    # (e.g. Basic Instinct 27:37-27:41, 36:35-37:09) are never clipped before dense analysis!
+    # Keep all strong hits (1 frame opens window) + weak hits corroborated by another hit within 2.5s
+    all_raw = sorted(strong_times + weak_times)
+    triggered_times: list[float] = list(strong_times)
+    for wt in weak_times:
+        if any(0.05 < abs(wt - ot) <= 2.5 for ot in all_raw):
+            triggered_times.append(wt)
+
+    # Merge triggered timestamps (gap <= 6.0s) with +/- 10.0s safety pad so active nude scenes
+    # (e.g. Basic Instinct 22:11, 27:37-27:41, 36:41-37:09) are never clipped without pulling clothed scenes into Stage 3.
     merged_spans: list[tuple[float, float]] = []
     for ts in sorted(triggered_times):
-        s = max(0.0, ts - 12.0)
-        e = min(duration_sec, ts + 12.0)
-        if merged_spans and s <= merged_spans[-1][1] + 10.0:
+        s = max(0.0, ts - 10.0)
+        e = min(duration_sec, ts + 10.0)
+        if merged_spans and s <= merged_spans[-1][1] + 6.0:
             merged_spans[-1] = (merged_spans[-1][0], max(merged_spans[-1][1], e))
         else:
             merged_spans.append((s, e))
@@ -917,6 +942,7 @@ def _analyze_chunk_c4_fp_filtered(
     clip_verifier: Any | None = None,
     vlm_verifier: Any | None = None,
     felldude_model: Any | None = None,
+    batch_size: int = 32,
 ) -> dict[str, Any]:
     """Run the EXACT visually approved C4_fp_filtered pipeline on one RAM-bounded chunk."""
     stage_t = {
@@ -932,7 +958,7 @@ def _analyze_chunk_c4_fp_filtered(
     height, width = frames[0].shape[:2]
     erax_names = erax_model.names
     y26_names = yolo26_model.names
-    batch_size = 32
+    batch_size = max(1, int(batch_size))
 
     def fast_clahe(frame: np.ndarray) -> np.ndarray:
         lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
@@ -964,15 +990,17 @@ def _analyze_chunk_c4_fp_filtered(
         return f_idx, c_img, g_img
 
     # Overlap CPU CLAHE/Gamma prep asynchronously DURING Pass 1 GPU inference
+    # Sample every 2nd frame (12 FPS) — still 3x denser than thin_detections(6) while halving EraX + CLAHE time!
+    erax_indices = list(range(0, n, 2))
     prep_futures: list[Future[tuple[int, np.ndarray, np.ndarray]]] = []
     with ThreadPoolExecutor(max_workers=8) as prep_pool:
-        for b_start in range(0, n, batch_size):
-            b_frames = frames[b_start : b_start + batch_size]
+        for b_start in range(0, len(erax_indices), batch_size):
+            idx_batch = erax_indices[b_start : b_start + batch_size]
+            b_frames = [frames[i] for i in idx_batch]
             results = erax_model.predict(
                 source=b_frames, imgsz=512, conf=0.12, device=0, verbose=False, save=False, **_fp16_predict_kwargs()
             )
-            for offset, res in enumerate(results):
-                f_idx = b_start + offset
+            for f_idx, res in zip(idx_batch, results):
                 clip_s = f_idx / fps
                 movie_s = frame_pts_ms[f_idx] / 1000.0
                 dets = extract_variant_detections([res], erax_names, f_idx, clip_s, movie_s, "original")
@@ -1023,7 +1051,7 @@ def _analyze_chunk_c4_fp_filtered(
             erax_merged.extend(class_aware_nms(combined, 0.5))
     stage_t["erax_dense"] = time.perf_counter() - t_e
 
-    # 2. YOLO26 all-19-class scan (every 2nd frame, batch=32 FP16)
+    # 2. YOLO26 all-19-class scan (every 2nd frame = 12 FPS, keeps FACE_FEMALE context aligned with 12 FPS EraX)
     t_y = time.perf_counter()
     y26_indices = list(range(0, n, 2))
     y26_dets: list[dict[str, Any]] = []
@@ -1109,11 +1137,18 @@ def _analyze_chunk_c4_fp_filtered(
                         }
                     )
 
-    # 2b. v2.1 recall upgrade: sparse 1:1 native-res tiled dark-scene pass (3 FPS EraX/Y26 + 2 FPS 640m CUDA)
+    # 2b. v2.1 recall upgrade: sparse 1:1 native-res tiled dark-scene pass
+    # Skip tiled recall on bright daylight zero-hit chunks (luma >= 72 and 0 EraX/YOLO26 hits) for huge speedup!
     t_tile = time.perf_counter()
     tiled_male_candidates: list[dict[str, Any]] = []
     tiled_640m_candidates: list[dict[str, Any]] = []
-    if clip_verifier is not None:
+    run_tiled = clip_verifier is not None
+    if run_tiled and not erax_merged and not y26_dets and n > 0:
+        sample_step = max(1, n // 6)
+        min_chunk_luma = min(float(np.mean(frames[i][::8, ::8])) for i in range(0, n, sample_step))
+        if min_chunk_luma >= 72.0:
+            run_tiled = False
+    if run_tiled:
         tiled_male_candidates, tiled_640m_candidates = run_tiled_pass(
             frames=frames,
             frame_pts_ms=frame_pts_ms,
@@ -2040,11 +2075,17 @@ def run_full_movie_qualification(
                 latest_action="Loading persistent EraX + YOLO26 models onto RTX 5070",
             )
             t_load = time.perf_counter()
-            erax_model, erax_is_trt = _load_yolo_detector(ERAX_MODEL, ERAX_TRT_ENGINE, imgsz=512)
-            yolo26_model, y26_is_trt = _load_yolo_detector(YOLO26_MODEL, YOLO26_TRT_ENGINE, imgsz=640)
+            erax_model, erax_trt_b = _load_yolo_detector(
+                ERAX_MODEL, ERAX_TRT_ENGINE, imgsz=512, prefer_b16_path=ERAX_TRT_ENGINE_B16
+            )
+            yolo26_model, y26_trt_b = _load_yolo_detector(
+                YOLO26_MODEL, YOLO26_TRT_ENGINE, imgsz=640, prefer_b16_path=YOLO26_TRT_ENGINE_B16
+            )
+            trt_bs_list = [b for b in (erax_trt_b, y26_trt_b) if b > 0]
+            det_batch_size = min(trt_bs_list) if trt_bs_list else 32
             stage_seconds["model_load_detection"] = round(time.perf_counter() - t_load, 3)
 
-            # Stage 2: Full-Movie 2 FPS Discovery Scan (batch=32 for TRT b=32 engines, 64 for PyTorch)
+            # Stage 2: Full-Movie 2 FPS Discovery Scan
             try:
                 chunks, disc_meta = _stage2_full_movie_discovery_scan(
                     movie_path=movie_path,
@@ -2055,7 +2096,7 @@ def run_full_movie_qualification(
                     yolo26_model=yolo26_model,
                     qual_dir=qual_dir,
                     emit_status=emit_status,
-                    stage2_batch_size=32 if (erax_is_trt or y26_is_trt) else 64,
+                    stage2_batch_size=det_batch_size if trt_bs_list else 64,
                 )
                 stage_seconds["stage2_full_movie_2fps_discovery"] = disc_meta["elapsed_seconds"]
                 counters["total_frames_scanned_2fps"] = disc_meta["frames_scanned_2fps"]
@@ -2204,6 +2245,7 @@ def run_full_movie_qualification(
                             clip_verifier=clip_verifier,
                             vlm_verifier=vlm_verifier,
                             felldude_model=felldude_model,
+                            batch_size=det_batch_size,
                         )
                         vlm_vetoed_chunk = (res.get("fp_stats") or {}).get("vlm_vetoed_tracks") or []
                         if vlm_vetoed_chunk:
