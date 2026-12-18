@@ -161,8 +161,8 @@ def _run_phase2(args: argparse.Namespace) -> int:
             mmproj_path=mmp,
             n_gpu_layers=99,
             offload_mmproj=True,
-            ctx_size=2048,
-            parallel=2,
+            ctx_size=1536,
+            parallel=4,
         ) as vlm,
         _ReusedAvFrameReader(movie_path) as reader,
     ):

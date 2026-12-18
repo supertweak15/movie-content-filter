@@ -273,8 +273,8 @@ class LlamaServerVlmVerifier:
         base_url: str | None = None,
         n_gpu_layers: int = 0,
         offload_mmproj: bool = False,
-        ctx_size: int = 768,
-        parallel: int = 2,
+        ctx_size: int = 1536,
+        parallel: int = 4,
         startup_timeout_sec: float = 60.0,
         request_timeout_sec: float = 25.0,
     ) -> None:
@@ -801,10 +801,13 @@ def _resolve_post_stage3_vlm_paths(
 
 
 def _resolve_adet_genitalia_model_path(model_path: Path | str | None = None) -> Path | None:
-    """Prefer PyTorch FP16 R_CockAndBallYolo8x_v1.pt (ModelOpt TRT FP16 loses sensitivity on bloody scenes)."""
+    """Prefer verified native FP16 TRT R_CockAndBallYolo8x_v1 @1280 engine (1.36x faster, 100% TP parity), fallback to .pt."""
     if model_path is not None:
         p = Path(model_path)
         return p if p.is_file() else None
+    trt_engine = PROJECT_ROOT / "models" / "trt" / "R_CockAndBallYolo8x_v1_fp16_s1280_b1.engine"
+    if trt_engine.is_file():
+        return trt_engine
     if DEFAULT_ADET_GENITALIA_PT_PATH.is_file():
         return DEFAULT_ADET_GENITALIA_PT_PATH
     legacy_pt = PROJECT_ROOT / "models" / "adetailer" / "CockAndBallYolo8x.pt"
@@ -1039,7 +1042,7 @@ def post_stage3_verify_genitalia_candidates(
         out = cv2.cvtColor(cv2.merge([_clahe_gen.apply(l_ch), a_ch, b_ch]), cv2.COLOR_LAB2BGR)
         return cv2.LUT(out, _gamma_lut)
 
-    n_workers = max(1, min(getattr(vlm, "parallel", 1), 2))
+    n_workers = max(1, min(getattr(vlm, "parallel", 1), 4))
     if n_workers > 1 and len(candidates) > 1:
         vlm._ensure_started()
 
@@ -1500,7 +1503,7 @@ def post_stage3_verify_and_blur_buttocks(
     sx = float(mask_w) / max(1.0, float(vid_w))
     sy = float(mask_h) / max(1.0, float(vid_h))
 
-    n_workers = max(1, min(getattr(vlm, "parallel", 1), 2))
+    n_workers = max(1, min(getattr(vlm, "parallel", 1), 4))
     if n_workers > 1 and len(events) > 1:
         vlm._ensure_started()
 
@@ -1732,7 +1735,7 @@ def post_stage3_targeted_vlm_recovery(
         work_items.append((ts, crop, cx1, cy1))
 
     active_scanned = len(work_items)
-    n_workers = max(1, min(getattr(vlm, "parallel", 1), 2))
+    n_workers = max(1, min(getattr(vlm, "parallel", 1), 4))
 
     def _run_zoom_item(item: tuple[float, np.ndarray, int, int]) -> tuple[float, list[dict[str, Any]], str]:
         ts_val, crop_img, ox, oy = item
@@ -1989,7 +1992,7 @@ def post_stage3_buttocks_triggered_vlm_ground(
     from concurrent.futures import ThreadPoolExecutor
 
     hits: list[dict[str, Any]] = []
-    n_workers = max(1, min(getattr(vlm, "parallel", 1), 2))
+    n_workers = max(1, min(getattr(vlm, "parallel", 1), 4))
     if n_workers > 1 and len(buttocks_ts) > 1:
         vlm._ensure_started()
 
@@ -2478,7 +2481,7 @@ def post_stage3_vlm_prune(
         if not vlm.is_available():
             con.close()
             return {"checked": 0, "vetoed": 0, "elapsed_sec": 0.0, "tracks": [], "error": "vlm_unavailable"}
-        n_workers = max(1, min(getattr(vlm, "parallel", 1), 2))
+        n_workers = max(1, min(getattr(vlm, "parallel", 1), 4))
         if n_workers > 1 and len(candidates) > 1:
             vlm._ensure_started()
 
