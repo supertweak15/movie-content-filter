@@ -1148,7 +1148,28 @@ class FullLibraryOrchestrator:
                         evs: list[dict[str, Any]] = []
                         tot_blur_f = 0
                         tot_prof = 0
-                        if rep_json.is_file():
+                        if active_cache_db.is_file():
+                            with sqlite3.connect(str(active_cache_db), timeout=30) as c_ts:
+                                ts_rows = [
+                                    float(r[0])
+                                    for r in c_ts.execute(
+                                        "SELECT timestamp_sec FROM frame_masks WHERE run_id=? ORDER BY timestamp_sec ASC",
+                                        (run_id,),
+                                    ).fetchall()
+                                ]
+                                tot_prof = int(
+                                    c_ts.execute(
+                                        "SELECT COUNT(*) FROM profanity_events WHERE run_id=?", (run_id,)
+                                    ).fetchone()[0]
+                                )
+                            tot_blur_f = len(ts_rows)
+                            for t_val in ts_rows:
+                                if not evs or (t_val - evs[-1]["end_sec"]) > 2.0:
+                                    evs.append({"start_sec": round(t_val, 3), "end_sec": round(t_val, 3), "frames": 1})
+                                else:
+                                    evs[-1]["end_sec"] = round(t_val, 3)
+                                    evs[-1]["frames"] += 1
+                        elif rep_json.is_file():
                             rj = json.loads(rep_json.read_text(encoding="utf-8"))
                             evs = list((rj.get("validation") or {}).get("blur_events") or [])
                             tot_blur_f = int(rj.get("total_blurred_frames") or 0)

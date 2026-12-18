@@ -229,6 +229,37 @@ def _run_phase2(args: argparse.Namespace) -> int:
         "vlm_prune": {"checked": prune["checked"], "vetoed": prune["vetoed"]},
     }
     (qual_dir / "v29_phase2_state.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+
+    # Sync final post-Phase-2 frame_masks into full-movie-qualification-report.json so Blur Timestamps.txt
+    # always reflects Phase-2 additions (Buttocks, R_CB8x, Zoom8B) and VLM-pruned removals!
+    rep_json = qual_dir / "full-movie-qualification-report.json"
+    if rep_json.is_file() and db.is_file():
+        try:
+            con = sqlite3.connect(str(db), timeout=30)
+            ts_rows = [
+                float(r[0])
+                for r in con.execute(
+                    "SELECT timestamp_sec FROM frame_masks WHERE run_id=? ORDER BY timestamp_sec ASC", (rid,)
+                ).fetchall()
+            ]
+            prof_cnt = int(con.execute("SELECT COUNT(*) FROM profanity_events WHERE run_id=?", (rid,)).fetchone()[0])
+            con.close()
+            final_evs: list[dict[str, Any]] = []
+            for t_val in ts_rows:
+                if not final_evs or (t_val - final_evs[-1]["end_sec"]) > 2.0:
+                    final_evs.append({"start_sec": round(t_val, 3), "end_sec": round(t_val, 3), "frames": 1})
+                else:
+                    final_evs[-1]["end_sec"] = round(t_val, 3)
+                    final_evs[-1]["frames"] += 1
+            rj = json.loads(rep_json.read_text(encoding="utf-8"))
+            rj["total_blurred_frames"] = len(ts_rows)
+            rj["total_blur_events"] = len(final_evs)
+            rj["total_profanity_events"] = prof_cnt
+            rj.setdefault("validation", {})["blur_events"] = final_evs
+            rep_json.write_text(json.dumps(rj, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
     print(
         f"[v2.9 P2] VLM done in {p2_sec}s | Buttocks={bver['confirmed']}/{bver['events_checked']} | "
         f"ButtocksGround={bgnd['vlm_hits']} | R_CB8x={gver['confirmed']}/{gver['checked']} | "
