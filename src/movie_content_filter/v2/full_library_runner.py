@@ -947,11 +947,57 @@ class FullLibraryOrchestrator:
 
                 if run_blur:
                     # SafeVision v2.9: 2-process VRAM-isolated analysis so TRT/SAM and Qwen3-VL-8B
-                    # (--parallel 2) NEVER share a CUDA context on 12 GB GPUs (zero VRAM spill).
+                    # (--parallel 4) NEVER share a CUDA context on 12 GB GPUs (zero VRAM spill).
                     worker_env = os.environ.copy()
                     worker_env["SAFEVISION_SAM_BF16"] = "1"
                     worker_env["SAFEVISION_AUTO_UPDATE_MODELS"] = "0"
                     worker_env["SAFEVISION_ENABLE_VLM_GATE"] = "0"
+
+                    def _run_v29_worker_with_relay(
+                        cmd: list[str],
+                        *,
+                        phase: int,
+                        base_stage: str,
+                        pct_start: float,
+                        pct_end: float,
+                        default_action: str,
+                    ) -> int:
+                        t_launch = time.time()
+                        w_prog = qual_dir / "v29_worker_progress.json"
+                        c_status = qual_dir / "status.json"
+                        proc = subprocess.Popen(cmd, env=worker_env)
+                        while proc.poll() is None:
+                            stg = base_stage
+                            act = default_action
+                            pct = pct_start
+                            try:
+                                used_wp = False
+                                if w_prog.is_file() and w_prog.stat().st_mtime >= (t_launch - 0.5):
+                                    wp = json.loads(w_prog.read_text(encoding="utf-8"))
+                                    if int(wp.get("phase", 0)) == phase:
+                                        w_pct = max(0.0, min(100.0, float(wp.get("percent", 0.0))))
+                                        pct = pct_start + (pct_end - pct_start) * (w_pct / 100.0)
+                                        stg = f"v2.9 P{phase} · {wp.get('stage') or base_stage}"
+                                        act = str(wp.get("latest_action") or default_action)
+                                        used_wp = True
+                                if not used_wp and phase == 1 and c_status.is_file() and c_status.stat().st_mtime >= (t_launch - 0.5):
+                                    cs = json.loads(c_status.read_text(encoding="utf-8"))
+                                    c_pct = max(0.0, min(100.0, float(cs.get("overall_percent", 0.0))))
+                                    pct = pct_start + (pct_end - pct_start) * (c_pct / 100.0) * 0.90
+                                    stg = f"v2.9 P1 · {cs.get('stage') or base_stage}"
+                                    act = str(cs.get("latest_action") or default_action)
+                            except Exception:
+                                pass
+                            self.emit_dashboard(
+                                state="RUNNING",
+                                stage=stg,
+                                current_item=title,
+                                current_item_pct=round(pct, 1),
+                                latest_action=act,
+                            )
+                            time.sleep(2.5)
+                        return int(proc.wait())
+
                     p1_cmd = [
                         sys.executable,
                         "-u",
@@ -975,9 +1021,16 @@ class FullLibraryOrchestrator:
                         current_item_pct=12.0,
                         latest_action=f"Running v2.9 Phase 1 subprocess for {title}",
                     )
-                    p1_proc = subprocess.run(p1_cmd, env=worker_env, check=False)
-                    if p1_proc.returncode != 0:
-                        raise RuntimeError(f"v2.9 Phase 1 worker exited with code {p1_proc.returncode}")
+                    p1_rc = _run_v29_worker_with_relay(
+                        p1_cmd,
+                        phase=1,
+                        base_stage=f"v2.9 Phase 1 ({mode})",
+                        pct_start=12.0,
+                        pct_end=50.0,
+                        default_action=f"Running v2.9 Phase 1 subprocess for {title}",
+                    )
+                    if p1_rc != 0:
+                        raise RuntimeError(f"v2.9 Phase 1 worker exited with code {p1_rc}")
                     p1_state = json.loads((qual_dir / "v29_phase1_state.json").read_text(encoding="utf-8"))
                     if p1_state.get("skipped"):
                         analysis_res = {
@@ -989,9 +1042,9 @@ class FullLibraryOrchestrator:
                         self.wait_for_plex_idle(title, "v2.9 Phase 2 Qwen3-VL-8B")
                         self.emit_dashboard(
                             state="RUNNING",
-                            stage="v2.9 Phase 2 (Qwen3-VL-8B --parallel 2)",
+                            stage="v2.9 Phase 2 (Qwen3-VL-8B --parallel 4)",
                             current_item=title,
-                            current_item_pct=30.0,
+                            current_item_pct=50.0,
                             latest_action=f"Running v2.9 Phase 2 Qwen3-VL-8B verification for {title}",
                         )
                         p2_cmd = [
@@ -1006,9 +1059,16 @@ class FullLibraryOrchestrator:
                             "--qual-dir",
                             str(qual_dir),
                         ]
-                        p2_proc = subprocess.run(p2_cmd, env=worker_env, check=False)
-                        if p2_proc.returncode != 0:
-                            raise RuntimeError(f"v2.9 Phase 2 worker exited with code {p2_proc.returncode}")
+                        p2_rc = _run_v29_worker_with_relay(
+                            p2_cmd,
+                            phase=2,
+                            base_stage="v2.9 Phase 2 (Qwen3-VL-8B --parallel 4)",
+                            pct_start=50.0,
+                            pct_end=72.0,
+                            default_action=f"Running v2.9 Phase 2 Qwen3-VL-8B verification for {title}",
+                        )
+                        if p2_rc != 0:
+                            raise RuntimeError(f"v2.9 Phase 2 worker exited with code {p2_rc}")
                         analysis_res = {
                             "qualification_status": "PASS",
                             "processed": True,

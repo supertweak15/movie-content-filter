@@ -30,6 +30,24 @@ from pathlib import Path
 from typing import Any
 
 
+def _write_worker_progress(qual_dir: Path, phase: int, stage: str, percent: float, latest_action: str) -> None:
+    """Write lightweight atomic progress JSON for FullLibraryRunner dashboard relay."""
+    payload = {
+        "phase": int(phase),
+        "stage": str(stage),
+        "percent": round(max(0.0, min(100.0, float(percent))), 1),
+        "latest_action": str(latest_action),
+        "timestamp": time.time(),
+    }
+    tmp = qual_dir / "v29_worker_progress.json.tmp"
+    dst = qual_dir / "v29_worker_progress.json"
+    try:
+        tmp.write_text(json.dumps(payload), encoding="utf-8")
+        tmp.replace(dst)
+    except OSError:
+        pass
+
+
 def _run_phase1(args: argparse.Namespace) -> int:
     os.environ["SAFEVISION_SAM_BF16"] = "1"
     os.environ["SAFEVISION_AUTO_UPDATE_MODELS"] = "0"
@@ -94,6 +112,9 @@ def _run_phase1(args: argparse.Namespace) -> int:
         except Exception:
             pass
 
+    _write_worker_progress(
+        qual_dir, 1, "Tiled Buttocks TRT 640m", 90.0, f"Scanning {len(cand_windows)} candidate windows for buttocks"
+    )
     bscan = post_stage3_buttocks_trt_scan(
         movie_path=movie_path,
         cache_db=cache_db,
@@ -103,6 +124,13 @@ def _run_phase1(args: argparse.Namespace) -> int:
         buttocks_conf=0.22,
     )
 
+    _write_worker_progress(
+        qual_dir,
+        1,
+        "R_CockAndBallYolo8x @1280 TRT",
+        95.0,
+        f"Buttocks TRT done ({len(bscan.get('buttocks_hits', []))} hits); scanning genitalia",
+    )
     rcb = post_stage3_genitalia_yolo_scan(
         movie_path=movie_path,
         cache_db=cache_db,
@@ -110,6 +138,13 @@ def _run_phase1(args: argparse.Namespace) -> int:
         stride_sec=0.5,
         conf=0.72,
         imgsz=1280,
+    )
+    _write_worker_progress(
+        qual_dir,
+        1,
+        "Phase 1 Complete",
+        100.0,
+        f"Buttocks={len(bscan.get('buttocks_hits', []))}, R_CB8x={len(rcb.get('candidates', []))} cands",
     )
 
     state: dict[str, Any] = {
@@ -154,6 +189,7 @@ def _run_phase2(args: argparse.Namespace) -> int:
     cand_windows = [tuple(w) for w in p1.get("cand_windows", [])]
 
     t0 = time.perf_counter()
+    _write_worker_progress(qual_dir, 2, "Loading Qwen3-VL-8B (--parallel 4)", 5.0, "Starting llama-server for Phase 2 VLM")
     mp, mmp = _resolve_post_stage3_vlm_paths(prefer_8b=True)
     with (
         LlamaServerVlmVerifier(
@@ -166,6 +202,13 @@ def _run_phase2(args: argparse.Namespace) -> int:
         ) as vlm,
         _ReusedAvFrameReader(movie_path) as reader,
     ):
+        _write_worker_progress(
+            qual_dir,
+            2,
+            "Buttocks VLM Verify",
+            15.0,
+            f"Verifying {len(p1['bscan'].get('buttocks_hits', []))} buttocks candidates",
+        )
         bver = post_stage3_verify_and_blur_buttocks(
             movie_path=movie_path,
             cache_db=db,
@@ -177,6 +220,13 @@ def _run_phase2(args: argparse.Namespace) -> int:
         )
         # Only ground VLM-confirmed buttocks timestamps (skips 80%+ rejected clothed events)
         confirmed_buttocks_ts = bver.get("confirmed_ts", [])
+        _write_worker_progress(
+            qual_dir,
+            2,
+            "Buttocks VLM Grounding",
+            30.0,
+            f"Grounding {len(confirmed_buttocks_ts)} confirmed buttocks timestamps",
+        )
         bgnd = post_stage3_buttocks_triggered_vlm_ground(
             movie_path=movie_path,
             cache_db=db,
@@ -185,6 +235,13 @@ def _run_phase2(args: argparse.Namespace) -> int:
             vlm=vlm,
             reader=reader,
             out_json=qual_dir / "vlm-buttocks-grounding.json",
+        )
+        _write_worker_progress(
+            qual_dir,
+            2,
+            "R_CB8x Genitalia VLM Verify",
+            45.0,
+            f"Verifying {len(p1['rcb'].get('candidates', []))} genitalia candidates",
         )
         gver = post_stage3_verify_genitalia_candidates(
             movie_path=movie_path,
@@ -196,6 +253,7 @@ def _run_phase2(args: argparse.Namespace) -> int:
             out_json=qual_dir / "rcb8x-vlm-verified.json",
         )
         # Run VLM Prune BEFORE Zoom8B so Zoom8B never wastes minutes scanning around FP tracks!
+        _write_worker_progress(qual_dir, 2, "VLM Prune FP Tracks", 60.0, "Pruning false-positive tracks with Qwen3-VL-8B")
         prune = post_stage3_vlm_prune(
             movie_path=movie_path,
             cache_db=db,
@@ -204,6 +262,13 @@ def _run_phase2(args: argparse.Namespace) -> int:
             min_veto_confidence=0.85,
             vlm=vlm,
             reader=reader,
+        )
+        _write_worker_progress(
+            qual_dir,
+            2,
+            "Zoom8B Occlusion Recovery",
+            80.0,
+            f"Pruned {prune['vetoed']}/{prune['checked']} tracks; running dark-zoom recovery",
         )
         trec = post_stage3_targeted_vlm_recovery(
             movie_path=movie_path,
@@ -217,6 +282,7 @@ def _run_phase2(args: argparse.Namespace) -> int:
             genitalia_global_stride_sec=0.0,
             out_json=qual_dir / "vlm-targeted-recovery.json",
         )
+    _write_worker_progress(qual_dir, 2, "Phase 2 Complete", 100.0, f"Zoom8B +{trec['frames_added']}f; syncing final masks")
 
     p2_sec = round(time.perf_counter() - t0, 2)
     summary = {
