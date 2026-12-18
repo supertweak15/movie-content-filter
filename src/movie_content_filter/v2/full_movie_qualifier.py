@@ -877,6 +877,19 @@ def _create_sam_keyframes_grouped(
                 if mask is None:
                     expanded = clamp_box([box[0] - 12, box[1] - 12, box[2] + 12, box[3] + 12], width, height)
                     mask = box_mask(height, width, expanded)
+            # v2.9: Union SAM mask with a generously padded detection box on breasts/genitalia so
+            # occluding bars, scarves, or shadows (e.g. iron bedpost at 00:03:24) can never split
+            # the SAM mask and leave a nipple or genitalia partially uncovered.
+            if det.class_name in {
+                "NIPPLE_EXPOSED",
+                "FEMALE_GENITALIA_EXPOSED",
+                "MALE_GENITALIA_EXPOSED",
+                "ANUS_EXPOSED",
+                "BUTTOCKS_EXPOSED",
+            }:
+                pad_frac = 0.25 if det.class_name == "NIPPLE_EXPOSED" else 0.18
+                padded_box = clamp_box(expand_box_fraction(box, pad_frac, width, height), width, height)
+                mask = mask | box_mask(height, width, padded_box)
             ordered_results.append((orig_idx, Keyframe(local, det.confidence, box, mask, det.class_name)))
 
     ordered_results.sort(key=lambda item: item[0])
@@ -900,6 +913,7 @@ def _analyze_chunk_c4_fp_filtered(
     next_track_id: int,
     clip_verifier: Any | None = None,
     vlm_verifier: Any | None = None,
+    felldude_model: Any | None = None,
 ) -> dict[str, Any]:
     """Run the EXACT visually approved C4_fp_filtered pipeline on one RAM-bounded chunk."""
     stage_t = {
@@ -1043,6 +1057,54 @@ def _analyze_chunk_c4_fp_filtered(
                     }
                 )
     stage_t["yolo26_scan"] = time.perf_counter() - t_y
+
+    # 2a-bis. v2.9 Felldude dedicated genitalia/breast pass (stride=4, ~150 MiB VRAM)
+    if felldude_model is not None:
+        _FELL_MAP = {
+            "vulva": ("FEMALE_GENITALIA_EXPOSED", 0.16),
+            "penis": ("MALE_GENITALIA_EXPOSED", 0.16),
+            "anal": ("ANUS_EXPOSED", 0.16),
+            "breast": ("NIPPLE_EXPOSED", 0.35),
+        }
+        fell_names = felldude_model.names
+        f_idxs = list(range(0, n, 4))
+        for b0 in range(0, len(f_idxs), batch_size):
+            ib = f_idxs[b0 : b0 + batch_size]
+            f_res = felldude_model.predict(
+                source=[frames[i] for i in ib],
+                imgsz=640,
+                conf=0.16,
+                device=0,
+                verbose=False,
+                save=False,
+                **_fp16_predict_kwargs(),
+            )
+            for f_idx, r in zip(ib, f_res):
+                if r.boxes is None:
+                    continue
+                for box, conf, cls_id in zip(
+                    r.boxes.xyxy.cpu().tolist(), r.boxes.conf.cpu().tolist(), r.boxes.cls.cpu().tolist()
+                ):
+                    cname = str(fell_names[int(cls_id)]).lower()
+                    if cname not in _FELL_MAP:
+                        continue
+                    norm_c, min_c = _FELL_MAP[cname]
+                    if float(conf) < min_c:
+                        continue
+                    y26_dets.append(
+                        {
+                            "frame_number": f_idx,
+                            "clip_seconds": round(f_idx / fps, 3),
+                            "movie_seconds": round(frame_pts_ms[f_idx] / 1000.0, 3),
+                            "source_class": f"FELLDUDE_{cname}",
+                            "normalized_class": norm_c,
+                            "confidence": round(float(conf), 4),
+                            "box": [round(x) for x in box],
+                            "variants": ["felldude_fullframe"],
+                            "variant_count": 1,
+                            "spatial_candidate": True,
+                        }
+                    )
 
     # 2b. v2.1 recall upgrade: sparse 1:1 native-res tiled dark-scene pass (3 FPS EraX/Y26 + 2 FPS 640m CUDA)
     t_tile = time.perf_counter()
@@ -1991,6 +2053,8 @@ def run_full_movie_qualification(
             target_h = max(32, (round(proxy_h * 0.20) // 16) * 16)
             nvof = HardwareNvofEngine(target_w, target_h, smoothing="none")
             verifier_640m = NudeNet640mVerifier()
+            felldude_path = PROJECT_ROOT / "models" / "felldude" / "felldude-yolo11-nsfw-customclasses.pt"
+            felldude_model = YOLO(str(felldude_path)) if felldude_path.is_file() else None
             clip_verifier: ClipSemanticVerifier | None = None
             if enable_clip_male_veto or enable_clip_screen_recovery:
                 clip_verifier = ClipSemanticVerifier()
@@ -2100,6 +2164,7 @@ def run_full_movie_qualification(
                             next_track_id=next_track_id,
                             clip_verifier=clip_verifier,
                             vlm_verifier=vlm_verifier,
+                            felldude_model=felldude_model,
                         )
                         vlm_vetoed_chunk = (res.get("fp_stats") or {}).get("vlm_vetoed_tracks") or []
                         if vlm_vetoed_chunk:
@@ -2166,7 +2231,7 @@ def run_full_movie_qualification(
                         json.dumps({"count": len(vlm_vetoed_all), "tracks": vlm_vetoed_all}, indent=2),
                         encoding="utf-8",
                     )
-                del erax_model, yolo26_model, sam_model, verifier_640m
+                del erax_model, yolo26_model, sam_model, verifier_640m, felldude_model
                 gc.collect()
                 torch.cuda.synchronize()
                 torch.cuda.empty_cache()

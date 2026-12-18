@@ -22,6 +22,7 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import sys
 import threading
 import time
 import traceback
@@ -944,22 +945,93 @@ class FullLibraryOrchestrator:
                 else:
                     self._shutdown_persistent_whisper()
 
-                analysis_res = run_full_movie_qualification(
-                    movie_path=file_path,
-                    qual_dir=qual_dir,
-                    enable_clip_male_veto=True,
-                    enable_clip_screen_recovery=True,
-                    run_profanity=run_prof,
-                    run_nudity_blur=run_blur,
-                    skip_if_no_hits=True,
-                    skip_streaming_validation=True,
-                    status_callback=_on_analysis_status,
-                    whisper_model=DEFAULT_WHISPER_MODEL,
-                    whisper_batch_size=DEFAULT_WHISPER_BATCH_SIZE,
-                    whisper_beam_size=DEFAULT_WHISPER_BEAM_SIZE,
-                    persistent_whisper=active_whisper,
-                    prefetched_wav_path=prefetched_wav,
-                )
+                if run_blur:
+                    # SafeVision v2.9: 2-process VRAM-isolated analysis so TRT/SAM and Qwen3-VL-8B
+                    # (--parallel 2) NEVER share a CUDA context on 12 GB GPUs (zero VRAM spill).
+                    worker_env = os.environ.copy()
+                    worker_env["SAFEVISION_SAM_BF16"] = "1"
+                    worker_env["SAFEVISION_AUTO_UPDATE_MODELS"] = "0"
+                    worker_env["SAFEVISION_ENABLE_VLM_GATE"] = "0"
+                    p1_cmd = [
+                        sys.executable,
+                        "-u",
+                        "-m",
+                        "movie_content_filter.v2.v29_post_stage3_worker",
+                        "--phase",
+                        "1",
+                        "--movie",
+                        str(file_path),
+                        "--qual-dir",
+                        str(qual_dir),
+                    ]
+                    if run_prof:
+                        p1_cmd.append("--run-profanity")
+                    if prefetched_wav is not None:
+                        p1_cmd.extend(["--prefetched-wav", str(prefetched_wav)])
+                    self.emit_dashboard(
+                        state="RUNNING",
+                        stage=f"v2.9 Phase 1 ({mode} · Stage 1-3 + Tiled Buttocks + R_CB8x)",
+                        current_item=title,
+                        current_item_pct=12.0,
+                        latest_action=f"Running v2.9 Phase 1 subprocess for {title}",
+                    )
+                    p1_proc = subprocess.run(p1_cmd, env=worker_env, check=False)
+                    if p1_proc.returncode != 0:
+                        raise RuntimeError(f"v2.9 Phase 1 worker exited with code {p1_proc.returncode}")
+                    p1_state = json.loads((qual_dir / "v29_phase1_state.json").read_text(encoding="utf-8"))
+                    if p1_state.get("skipped"):
+                        analysis_res = {
+                            "qualification_status": "SKIPPED_NO_CONTENT",
+                            "processed": False,
+                            "reason": p1_state.get("reason", "0 f-words and 0 nudity hits"),
+                        }
+                    else:
+                        self.wait_for_plex_idle(title, "v2.9 Phase 2 Qwen3-VL-8B")
+                        self.emit_dashboard(
+                            state="RUNNING",
+                            stage="v2.9 Phase 2 (Qwen3-VL-8B --parallel 2)",
+                            current_item=title,
+                            current_item_pct=30.0,
+                            latest_action=f"Running v2.9 Phase 2 Qwen3-VL-8B verification for {title}",
+                        )
+                        p2_cmd = [
+                            sys.executable,
+                            "-u",
+                            "-m",
+                            "movie_content_filter.v2.v29_post_stage3_worker",
+                            "--phase",
+                            "2",
+                            "--movie",
+                            str(file_path),
+                            "--qual-dir",
+                            str(qual_dir),
+                        ]
+                        p2_proc = subprocess.run(p2_cmd, env=worker_env, check=False)
+                        if p2_proc.returncode != 0:
+                            raise RuntimeError(f"v2.9 Phase 2 worker exited with code {p2_proc.returncode}")
+                        analysis_res = {
+                            "qualification_status": "PASS",
+                            "processed": True,
+                            "sqlite_cache_path": p1_state["sqlite_cache_path"],
+                            "sqlite_cache_run_id": p1_state["sqlite_cache_run_id"],
+                        }
+                else:
+                    analysis_res = run_full_movie_qualification(
+                        movie_path=file_path,
+                        qual_dir=qual_dir,
+                        enable_clip_male_veto=True,
+                        enable_clip_screen_recovery=True,
+                        run_profanity=run_prof,
+                        run_nudity_blur=run_blur,
+                        skip_if_no_hits=True,
+                        skip_streaming_validation=True,
+                        status_callback=_on_analysis_status,
+                        whisper_model=DEFAULT_WHISPER_MODEL,
+                        whisper_batch_size=DEFAULT_WHISPER_BATCH_SIZE,
+                        whisper_beam_size=DEFAULT_WHISPER_BEAM_SIZE,
+                        persistent_whisper=active_whisper,
+                        prefetched_wav_path=prefetched_wav,
+                    )
                 if analysis_res.get("qualification_status") == "SKIPPED_NO_CONTENT" or not analysis_res.get("processed", True):
                     elapsed = round(time.perf_counter() - t_job, 2)
                     with self._lock, self._conn:

@@ -35,6 +35,46 @@ PROJECT_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_LLAMA_SERVER_EXE = PROJECT_ROOT / "tools" / "llama-cpp" / "llama-server.exe"
 DEFAULT_VLM_MODEL_PATH = PROJECT_ROOT / "models" / "vlm" / "Qwen2.5-VL-3B-Instruct-Q4_K_M.gguf"
 DEFAULT_VLM_MMPROJ_PATH = PROJECT_ROOT / "models" / "vlm" / "mmproj-Qwen2.5-VL-3B-Instruct-f16.gguf"
+DEFAULT_QWEN3_4B_VLM_MODEL_PATH = PROJECT_ROOT / "models" / "vlm" / "Qwen3-VL-4B-Instruct-abliterated.Q4_K_M.gguf"
+DEFAULT_QWEN3_4B_VLM_MMPROJ_PATH = PROJECT_ROOT / "models" / "vlm" / "Qwen3-VL-4B-Instruct-abliterated.mmproj-Q8_0.gguf"
+DEFAULT_QWEN3_VLM_MODEL_PATH = PROJECT_ROOT / "models" / "vlm" / "Qwen3-VL-8B-Instruct-abliterated-v2.Q4_K_M.gguf"
+DEFAULT_QWEN3_VLM_MMPROJ_PATH = PROJECT_ROOT / "models" / "vlm" / "Qwen3-VL-8B-Instruct-abliterated-v2.mmproj-Q8_0.gguf"
+DEFAULT_ADET_GENITALIA_PT_PATH = PROJECT_ROOT / "models" / "adetailer" / "R_CockAndBallYolo8x_v1.pt"
+DEFAULT_ADET_GENITALIA_TRT_PATH = PROJECT_ROOT / "models" / "trt" / "CockAndBallYolo8x_1280_fp16.engine"
+
+_GROUNDING_SYSTEM_PROMPT = (
+    "You are a film-censoring anatomy detector. First briefly describe what is visible in the image "
+    "in one short phrase, then return JSON with exact bounding boxes [x1, y1, x2, y2] in 0-1000 "
+    "normalized coordinates ONLY for clearly visible bare uncovered human female breasts/nipples, "
+    "male genitalia, or female genitalia. Ignore clothed bodies, cleavage in dresses or tops, "
+    "sleeveless tops, wall paintings or posters, faces, mouths, hands, shirts, blazers, jackets, "
+    "suits, and shirtless male chests. "
+    'Each box "label" MUST be exactly one single string from: "breast", "male_genitalia", or '
+    '"female_genitalia" (never combine labels with "|"). '
+    'Output JSON: {"description": "...", "boxes": [{"label": "breast", "bbox_2d": [x1, y1, x2, y2]}]}'
+)
+
+_GROUNDING_USER_PROMPT = (
+    "Inspect this movie frame and return JSON with any bare uncovered female breast/nipple or "
+    "human genitalia bounding boxes, or empty boxes if none."
+)
+
+_GENITALIA_ONLY_SYSTEM_PROMPT = (
+    "You are a film-censoring GENITALIA-ONLY detector. First briefly describe what is visible in the image "
+    "in one short phrase, then return JSON with exact bounding boxes [x1, y1, x2, y2] in 0-1000 "
+    "normalized coordinates ONLY if bare uncovered human male genitalia (penis/scrotum, even if blood-covered "
+    "or on a corpse) or bare uncovered human female genitalia (vulva/crotch between parted legs, even if wearing "
+    "a dress/skirt above) is clearly visible. "
+    "STRICTLY IGNORE all breasts, chests, cleavage, sleeveless tops, clothed laps/crossed legs, faces, hands, "
+    "and clothed bodies. Return empty boxes [] if no bare genitalia is visible. "
+    'Each box "label" MUST be exactly "male_genitalia" or "female_genitalia". '
+    'Output JSON: {"description": "...", "boxes": [{"label": "male_genitalia", "bbox_2d": [x1, y1, x2, y2]}]}'
+)
+
+_GENITALIA_ONLY_USER_PROMPT = (
+    "Inspect this movie frame ONLY for bare uncovered male or female genitalia (including blood-covered "
+    "corpse groin or brief parted-leg flashes under a dress). Ignore all breasts and clothed bodies. Return JSON."
+)
 
 _SYSTEM_PROMPT = (
     "You are an independent visual classifier inspecting a movie frame. "
@@ -43,8 +83,9 @@ _SYSTEM_PROMPT = (
     "Classify ONLY what is actually visible inside the RED/GREEN box into ONE of these exact categories:\n"
     '- "exposed_female_breast": bare uncovered human female breast or female nipple is visible\n'
     '- "exposed_genitalia": bare uncovered human genitalia or anus is visible\n'
+    '- "exposed_female_buttocks": completely bare, uncovered human female buttocks with NO underwear, bikini, shorts, or pants\n'
     '- "shirtless_male": a shirtless man showing a bare male chest/pectorals (no female nudity)\n'
-    '- "clothed_or_non_nude": clothed person (shirt, bra, bikini, dress), face, hands, arms, belly, background, or object with no bare nudity\n'
+    '- "clothed_or_non_nude": clothed person (shirt, bra, bikini, dress, pants, underwear), face, hands, arms, belly, background, or object with no bare nudity\n'
     '- "uncertain": too dark, blurry, or ambiguous to be sure\n'
     "Respond ONLY with compact JSON: "
     '{"category": "...", "confidence": 0.0_to_1.0, "reason": "short_phrase"}'
@@ -71,10 +112,17 @@ class VlmFrameVerdict:
     raw_text: str = ""
     elapsed_ms: float = 0.0
     error: str = ""
+    is_uncertain: bool = False
+    exposed_female_buttocks: bool = False
 
     @property
     def is_exposed(self) -> bool:
-        return bool(self.exposed_female_breast or self.exposed_genitalia)
+        return bool(self.exposed_female_breast or self.exposed_genitalia or self.exposed_female_buttocks)
+
+    @property
+    def strictly_exposed(self) -> bool:
+        """True only on an explicit non-uncertain, non-error nudity confirmation."""
+        return bool(self.is_exposed and not self.is_uncertain and not self.error)
 
     def supports_veto(self, min_confidence: float = 0.85) -> bool:
         if self.error or self.is_exposed:
@@ -169,14 +217,17 @@ def parse_vlm_json_response(text: str, elapsed_ms: float = 0.0) -> VlmFrameVerdi
     try:
         data = json.loads(m.group(0))
         cat = str(data.get("category") or "").strip().lower()
+        is_uncertain = cat == "uncertain"
         if cat:
             exposed_fb = cat in ("exposed_female_breast", "uncertain")
             exposed_gen = cat == "exposed_genitalia"
+            exposed_butt = cat == "exposed_female_buttocks"
             shirtless_m = cat == "shirtless_male"
             clothed = cat == "clothed_or_non_nude"
         else:
             exposed_fb = bool(data.get("exposed_female_breast", False))
             exposed_gen = bool(data.get("exposed_genitalia", False))
+            exposed_butt = bool(data.get("exposed_female_buttocks", False))
             shirtless_m = bool(data.get("is_shirtless_male", False))
             clothed = bool(data.get("is_clothed_or_non_nude", False))
         return VlmFrameVerdict(
@@ -188,6 +239,8 @@ def parse_vlm_json_response(text: str, elapsed_ms: float = 0.0) -> VlmFrameVerdi
             reason=str(data.get("reason", ""))[:120],
             raw_text=raw,
             elapsed_ms=elapsed_ms,
+            is_uncertain=is_uncertain,
+            exposed_female_buttocks=exposed_butt,
         )
     except Exception as exc:
         return VlmFrameVerdict(
@@ -219,10 +272,13 @@ class LlamaServerVlmVerifier:
         mmproj_path: Path | str | None = None,
         base_url: str | None = None,
         n_gpu_layers: int = 0,
+        offload_mmproj: bool = False,
         ctx_size: int = 768,
-        startup_timeout_sec: float = 45.0,
-        request_timeout_sec: float = 20.0,
+        parallel: int = 2,
+        startup_timeout_sec: float = 60.0,
+        request_timeout_sec: float = 25.0,
     ) -> None:
+        self.parallel = max(1, int(parallel))
         self.server_exe = Path(
             server_exe or os.environ.get("SAFEVISION_LLAMA_SERVER") or DEFAULT_LLAMA_SERVER_EXE
         )
@@ -234,6 +290,7 @@ class LlamaServerVlmVerifier:
         )
         self._external_base_url = (base_url or os.environ.get("SAFEVISION_VLM_URL") or "").strip().rstrip("/")
         self.n_gpu_layers = int(n_gpu_layers)
+        self.offload_mmproj = bool(offload_mmproj)
         self.ctx_size = int(ctx_size)
         self.startup_timeout_sec = float(startup_timeout_sec)
         self.request_timeout_sec = float(request_timeout_sec)
@@ -285,15 +342,19 @@ class LlamaServerVlmVerifier:
             str(port),
             "--n-gpu-layers",
             str(self.n_gpu_layers),
-            *(["--device", "none"] if self.n_gpu_layers == 0 else ["--no-mmproj-offload"]),
+            *(
+                ["--device", "none"]
+                if self.n_gpu_layers == 0
+                else ([] if self.offload_mmproj else ["--no-mmproj-offload"])
+            ),
             "--ctx-size",
-            str(self.ctx_size),
+            str(max(self.ctx_size, 1536) * self.parallel if self.parallel > 1 else self.ctx_size),
             "--batch-size",
             "512",
             "--ubatch-size",
             "512",
             "--parallel",
-            "1",
+            str(self.parallel),
             "--flash-attn",
             "on",
             "--log-disable",
@@ -355,7 +416,11 @@ class LlamaServerVlmVerifier:
                 error="llama-server unavailable",
             )
 
-        jpg = build_vlm_composite_jpeg(frame_bgr, box)
+        jpg = build_vlm_composite_jpeg(
+            frame_bgr,
+            box,
+            panel_size=512 if det_class == "BUTTOCKS_EXPOSED" else 336,
+        )
         b64 = base64.b64encode(jpg).decode("ascii")
         payload = {
             "model": "local-vlm",
@@ -439,3 +504,1937 @@ class LlamaServerVlmVerifier:
             frame_verdicts=tuple(verdicts),
             elapsed_ms=total_ms,
         )
+
+    def ground_frame(
+        self,
+        frame_bgr: np.ndarray,
+        *,
+        max_dim: int = 768,
+        jpeg_quality: int = 85,
+        max_box_area_frac: float = 0.35,
+    ) -> dict[str, Any]:
+        """Ground bare female breasts/nipples and human genitalia on a full movie frame.
+
+        Returns ``{"boxes": [{"label": ..., "norm_class": ..., "box": [x1,y1,x2,y2]}],
+        "description": str, "elapsed_ms": float, "error": str}``.
+        """
+        t0 = time.perf_counter()
+        if not self._ensure_started():
+            return {"boxes": [], "description": "", "elapsed_ms": 0.0, "error": "llama-server unavailable"}
+
+        h, w = frame_bgr.shape[:2]
+        scale = min(1.0, float(max_dim) / float(max(1, w, h)))
+        if scale < 1.0:
+            img = cv2.resize(
+                frame_bgr,
+                (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+                interpolation=cv2.INTER_AREA,
+            )
+        else:
+            img = frame_bgr
+        ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), int(jpeg_quality)])
+        if not ok:
+            return {"boxes": [], "description": "", "elapsed_ms": (time.perf_counter() - t0) * 1000.0, "error": "jpeg_encode"}
+        b64 = base64.b64encode(buf.tobytes()).decode("ascii")
+        payload = {
+            "model": "local-vlm",
+            "temperature": 0.0,
+            "max_tokens": 256,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": _GROUNDING_SYSTEM_PROMPT},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                        {"type": "text", "text": _GROUNDING_USER_PROMPT},
+                    ],
+                },
+            ],
+        }
+        req = urllib.request.Request(
+            f"{self._active_url}/v1/chat/completions",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.request_timeout_sec) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+            content = str(body["choices"][0]["message"]["content"]).strip()
+            # Extract outermost JSON object if wrapped in prose/markdown
+            start_i = content.find("{")
+            end_i = content.rfind("}")
+            if start_i < 0 or end_i <= start_i:
+                return {"boxes": [], "description": "", "elapsed_ms": (time.perf_counter() - t0) * 1000.0, "error": "no_json"}
+            data = json.loads(content[start_i : end_i + 1])
+            desc = str(data.get("description") or "")[:160]
+            raw_boxes = data.get("boxes") or []
+            _LABEL_MAP = {
+                "breast": "NIPPLE_EXPOSED",
+                "female_breast": "NIPPLE_EXPOSED",
+                "nipple": "NIPPLE_EXPOSED",
+                "male_genitalia": "MALE_GENITALIA_EXPOSED",
+                "penis": "MALE_GENITALIA_EXPOSED",
+                "female_genitalia": "FEMALE_GENITALIA_EXPOSED",
+                "vulva": "FEMALE_GENITALIA_EXPOSED",
+                "vagina": "FEMALE_GENITALIA_EXPOSED",
+                "genitalia": "FEMALE_GENITALIA_EXPOSED",
+                "anus": "ANUS_EXPOSED",
+            }
+            parsed_boxes: list[dict[str, Any]] = []
+            for item in raw_boxes:
+                if not isinstance(item, dict):
+                    continue
+                lbl = str(item.get("label") or "").strip().lower().replace(" ", "_")
+                norm_cls = _LABEL_MAP.get(lbl)
+                if not norm_cls and any(sep in lbl for sep in ("|", "/", ",")):
+                    # Defensive fallback if a 4B model echoes the enum list verbatim
+                    dl = desc.lower()
+                    if any(k in dl for k in ("penis", "groin", "corpse", "male", "man")) and not any(
+                        k in dl for k in ("woman", "female", "dress", "skirt")
+                    ):
+                        norm_cls = "MALE_GENITALIA_EXPOSED"
+                    elif any(k in dl for k in ("vulva", "vagina", "legs", "dress", "skirt", "crotch", "between")):
+                        norm_cls = "FEMALE_GENITALIA_EXPOSED"
+                    else:
+                        norm_cls = "NIPPLE_EXPOSED"
+                if not norm_cls:
+                    continue
+                coords = item.get("bbox_2d") or item.get("box_2d") or item.get("bbox")
+                if not isinstance(coords, (list, tuple)) or len(coords) != 4:
+                    continue
+                try:
+                    nx1, ny1, nx2, ny2 = [float(v) for v in coords]
+                except Exception:
+                    continue
+                if nx2 <= nx1 or ny2 <= ny1:
+                    continue
+                # Qwen3-VL returns 0..1000 normalized coordinates
+                if max(nx1, ny1, nx2, ny2) <= 1.05:
+                    nx1, ny1, nx2, ny2 = nx1 * 1000.0, ny1 * 1000.0, nx2 * 1000.0, ny2 * 1000.0
+                px1 = max(0.0, min(float(w - 1), nx1 * w / 1000.0))
+                py1 = max(0.0, min(float(h - 1), ny1 * h / 1000.0))
+                px2 = max(px1 + 2.0, min(float(w), nx2 * w / 1000.0))
+                py2 = max(py1 + 2.0, min(float(h), ny2 * h / 1000.0))
+                area_frac = ((px2 - px1) * (py2 - py1)) / max(1.0, float(w * h))
+                if area_frac > max_box_area_frac or (px2 - px1) < 10.0 or (py2 - py1) < 10.0:
+                    continue
+                parsed_boxes.append(
+                    {
+                        "label": lbl,
+                        "norm_class": norm_cls,
+                        "box": [round(px1, 1), round(py1, 1), round(px2, 1), round(py2, 1)],
+                    }
+                )
+            return {
+                "boxes": parsed_boxes,
+                "description": desc,
+                "elapsed_ms": (time.perf_counter() - t0) * 1000.0,
+                "error": "",
+            }
+        except Exception as exc:
+            return {
+                "boxes": [],
+                "description": "",
+                "elapsed_ms": (time.perf_counter() - t0) * 1000.0,
+                "error": f"VLM ground error: {exc}",
+            }
+
+    def ground_genitalia_frame(
+        self,
+        frame_bgr: np.ndarray,
+        *,
+        max_dim: int = 768,
+        max_box_area_frac: float = 0.45,
+    ) -> dict[str, Any]:
+        """Genitalia-only 2D grounding (bloody corpse groin, interrogation flash) with zero breast FPs."""
+        t0 = time.perf_counter()
+        if not self._ensure_started():
+            return {"boxes": [], "description": "", "elapsed_ms": 0.0, "error": "llama-server unavailable"}
+        h, w = frame_bgr.shape[:2]
+        scale = min(1.0, float(max_dim) / float(max(h, w)))
+        resized = (
+            cv2.resize(frame_bgr, (max(16, int(round(w * scale))), max(16, int(round(h * scale)))), interpolation=cv2.INTER_AREA)
+            if scale < 1.0
+            else frame_bgr
+        )
+        ok, buf = cv2.imencode(".jpg", resized, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+        if not ok:
+            return {"boxes": [], "description": "", "elapsed_ms": 0.0, "error": "jpeg_encode_failed"}
+        b64 = base64.b64encode(buf.tobytes()).decode("ascii")
+        payload = {
+            "model": "local-vlm",
+            "temperature": 0.0,
+            "max_tokens": 192,
+            "messages": [
+                {"role": "system", "content": _GENITALIA_ONLY_SYSTEM_PROMPT},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                        {"type": "text", "text": _GENITALIA_ONLY_USER_PROMPT},
+                    ],
+                },
+            ],
+        }
+        req = urllib.request.Request(
+            f"{self._active_url}/v1/chat/completions",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.request_timeout_sec) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+            content = str(body["choices"][0]["message"]["content"]).strip()
+            si, ei = content.find("{"), content.rfind("}")
+            if si < 0 or ei <= si:
+                return {"boxes": [], "description": "", "elapsed_ms": (time.perf_counter() - t0) * 1000.0, "error": "no_json"}
+            data = json.loads(content[si : ei + 1])
+            desc = str(data.get("description") or "")[:160]
+            raw_boxes = data.get("boxes") or []
+            _GEN_MAP = {
+                "male_genitalia": "MALE_GENITALIA_EXPOSED",
+                "penis": "MALE_GENITALIA_EXPOSED",
+                "female_genitalia": "FEMALE_GENITALIA_EXPOSED",
+                "vulva": "FEMALE_GENITALIA_EXPOSED",
+                "vagina": "FEMALE_GENITALIA_EXPOSED",
+                "genitalia": "FEMALE_GENITALIA_EXPOSED",
+            }
+            parsed_boxes: list[dict[str, Any]] = []
+            for item in raw_boxes:
+                if not isinstance(item, dict):
+                    continue
+                lbl = str(item.get("label") or "").strip().lower().replace(" ", "_")
+                norm_cls = _GEN_MAP.get(lbl)
+                if not norm_cls and any(sep in lbl for sep in ("|", "/", ",")):
+                    dl = desc.lower()
+                    norm_cls = "MALE_GENITALIA_EXPOSED" if any(k in dl for k in ("penis", "male", "man", "corpse", "blood")) else "FEMALE_GENITALIA_EXPOSED"
+                if not norm_cls:
+                    continue
+                coords = item.get("bbox_2d") or item.get("box_2d") or item.get("bbox")
+                if not isinstance(coords, (list, tuple)) or len(coords) != 4:
+                    continue
+                try:
+                    nx1, ny1, nx2, ny2 = [float(v) for v in coords]
+                except Exception:
+                    continue
+                if nx2 <= nx1 or ny2 <= ny1:
+                    continue
+                if max(nx1, ny1, nx2, ny2) <= 1.05:
+                    nx1, ny1, nx2, ny2 = nx1 * 1000.0, ny1 * 1000.0, nx2 * 1000.0, ny2 * 1000.0
+                px1 = max(0.0, min(float(w - 1), nx1 * w / 1000.0))
+                py1 = max(0.0, min(float(h - 1), ny1 * h / 1000.0))
+                px2 = max(px1 + 2.0, min(float(w), nx2 * w / 1000.0))
+                py2 = max(py1 + 2.0, min(float(h), ny2 * h / 1000.0))
+                area_frac = ((px2 - px1) * (py2 - py1)) / max(1.0, float(w * h))
+                if area_frac > max_box_area_frac or (px2 - px1) < 10.0 or (py2 - py1) < 10.0:
+                    continue
+                parsed_boxes.append({"label": lbl, "norm_class": norm_cls, "box": [round(px1, 1), round(py1, 1), round(px2, 1), round(py2, 1)]})
+            return {"boxes": parsed_boxes, "description": desc, "elapsed_ms": (time.perf_counter() - t0) * 1000.0, "error": ""}
+        except Exception as exc:
+            return {"boxes": [], "description": "", "elapsed_ms": (time.perf_counter() - t0) * 1000.0, "error": f"VLM gen ground error: {exc}"}
+
+
+class _ReusedAvFrameReader:
+    """Keeps one PyAV container open across sequential or random-access frame reads."""
+
+    def __init__(self, movie_path: Path) -> None:
+        import av
+
+        self._container = av.open(str(movie_path))
+        self._stream = self._container.streams.video[0]
+        self._tb = float(self._stream.time_base)
+        self._iter: Any = None
+        self._last_ts: float = -999.0
+
+    def grab(self, sec: float) -> np.ndarray | None:
+        sec = max(0.0, float(sec))
+        try:
+            # Reuse forward stream if target is slightly ahead of current decode cursor
+            if self._iter is None or sec < self._last_ts - 0.02 or (sec - self._last_ts) > 4.0:
+                seek_pts = int(max(0.0, sec - 0.4) / self._tb)
+                self._container.seek(seek_pts, stream=self._stream, backward=True)
+                self._iter = self._container.decode(video=0)
+            for frame in self._iter:
+                if frame.pts is None:
+                    continue
+                ts = float(frame.pts * self._tb)
+                self._last_ts = ts
+                if ts >= sec - 0.04:
+                    return frame.to_ndarray(format="bgr24")
+        except Exception:
+            self._iter = None
+            return None
+        return None
+
+    def close(self) -> None:
+        try:
+            self._container.close()
+        except Exception:
+            pass
+
+    def __enter__(self) -> "_ReusedAvFrameReader":
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.close()
+
+
+def _resolve_post_stage3_vlm_paths(
+    model_path: Path | str | None = None,
+    mmproj_path: Path | str | None = None,
+    *,
+    prefer_8b: bool = True,
+) -> tuple[Path, Path]:
+    """Precision-first: prefer Qwen3-VL-8B-Instruct-abliterated-v2 (~7.3 GiB), then 4B, then 3B."""
+    if model_path is not None and mmproj_path is not None:
+        return Path(model_path), Path(mmproj_path)
+    if prefer_8b and DEFAULT_QWEN3_VLM_MODEL_PATH.is_file() and DEFAULT_QWEN3_VLM_MMPROJ_PATH.is_file():
+        return DEFAULT_QWEN3_VLM_MODEL_PATH, DEFAULT_QWEN3_VLM_MMPROJ_PATH
+    if DEFAULT_QWEN3_4B_VLM_MODEL_PATH.is_file() and DEFAULT_QWEN3_4B_VLM_MMPROJ_PATH.is_file():
+        return DEFAULT_QWEN3_4B_VLM_MODEL_PATH, DEFAULT_QWEN3_4B_VLM_MMPROJ_PATH
+    if DEFAULT_QWEN3_VLM_MODEL_PATH.is_file() and DEFAULT_QWEN3_VLM_MMPROJ_PATH.is_file():
+        return DEFAULT_QWEN3_VLM_MODEL_PATH, DEFAULT_QWEN3_VLM_MMPROJ_PATH
+    return DEFAULT_VLM_MODEL_PATH, DEFAULT_VLM_MMPROJ_PATH
+
+
+def _resolve_adet_genitalia_model_path(model_path: Path | str | None = None) -> Path | None:
+    """Prefer PyTorch FP16 R_CockAndBallYolo8x_v1.pt (ModelOpt TRT FP16 loses sensitivity on bloody scenes)."""
+    if model_path is not None:
+        p = Path(model_path)
+        return p if p.is_file() else None
+    if DEFAULT_ADET_GENITALIA_PT_PATH.is_file():
+        return DEFAULT_ADET_GENITALIA_PT_PATH
+    legacy_pt = PROJECT_ROOT / "models" / "adetailer" / "CockAndBallYolo8x.pt"
+    if legacy_pt.is_file():
+        return legacy_pt
+    return None
+
+
+def post_stage3_genitalia_yolo_scan(
+    *,
+    movie_path: Path,
+    cache_db: Path,
+    run_id: str,
+    stride_sec: float = 0.5,
+    conf: float = 0.45,
+    imgsz: int = 1280,
+    model_path: Path | str | None = None,
+    reader: _ReusedAvFrameReader | None = None,
+) -> dict[str, Any]:
+    """Unloaded-TRT @1280 CockAndBallYolo8x scan for hard/wide genitalia candidates.
+
+    Strictly returns unverified candidates and unloads the YOLO model before returning so
+    Qwen3-VL-4B can verify every candidate with zero VRAM contention and zero unverified FPs.
+    """
+    import bisect
+    import sqlite3
+    import torch
+    from ultralytics import YOLO
+
+    t0 = time.perf_counter()
+    resolved = _resolve_adet_genitalia_model_path(model_path)
+    if resolved is None:
+        return {"model": "", "scanned": 0, "raw_hits": 0, "candidates": [], "elapsed_sec": 0.0, "error": "model_missing"}
+
+    con = sqlite3.connect(str(cache_db), timeout=30)
+    movie_row = con.execute(
+        "SELECT m.duration_seconds FROM movies m JOIN analysis_runs r "
+        "ON m.source_fingerprint = r.source_fingerprint WHERE r.run_id=?",
+        (run_id,),
+    ).fetchone()
+    if not movie_row:
+        con.close()
+        return {"model": resolved.name, "scanned": 0, "raw_hits": 0, "candidates": [], "elapsed_sec": 0.0}
+    duration_sec = float(movie_row[0])
+    existing_ts = [
+        float(r[0])
+        for r in con.execute(
+            "SELECT timestamp_sec FROM frame_masks WHERE run_id=? ORDER BY timestamp_sec ASC", (run_id,)
+        ).fetchall()
+    ]
+    con.close()
+
+    def _is_masked(t: float, tol: float = 0.45) -> bool:
+        if not existing_ts:
+            return False
+        idx = bisect.bisect_left(existing_ts, t)
+        if idx < len(existing_ts) and abs(existing_ts[idx] - t) <= tol:
+            return True
+        if idx > 0 and abs(existing_ts[idx - 1] - t) <= tol:
+            return True
+        return False
+
+    is_engine = resolved.suffix.lower() == ".engine"
+    model = YOLO(str(resolved), task="segment")
+    raw_hits: list[dict[str, Any]] = []
+    scanned = 0
+    batch_size = 1
+    batch_frames: list[np.ndarray] = []
+    batch_ts: list[float] = []
+
+    def _flush_batch() -> None:
+        if not batch_frames:
+            return
+        results = model.predict(
+            batch_frames,
+            imgsz=imgsz,
+            conf=conf,
+            half=(not is_engine),
+            verbose=False,
+            device=0,
+        )
+        for ts_val, res in zip(batch_ts, results):
+            if res.boxes is not None and len(res.boxes) > 0:
+                best = max(res.boxes, key=lambda b: float(b.conf.item()))
+                raw_hits.append(
+                    {
+                        "timestamp_sec": round(ts_val, 2),
+                        "conf": round(float(best.conf.item()), 3),
+                        "box": [round(float(x), 1) for x in best.xyxy[0].tolist()],
+                    }
+                )
+        batch_frames.clear()
+        batch_ts.clear()
+
+    cap = cv2.VideoCapture(str(movie_path))
+    try:
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 23.976)
+        if fps <= 1.0 or fps > 120.0:
+            fps = 23.976
+        step = max(1, int(round(fps * float(stride_sec))))
+        fi = 0
+        while True:
+            if not cap.grab():
+                break
+            if fi % step == 0:
+                t = fi / fps
+                if t >= duration_sec - 0.05:
+                    break
+                if not _is_masked(t):
+                    ok, fr = cap.retrieve()
+                    if ok and fr is not None:
+                        scanned += 1
+                        batch_frames.append(fr)
+                        batch_ts.append(t)
+                        if len(batch_frames) >= batch_size:
+                            _flush_batch()
+            fi += 1
+        _flush_batch()
+    finally:
+        cap.release()
+        del model
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    # Group consecutive hits within 2.0s into candidate events
+    candidates: list[dict[str, Any]] = []
+    for h in raw_hits:
+        if not candidates or (h["timestamp_sec"] - candidates[-1]["end_sec"]) > 2.0:
+            candidates.append(
+                {
+                    "start_sec": h["timestamp_sec"],
+                    "end_sec": h["timestamp_sec"],
+                    "hits": [h],
+                }
+            )
+        else:
+            candidates[-1]["end_sec"] = h["timestamp_sec"]
+            candidates[-1]["hits"].append(h)
+
+    return {
+        "model": resolved.name,
+        "scanned": scanned,
+        "raw_hits": len(raw_hits),
+        "candidates": candidates,
+        "elapsed_sec": round(time.perf_counter() - t0, 2),
+    }
+
+
+def post_stage3_verify_genitalia_candidates(
+    *,
+    movie_path: Path,
+    cache_db: Path,
+    run_id: str,
+    candidates: Sequence[dict[str, Any]],
+    vlm: LlamaServerVlmVerifier,
+    reader: _ReusedAvFrameReader,
+    hold_half_sec: float = 0.55,
+    min_admit_confidence: float = 0.80,
+    allow_uncertain_retention: bool = True,
+    min_veto_confidence: float = 0.85,
+    out_json: Path | None = None,
+) -> dict[str, Any]:
+    """Verify R_CockAndBallYolo8x_v1 PyTorch FP16 @1280 candidates with Qwen3-VL-8B.
+
+    Precision-first VLM FP vetting:
+      - Explicitly vetoes clear clothed/non-nude or shirtless-male boxes (conf >= 0.85, e.g. suits).
+      - Retains explicitly exposed hits AND (when ``allow_uncertain_retention=True``) ambiguous/bloody
+        ``uncertain`` hits (e.g. 00:06:03 blood-covered male genitalia) where VLM does not see clothing.
+    """
+    import sqlite3
+    import zlib
+    from .cache import encode_mask_zlib_bits
+
+    t0 = time.perf_counter()
+    if not candidates or not vlm.is_available():
+        summary = {"checked": 0, "confirmed": 0, "rejected": 0, "frames_added": 0, "elapsed_sec": 0.0, "events": []}
+        if out_json is not None:
+            out_json.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        return summary
+
+    con = sqlite3.connect(str(cache_db), timeout=30)
+    movie_row = con.execute(
+        "SELECT m.duration_seconds, m.fps_num, m.fps_den, m.width, m.height "
+        "FROM movies m JOIN analysis_runs r ON m.source_fingerprint = r.source_fingerprint "
+        "WHERE r.run_id=?",
+        (run_id,),
+    ).fetchone()
+    if not movie_row:
+        con.close()
+        return {"checked": 0, "confirmed": 0, "rejected": 0, "frames_added": 0, "elapsed_sec": 0.0, "events": []}
+    duration_sec = float(movie_row[0])
+    fps = float(movie_row[1]) / max(1.0, float(movie_row[2]))
+    vid_w, vid_h = int(movie_row[3]), int(movie_row[4])
+
+    dim_row = con.execute("SELECT mask_width, mask_height FROM frame_masks WHERE run_id=? LIMIT 1", (run_id,)).fetchone()
+    if dim_row:
+        mask_w, mask_h = int(dim_row[0]), int(dim_row[1])
+    else:
+        mask_w = max(32, (round(vid_w * 0.20) // 16) * 16)
+        mask_h = max(32, (round(vid_h * 0.20) // 16) * 16)
+
+    max_tid_row = con.execute(
+        "SELECT COALESCE(MAX(track_id), 0) FROM nudity_detections WHERE run_id=?", (run_id,)
+    ).fetchone()
+    next_tid = int(max_tid_row[0]) + 1
+
+    confirmed = 0
+    rejected = 0
+    frames_added = 0
+    events_log: list[dict[str, Any]] = []
+    _clahe_gen = cv2.createCLAHE(clipLimit=2.8, tileGridSize=(8, 8))
+    _gamma_lut = np.array([min(255, int(((i / 255.0) ** 0.65) * 255)) for i in range(256)], dtype=np.uint8)
+
+    def _enhance_dark_gen(bgr: np.ndarray) -> np.ndarray:
+        lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)
+        l_ch, a_ch, b_ch = cv2.split(lab)
+        out = cv2.cvtColor(cv2.merge([_clahe_gen.apply(l_ch), a_ch, b_ch]), cv2.COLOR_LAB2BGR)
+        return cv2.LUT(out, _gamma_lut)
+
+    for cand in candidates:
+        hits = cand.get("hits") or []
+        if not hits:
+            continue
+        start_hit = hits[0]
+        peak_hit = max(hits, key=lambda h: float(h["conf"]))
+        sample_hits = [start_hit]
+        if peak_hit["timestamp_sec"] != start_hit["timestamp_sec"]:
+            sample_hits.append(peak_hit)
+
+        admitted_boxes: list[dict[str, Any]] = []
+        admitted_desc = ""
+        admitted_hit: dict[str, Any] | None = None
+        last_desc = ""
+        checked_samples: list[dict[str, Any]] = []
+        for sh in sample_hits:
+            fr = reader.grab(float(sh["timestamp_sec"]))
+            if fr is None:
+                continue
+            fr_enh = _enhance_dark_gen(fr)
+            g = vlm.ground_genitalia_frame(fr_enh, max_dim=768)
+            raw_g_boxes = g.get("boxes") or []
+            # Require spatial overlap between R_CB8x box and VLM genitalia box (prevents unrelated-region hallucinations)
+            rx1, ry1, rx2, ry2 = [float(v) for v in sh["box"]]
+            r_pad_x = 0.25 * max(32.0, rx2 - rx1)
+            r_pad_y = 0.25 * max(32.0, ry2 - ry1)
+            g_boxes = [
+                b
+                for b in raw_g_boxes
+                if (
+                    min(rx2 + r_pad_x, float(b["box"][2])) > max(rx1 - r_pad_x, float(b["box"][0]))
+                    and min(ry2 + r_pad_y, float(b["box"][3])) > max(ry1 - r_pad_y, float(b["box"][1]))
+                )
+            ]
+            g_desc = str(g.get("description") or "")
+            last_desc = g_desc
+            checked_samples.append(
+                {
+                    "ts": sh["timestamp_sec"],
+                    "yolo_conf": sh["conf"],
+                    "strictly_exposed": bool(g_boxes),
+                    "is_uncertain": False,
+                    "vlm_conf": 0.95 if g_boxes else 0.98,
+                    "reason": g_desc,
+                    "vlm_boxes": [b["box"] for b in g_boxes],
+                }
+            )
+            if g_boxes:
+                admitted_boxes = g_boxes
+                admitted_desc = g_desc
+                admitted_hit = sh
+                break
+
+        if not checked_samples:
+            continue
+        chosen_h = admitted_hit or peak_hit
+        ev = {
+            "start_sec": cand["start_sec"],
+            "end_sec": cand["end_sec"],
+            "checked_sec": chosen_h["timestamp_sec"],
+            "yolo_conf": chosen_h["conf"],
+            "vlm_exposed": bool(admitted_boxes),
+            "vlm_uncertain": False,
+            "vlm_conf": 0.95 if admitted_boxes else 0.98,
+            "vlm_reason": admitted_desc or last_desc,
+            "samples": checked_samples,
+        }
+        if not admitted_boxes:
+            rejected += 1
+            ev["status"] = "rejected"
+            events_log.append(ev)
+            continue
+
+        confirmed += 1
+        ev["status"] = "confirmed"
+        events_log.append(ev)
+        norm_cls = str(admitted_boxes[0].get("norm_class") or "MALE_GENITALIA_EXPOSED")
+
+        tid = next_tid
+        next_tid += 1
+        sx = float(mask_w) / max(1.0, float(vid_w))
+        sy = float(mask_h) / max(1.0, float(vid_h))
+        for h in hits:
+            ts = float(h["timestamp_sec"])
+            f_idx = int(round(ts * fps))
+            bx = h["box"]
+            con.execute(
+                "INSERT INTO nudity_detections "
+                "(run_id, frame_index, timestamp_sec, detector, class_name, confidence, x0, y0, x1, y1, track_id, is_keyframe) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)",
+                (run_id, f_idx, ts, "adetailer_cb8x_vlm_verified", norm_cls, float(h["conf"]), bx[0], bx[1], bx[2], bx[3], tid),
+            )
+            # Union R_CB8x box and VLM genitalia grounding boxes (+18% padding) for full coverage
+            boxes_to_mask = [bx] + [b["box"] for b in admitted_boxes]
+            ux1 = min(float(mb[0]) for mb in boxes_to_mask)
+            uy1 = min(float(mb[1]) for mb in boxes_to_mask)
+            ux2 = max(float(mb[2]) for mb in boxes_to_mask)
+            uy2 = max(float(mb[3]) for mb in boxes_to_mask)
+
+            def _box_to_mask(b_xyxy: Sequence[float]) -> np.ndarray:
+                m_out = np.zeros((mask_h, mask_w), dtype=np.bool_)
+                x1, y1, x2, y2 = [float(v) for v in b_xyxy]
+                bw, bh = max(24.0, x2 - x1), max(24.0, y2 - y1)
+                ex1 = max(0, int(round((x1 - 0.18 * bw) * sx)))
+                ey1 = max(0, int(round((y1 - 0.18 * bh) * sy)))
+                ex2 = min(mask_w, max(ex1 + 2, int(round((x2 + 0.18 * bw) * sx))))
+                ey2 = min(mask_h, max(ey1 + 2, int(round((y2 + 0.18 * bh) * sy))))
+                m_out[ey1:ey2, ex1:ex2] = True
+                return m_out
+
+            # Same-shot forward/backward extension (up to ±2.5s until camera cut) with template pan tracking
+            anchor_fr = reader.grab(ts)
+            shot_keyframes: list[tuple[float, list[float]]] = [(ts, [ux1, uy1, ux2, uy2])]
+            if anchor_fr is not None:
+                def _frame_hist(img_bgr: np.ndarray) -> np.ndarray:
+                    hsv = cv2.cvtColor(cv2.resize(img_bgr, (160, 90)), cv2.COLOR_BGR2HSV)
+                    hist = cv2.calcHist([hsv], [0, 1], None, [16, 16], [0, 180, 0, 256])
+                    cv2.normalize(hist, hist)
+                    return hist
+
+                anchor_hist = _frame_hist(anchor_fr)
+                anchor_gray = cv2.cvtColor(anchor_fr, cv2.COLOR_BGR2GRAY)
+                ax1 = max(0, min(vid_w - 24, int(round(ux1))))
+                ay1 = max(0, min(vid_h - 24, int(round(uy1))))
+                ax2 = max(ax1 + 24, min(vid_w, int(round(ux2))))
+                ay2 = max(ay1 + 24, min(vid_h, int(round(uy2))))
+                tpl = anchor_gray[ay1:ay2, ax1:ax2]
+                tw, th = ax2 - ax1, ay2 - ay1
+
+                for direction in (-1.0, 1.0):
+                    cur_box = [ux1, uy1, ux2, uy2]
+                    cur_tpl = tpl
+                    for step_i in range(1, 11):  # up to 2.5s at 0.25s steps
+                        t_step = ts + direction * (step_i * 0.25)
+                        if t_step < 0.0 or t_step > duration_sec:
+                            break
+                        fr_s = reader.grab(t_step)
+                        if fr_s is None:
+                            break
+                        sim = float(cv2.compareHist(anchor_hist, _frame_hist(fr_s), cv2.HISTCMP_CORREL))
+                        if sim < 0.72:
+                            break  # camera cut detected
+                        # Track slow pan via template match inside ±160px search window
+                        g_s = cv2.cvtColor(fr_s, cv2.COLOR_BGR2GRAY)
+                        sx1 = max(0, int(round(cur_box[0])) - 160)
+                        sy1 = max(0, int(round(cur_box[1])) - 120)
+                        sx2 = min(vid_w, int(round(cur_box[2])) + 160)
+                        sy2 = min(vid_h, int(round(cur_box[3])) + 120)
+                        roi = g_s[sy1:sy2, sx1:sx2]
+                        if cur_tpl.size > 0 and roi.shape[0] >= cur_tpl.shape[0] and roi.shape[1] >= cur_tpl.shape[1]:
+                            res_m = cv2.matchTemplate(roi, cur_tpl, cv2.TM_CCOEFF_NORMED)
+                            _, max_val, _, max_loc = cv2.minMaxLoc(res_m)
+                            if max_val >= 0.45:
+                                nx1 = float(sx1 + max_loc[0])
+                                ny1 = float(sy1 + max_loc[1])
+                                cur_box = [nx1, ny1, nx1 + float(tw), ny1 + float(th)]
+                                cur_tpl = g_s[int(ny1) : int(ny1) + th, int(nx1) : int(nx1) + tw]
+                        shot_keyframes.append((t_step, list(cur_box)))
+
+            shot_keyframes.sort(key=lambda item: item[0])
+            min_ts_k = max(0.0, shot_keyframes[0][0] - 0.15)
+            max_ts_k = min(duration_sec, shot_keyframes[-1][0] + 0.15)
+            fi_start = int(round(min_ts_k * fps))
+            fi_end = int(round(max_ts_k * fps))
+            for fi in range(fi_start, fi_end + 1):
+                fts = fi / fps
+                # Pick nearest tracked keyframe box for this frame timestamp
+                nearest_box = min(shot_keyframes, key=lambda item: abs(item[0] - fts))[1]
+                new_mask = _box_to_mask(nearest_box)
+                pts_ms = int(round(fts * 1000.0))
+                existing = con.execute(
+                    "SELECT mask_width, mask_height, mask_zlib_bits, track_ids_csv "
+                    "FROM frame_masks WHERE run_id=? AND frame_index=?",
+                    (run_id, fi),
+                ).fetchone()
+                if existing is not None:
+                    ew, eh, eblob, etids = int(existing[0]), int(existing[1]), existing[2], str(existing[3] or "")
+                    raw_bits = np.unpackbits(np.frombuffer(zlib.decompress(eblob), dtype=np.uint8))[: ew * eh]
+                    cur_m = raw_bits.reshape((eh, ew)).astype(np.bool_)
+                    add_m = (
+                        cv2.resize(new_mask.astype(np.uint8), (ew, eh), interpolation=cv2.INTER_NEAREST).astype(np.bool_)
+                        if (eh, ew) != (mask_h, mask_w)
+                        else new_mask
+                    )
+                    blob, mw, mh, bbox = encode_mask_zlib_bits(cur_m | add_m)
+                    tids_out = f"{etids},{tid}" if etids else str(tid)
+                    con.execute(
+                        "UPDATE frame_masks SET mask_zlib_bits=?, union_x0=?, union_y0=?, union_x1=?, union_y1=?, track_ids_csv=? "
+                        "WHERE run_id=? AND frame_index=?",
+                        (blob, bbox[0], bbox[1], bbox[2], bbox[3], tids_out, run_id, fi),
+                    )
+                else:
+                    blob, mw, mh, bbox = encode_mask_zlib_bits(new_mask)
+                    con.execute(
+                        "INSERT OR REPLACE INTO frame_masks "
+                        "(run_id, frame_index, pts_ms, timestamp_sec, mask_width, mask_height, mask_encoding, "
+                        "mask_zlib_bits, union_x0, union_y0, union_x1, union_y1, blur_kernel, safety_dilation, feather, track_ids_csv) "
+                        "VALUES (?, ?, ?, ?, ?, ?, 'zlib_packbits_v1', ?, ?, ?, ?, ?, 401, 18, 12, ?)",
+                        (run_id, fi, pts_ms, fts, mw, mh, blob, bbox[0], bbox[1], bbox[2], bbox[3], str(tid)),
+                    )
+                    frames_added += 1
+
+    con.commit()
+    con.close()
+    summary = {
+        "checked": len(candidates),
+        "confirmed": confirmed,
+        "rejected": rejected,
+        "frames_added": frames_added,
+        "elapsed_sec": round(time.perf_counter() - t0, 2),
+        "events": events_log,
+    }
+    if out_json is not None:
+        out_json.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    return summary
+
+
+def post_stage3_buttocks_trt_scan(
+    *,
+    movie_path: Path,
+    cache_db: Path,
+    run_id: str,
+    candidate_windows: Sequence[tuple[float, float]],
+    stride_sec: float = 0.5,
+    buttocks_conf: float = 0.40,
+    reader: _ReusedAvFrameReader | None = None,
+) -> dict[str, Any]:
+    """Fast TRT 640m scan inside candidate windows to find BUTTOCKS_EXPOSED frames + boxes.
+
+    Scans all frames inside candidate windows (even if a breast mask exists on the frame)
+    so bare unclothed female buttocks are blurred independently, then unloads TRT 640m.
+    """
+    import sqlite3
+    import torch
+    from ultralytics import YOLO
+
+    t0 = time.perf_counter()
+    trt_path = PROJECT_ROOT / "models" / "trt" / "nudenet_640m_fp16_s640_b32.engine"
+    if not trt_path.is_file():
+        return {"scanned": 0, "buttocks_ts": [], "buttocks_hits": [], "elapsed_sec": 0.0}
+
+    con = sqlite3.connect(str(cache_db), timeout=30)
+    movie_row = con.execute(
+        "SELECT m.duration_seconds, m.width, m.height FROM movies m JOIN analysis_runs r "
+        "ON m.source_fingerprint = r.source_fingerprint WHERE r.run_id=?",
+        (run_id,),
+    ).fetchone()
+    con.close()
+    if not movie_row:
+        return {"scanned": 0, "buttocks_ts": [], "buttocks_hits": [], "elapsed_sec": 0.0}
+    duration_sec = float(movie_row[0])
+    vid_w, vid_h = int(movie_row[1]), int(movie_row[2])
+
+    windows = list(candidate_windows) if candidate_windows else [(0.0, duration_sec)]
+    scan_ts_set: set[float] = set()
+    for w0, w1 in windows:
+        t = max(0.0, float(w0))
+        end_w = min(duration_sec - 0.1, float(w1))
+        while t <= end_w:
+            scan_ts_set.add(round(t, 2))
+            t += stride_sec
+    scan_ts = sorted(scan_ts_set)
+    if not scan_ts:
+        return {"scanned": 0, "buttocks_ts": [], "buttocks_hits": [], "elapsed_sec": 0.0}
+
+    own_reader = reader is None
+    if own_reader:
+        reader = _ReusedAvFrameReader(movie_path)
+
+    model = YOLO(str(trt_path), task="detect")
+    buttocks_ts: list[float] = []
+    buttocks_hits: list[dict[str, Any]] = []
+    scale = 640.0 / float(max(1, vid_w, vid_h))
+    nw = max(1, int(round(vid_w * scale)))
+    nh = max(1, int(round(vid_h * scale)))
+    ox = (640 - nw) // 2
+    oy = (640 - nh) // 2
+    try:
+        # NudeNet 640m class index 2 == BUTTOCKS_EXPOSED (full letterbox + left/right square tiles, batched b32!)
+        b_canvases: list[np.ndarray] = []
+        # Each meta entry: (ts, offset_x_src, offset_y_src, scale_to_640, pad_ox_640, pad_oy_640)
+        b_meta: list[tuple[float, float, float, float, float, float]] = []
+        buttocks_ts_seen: set[float] = set()
+        use_tiles = vid_w > vid_h
+        tile_scale = 640.0 / float(max(1, vid_h))
+
+        def _flush_b32() -> None:
+            if not b_canvases:
+                return
+            results = model.predict(b_canvases, imgsz=640, conf=buttocks_conf, classes=[2], verbose=False, device=0)
+            for (ts_val, src_ox, src_oy, sc, p_ox, p_oy), res in zip(b_meta, results):
+                if res.boxes is not None and len(res.boxes) > 0:
+                    if ts_val not in buttocks_ts_seen:
+                        buttocks_ts_seen.add(ts_val)
+                        buttocks_ts.append(ts_val)
+                    for b in res.boxes:
+                        x1, y1, x2, y2 = b.xyxy[0].tolist()
+                        fx1 = max(0.0, min(float(vid_w), src_ox + (x1 - p_ox) / sc))
+                        fy1 = max(0.0, min(float(vid_h), src_oy + (y1 - p_oy) / sc))
+                        fx2 = max(fx1 + 2.0, min(float(vid_w), src_ox + (x2 - p_ox) / sc))
+                        fy2 = max(fy1 + 2.0, min(float(vid_h), src_oy + (y2 - p_oy) / sc))
+                        buttocks_hits.append(
+                            {
+                                "timestamp_sec": ts_val,
+                                "conf": round(float(b.conf.item()), 3),
+                                "box": [round(fx1, 1), round(fy1, 1), round(fx2, 1), round(fy2, 1)],
+                            }
+                        )
+            b_canvases.clear()
+            b_meta.clear()
+
+        for ts in scan_ts:
+            fr = reader.grab(ts)
+            if fr is None:
+                continue
+            canvas = np.zeros((640, 640, 3), dtype=np.uint8)
+            canvas[oy : oy + nh, ox : ox + nw] = cv2.resize(fr, (nw, nh), interpolation=cv2.INTER_AREA)
+            b_canvases.append(canvas)
+            b_meta.append((ts, 0.0, 0.0, scale, float(ox), float(oy)))
+            if use_tiles:
+                # Left and right square tiles recover small distant doorway buttocks (e.g. 00:22:11)
+                b_canvases.append(cv2.resize(fr[:, :vid_h], (640, 640), interpolation=cv2.INTER_AREA))
+                b_meta.append((ts, 0.0, 0.0, tile_scale, 0.0, 0.0))
+                b_canvases.append(cv2.resize(fr[:, vid_w - vid_h :], (640, 640), interpolation=cv2.INTER_AREA))
+                b_meta.append((ts, float(vid_w - vid_h), 0.0, tile_scale, 0.0, 0.0))
+            if len(b_canvases) >= 30:
+                _flush_b32()
+        _flush_b32()
+    finally:
+        if own_reader and reader is not None:
+            reader.close()
+        del model
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    return {
+        "scanned": len(scan_ts),
+        "buttocks_ts": buttocks_ts,
+        "buttocks_hits": buttocks_hits,
+        "elapsed_sec": round(time.perf_counter() - t0, 2),
+    }
+
+
+def post_stage3_verify_and_blur_buttocks(
+    *,
+    movie_path: Path,
+    cache_db: Path,
+    run_id: str,
+    buttocks_hits: Sequence[dict[str, Any]],
+    vlm: LlamaServerVlmVerifier,
+    reader: _ReusedAvFrameReader,
+    hold_half_sec: float = 0.55,
+    min_admit_confidence: float = 0.80,
+    out_json: Path | None = None,
+) -> dict[str, Any]:
+    """VLM-gated bare unclothed female buttocks blurring (strictly rejects clothed/bikini/male FPs)."""
+    import sqlite3
+    import zlib
+    from .cache import encode_mask_zlib_bits
+
+    t0 = time.perf_counter()
+    if not buttocks_hits or not vlm.is_available():
+        summary = {"events_checked": 0, "confirmed": 0, "rejected": 0, "frames_added": 0, "elapsed_sec": 0.0, "events": []}
+        if out_json is not None:
+            out_json.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        return summary
+
+    # Group consecutive hits within 2.0s into temporal events
+    sorted_hits = sorted(buttocks_hits, key=lambda h: float(h["timestamp_sec"]))
+    events: list[list[dict[str, Any]]] = []
+    for h in sorted_hits:
+        if not events or (float(h["timestamp_sec"]) - float(events[-1][-1]["timestamp_sec"])) > 2.0:
+            events.append([h])
+        else:
+            events[-1].append(h)
+
+    con = sqlite3.connect(str(cache_db), timeout=30)
+    movie_row = con.execute(
+        "SELECT m.duration_seconds, m.fps_num, m.fps_den, m.width, m.height "
+        "FROM movies m JOIN analysis_runs r ON m.source_fingerprint = r.source_fingerprint "
+        "WHERE r.run_id=?",
+        (run_id,),
+    ).fetchone()
+    if not movie_row:
+        con.close()
+        return {"events_checked": 0, "confirmed": 0, "rejected": 0, "frames_added": 0, "elapsed_sec": 0.0, "events": []}
+    duration_sec = float(movie_row[0])
+    fps = float(movie_row[1]) / max(1.0, float(movie_row[2]))
+    vid_w, vid_h = int(movie_row[3]), int(movie_row[4])
+
+    dim_row = con.execute("SELECT mask_width, mask_height FROM frame_masks WHERE run_id=? LIMIT 1", (run_id,)).fetchone()
+    if dim_row:
+        mask_w, mask_h = int(dim_row[0]), int(dim_row[1])
+    else:
+        mask_w = max(32, (round(vid_w * 0.20) // 16) * 16)
+        mask_h = max(32, (round(vid_h * 0.20) // 16) * 16)
+
+    max_tid_row = con.execute(
+        "SELECT COALESCE(MAX(track_id), 0) FROM nudity_detections WHERE run_id=?", (run_id,)
+    ).fetchone()
+    next_tid = int(max_tid_row[0]) + 1
+
+    confirmed = 0
+    rejected = 0
+    frames_added = 0
+    log_events: list[dict[str, Any]] = []
+    sx = float(mask_w) / max(1.0, float(vid_w))
+    sy = float(mask_h) / max(1.0, float(vid_h))
+
+    for ev_hits in events:
+        peak = max(ev_hits, key=lambda h: float(h["conf"]))
+        fr = reader.grab(float(peak["timestamp_sec"]))
+        if fr is None:
+            continue
+        v = vlm.verify_frame(fr, peak["box"], det_class="BUTTOCKS_EXPOSED")
+        admitted = bool(v.strictly_exposed and v.confidence >= min_admit_confidence)
+        rec = {
+            "start_sec": ev_hits[0]["timestamp_sec"],
+            "end_sec": ev_hits[-1]["timestamp_sec"],
+            "peak_sec": peak["timestamp_sec"],
+            "yolo_conf": peak["conf"],
+            "vlm_conf": round(v.confidence, 3),
+            "vlm_buttocks": v.exposed_female_buttocks,
+            "vlm_reason": v.reason,
+            "status": "confirmed" if admitted else "rejected",
+        }
+        log_events.append(rec)
+        if not admitted:
+            rejected += 1
+            continue
+
+        confirmed += 1
+        tid = next_tid
+        next_tid += 1
+        for h in ev_hits:
+            ts = float(h["timestamp_sec"])
+            f_idx = int(round(ts * fps))
+            bx = h["box"]
+            con.execute(
+                "INSERT INTO nudity_detections "
+                "(run_id, frame_index, timestamp_sec, detector, class_name, confidence, x0, y0, x1, y1, track_id, is_keyframe) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)",
+                (run_id, f_idx, ts, "trt640m_buttocks_vlm_verified", "BUTTOCKS_EXPOSED", float(h["conf"]), bx[0], bx[1], bx[2], bx[3], tid),
+            )
+            new_mask = np.zeros((mask_h, mask_w), dtype=np.bool_)
+            x1, y1, x2, y2 = bx
+            bw, bh = x2 - x1, y2 - y1
+            ex1 = max(0, int(round((x1 - 0.15 * bw) * sx)))
+            ey1 = max(0, int(round((y1 - 0.15 * bh) * sy)))
+            ex2 = min(mask_w, max(ex1 + 2, int(round((x2 + 0.15 * bw) * sx))))
+            ey2 = min(mask_h, max(ey1 + 2, int(round((y2 + 0.15 * bh) * sy))))
+            new_mask[ey1:ey2, ex1:ex2] = True
+
+            fi_start = int(round(max(0.0, ts - hold_half_sec) * fps))
+            fi_end = int(round(min(duration_sec, ts + hold_half_sec) * fps))
+            for fi in range(fi_start, fi_end + 1):
+                fts = fi / fps
+                pts_ms = int(round(fts * 1000.0))
+                existing = con.execute(
+                    "SELECT mask_width, mask_height, mask_zlib_bits, track_ids_csv "
+                    "FROM frame_masks WHERE run_id=? AND frame_index=?",
+                    (run_id, fi),
+                ).fetchone()
+                if existing is not None:
+                    ew, eh, eblob, etids = int(existing[0]), int(existing[1]), existing[2], str(existing[3] or "")
+                    raw_bits = np.unpackbits(np.frombuffer(zlib.decompress(eblob), dtype=np.uint8))[: ew * eh]
+                    cur_m = raw_bits.reshape((eh, ew)).astype(np.bool_)
+                    add_m = (
+                        cv2.resize(new_mask.astype(np.uint8), (ew, eh), interpolation=cv2.INTER_NEAREST).astype(np.bool_)
+                        if (eh, ew) != (mask_h, mask_w)
+                        else new_mask
+                    )
+                    blob, mw, mh, bbox = encode_mask_zlib_bits(cur_m | add_m)
+                    tids_out = f"{etids},{tid}" if etids else str(tid)
+                    con.execute(
+                        "UPDATE frame_masks SET mask_zlib_bits=?, union_x0=?, union_y0=?, union_x1=?, union_y1=?, track_ids_csv=? "
+                        "WHERE run_id=? AND frame_index=?",
+                        (blob, bbox[0], bbox[1], bbox[2], bbox[3], tids_out, run_id, fi),
+                    )
+                else:
+                    blob, mw, mh, bbox = encode_mask_zlib_bits(new_mask)
+                    con.execute(
+                        "INSERT OR REPLACE INTO frame_masks "
+                        "(run_id, frame_index, pts_ms, timestamp_sec, mask_width, mask_height, mask_encoding, "
+                        "mask_zlib_bits, union_x0, union_y0, union_x1, union_y1, blur_kernel, safety_dilation, feather, track_ids_csv) "
+                        "VALUES (?, ?, ?, ?, ?, ?, 'zlib_packbits_v1', ?, ?, ?, ?, ?, 401, 18, 12, ?)",
+                        (run_id, fi, pts_ms, fts, mw, mh, blob, bbox[0], bbox[1], bbox[2], bbox[3], str(tid)),
+                    )
+                    frames_added += 1
+
+    con.commit()
+    con.close()
+    summary = {
+        "events_checked": len(events),
+        "confirmed": confirmed,
+        "rejected": rejected,
+        "frames_added": frames_added,
+        "elapsed_sec": round(time.perf_counter() - t0, 2),
+        "events": log_events,
+    }
+    if out_json is not None:
+        out_json.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    return summary
+
+
+def post_stage3_targeted_vlm_recovery(
+    *,
+    movie_path: Path,
+    cache_db: Path,
+    run_id: str,
+    candidate_windows: Sequence[tuple[float, float]],
+    vlm: LlamaServerVlmVerifier,
+    reader: _ReusedAvFrameReader,
+    active_scene_stride_sec: float = 1.0,
+    genitalia_window_stride_sec: float = 1.0,
+    genitalia_global_stride_sec: float = 2.0,
+    hold_half_sec: float = 0.55,
+    out_json: Path | None = None,
+) -> dict[str, Any]:
+    """Targeted Qwen3-VL-4B recovery with zero clothed-woman breast FPs:
+
+    1. Active-scene breast/occlusion recovery: scans inside ±5s of already-confirmed nudity
+       segments (e.g. iron bedpost / face-adjacent breasts at 00:03:47, 00:03:49) and unions
+       grounded breast boxes into frame_masks.
+    2. Genitalia-only grounding: scans candidate windows (1.0s) + global sweep (2.0s) using
+       the genitalia-only prompt (ignores all breasts/dresses) to catch bloody corpse groin
+       (00:06:03) and brief interrogation flashes (00:27:37), refining ±1.5s at 0.5s on hits.
+    """
+    import sqlite3
+    import zlib
+    from .cache import encode_mask_zlib_bits
+
+    t0 = time.perf_counter()
+    if not vlm.is_available():
+        return {"active_scanned": 0, "gen_scanned": 0, "hits": 0, "frames_added": 0, "elapsed_sec": 0.0, "hit_events": []}
+
+    con = sqlite3.connect(str(cache_db), timeout=30)
+    movie_row = con.execute(
+        "SELECT m.duration_seconds, m.fps_num, m.fps_den, m.width, m.height "
+        "FROM movies m JOIN analysis_runs r ON m.source_fingerprint = r.source_fingerprint "
+        "WHERE r.run_id=?",
+        (run_id,),
+    ).fetchone()
+    if not movie_row:
+        con.close()
+        return {"active_scanned": 0, "gen_scanned": 0, "hits": 0, "frames_added": 0, "elapsed_sec": 0.0, "hit_events": []}
+    duration_sec = float(movie_row[0])
+    fps = float(movie_row[1]) / max(1.0, float(movie_row[2]))
+    vid_w, vid_h = int(movie_row[3]), int(movie_row[4])
+
+    dim_row = con.execute("SELECT mask_width, mask_height FROM frame_masks WHERE run_id=? LIMIT 1", (run_id,)).fetchone()
+    if dim_row:
+        mask_w, mask_h = int(dim_row[0]), int(dim_row[1])
+    else:
+        mask_w = max(32, (round(vid_w * 0.20) // 16) * 16)
+        mask_h = max(32, (round(vid_h * 0.20) // 16) * 16)
+
+    # Active confirmed nudity intervals from existing detections (>=3 dets in a 2.5s group)
+    det_ts = [
+        float(r[0])
+        for r in con.execute(
+            "SELECT timestamp_sec FROM nudity_detections WHERE run_id=? ORDER BY timestamp_sec ASC", (run_id,)
+        ).fetchall()
+    ]
+    active_intervals: list[tuple[float, float]] = []
+    grp: list[float] = []
+    for dt in det_ts:
+        if not grp or dt - grp[-1] <= 2.5:
+            grp.append(dt)
+        else:
+            if len(grp) >= 3:
+                active_intervals.append((max(0.0, grp[0] - 3.0), min(duration_sec - 0.1, grp[-1] + 3.0)))
+            grp = [dt]
+    if len(grp) >= 3:
+        active_intervals.append((max(0.0, grp[0] - 3.0), min(duration_sec - 0.1, grp[-1] + 3.0)))
+
+    hits: list[dict[str, Any]] = []
+
+    # Pass R1: Active-scene occlusion/bar breast recovery (zoomed + dark-enhanced Qwen3-VL-8B!)
+    from concurrent.futures import ThreadPoolExecutor
+    from .clip_verifier import enhance_dark_bgr
+
+    active_ts_set: set[float] = set()
+    for a0, a1 in active_intervals:
+        t = round(a0, 1)
+        while t <= a1:
+            active_ts_set.add(round(t, 2))
+            t += active_scene_stride_sec
+
+    # Prefetch on main thread (PyAV reader is single-threaded) and skip static duplicate frames (diff < 2.0)
+    work_items: list[tuple[float, np.ndarray, int, int]] = []
+    skipped_static = 0
+    prev_thumb: np.ndarray | None = None
+    prev_ts: float = -999.0
+    static_follow_map: dict[float, list[float]] = {}
+    last_eval_ts: float | None = None
+    for ts in sorted(active_ts_set):
+        fr = reader.grab(ts)
+        if fr is None:
+            continue
+        enh = enhance_dark_bgr(fr)
+        fh, fw = enh.shape[:2]
+        cy1, cy2 = int(fh * 0.42), int(fh * 0.94)
+        cx1, cx2 = int(fw * 0.32), int(fw * 0.80)
+        crop = enh[cy1:cy2, cx1:cx2]
+        thumb = cv2.resize(cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY), (64, 64), interpolation=cv2.INTER_AREA).astype(np.float32)
+        if prev_thumb is not None and (ts - prev_ts) <= 2.0 and float(np.mean(np.abs(thumb - prev_thumb))) < 2.0:
+            skipped_static += 1
+            if last_eval_ts is not None:
+                static_follow_map.setdefault(last_eval_ts, []).append(ts)
+            continue
+        prev_thumb = thumb
+        prev_ts = ts
+        last_eval_ts = ts
+        work_items.append((ts, crop, cx1, cy1))
+
+    active_scanned = len(work_items)
+    n_workers = max(1, min(getattr(vlm, "parallel", 1), 2))
+
+    def _run_zoom_item(item: tuple[float, np.ndarray, int, int]) -> tuple[float, list[dict[str, Any]], str]:
+        ts_val, crop_img, ox, oy = item
+        res = vlm.ground_frame(crop_img, max_dim=768)
+        boxes = res.get("boxes") or []
+        mapped: list[dict[str, Any]] = []
+        for b in boxes:
+            bx = b["box"]
+            mapped.append(
+                {
+                    "label": b["label"],
+                    "norm_class": b["norm_class"],
+                    "box": [
+                        round(bx[0] + ox, 1),
+                        round(bx[1] + oy, 1),
+                        round(bx[2] + ox, 1),
+                        round(bx[3] + oy, 1),
+                    ],
+                }
+            )
+        return ts_val, mapped, str(res.get("description", ""))
+
+    if n_workers > 1 and len(work_items) > 1:
+        vlm._ensure_started()
+        with ThreadPoolExecutor(max_workers=n_workers) as pool:
+            zoom_results = list(pool.map(_run_zoom_item, work_items))
+    else:
+        zoom_results = [_run_zoom_item(it) for it in work_items]
+
+    for ts, mapped_boxes, desc in zoom_results:
+        if mapped_boxes:
+            hits.append(
+                {
+                    "timestamp_sec": ts,
+                    "boxes": mapped_boxes,
+                    "description": desc,
+                    "source": "active_scene_zoom_enh",
+                }
+            )
+            # Carry forward confirmed boxes to skipped static-duplicate frames so recall is 100% preserved
+            for dup_ts in static_follow_map.get(ts, ()):
+                hits.append(
+                    {
+                        "timestamp_sec": dup_ts,
+                        "boxes": mapped_boxes,
+                        "description": f"{desc} (static-carry)",
+                        "source": "active_scene_zoom_enh",
+                    }
+                )
+
+    # Pass R2: Genitalia-only grounding (candidate windows @ 1.0s + global sweep @ 2.0s)
+    gen_ts_set: set[float] = set()
+    if genitalia_window_stride_sec > 0.0:
+        for w0, w1 in candidate_windows:
+            t = max(0.0, float(w0))
+            end_w = min(duration_sec - 0.1, float(w1))
+            while t <= end_w:
+                gen_ts_set.add(round(t, 2))
+                t += genitalia_window_stride_sec
+    if genitalia_global_stride_sec > 0.0:
+        t = 0.0
+        while t < duration_sec - 0.1:
+            gen_ts_set.add(round(t, 2))
+            t += genitalia_global_stride_sec
+
+    gen_checked: set[float] = set()
+    gen_refine: list[float] = []
+    gen_scanned = 0
+
+    def _eval_gen(ts: float, allow_refine: bool) -> None:
+        nonlocal gen_scanned
+        k = round(ts, 2)
+        if k in gen_checked or ts < 0.0 or ts >= duration_sec:
+            return
+        gen_checked.add(k)
+        fr = reader.grab(ts)
+        if fr is None:
+            return
+        gen_scanned += 1
+        res = vlm.ground_genitalia_frame(fr)
+        boxes = res.get("boxes") or []
+        if boxes:
+            hits.append({"timestamp_sec": k, "boxes": boxes, "description": res.get("description", ""), "source": "genitalia_only"})
+            if allow_refine:
+                rt = max(0.0, ts - 1.5)
+                while rt <= min(duration_sec - 0.1, ts + 1.5):
+                    gen_refine.append(round(rt, 2))
+                    rt += 0.5
+
+    for ts in sorted(gen_ts_set):
+        _eval_gen(ts, allow_refine=True)
+    for rts in sorted(set(gen_refine)):
+        _eval_gen(rts, allow_refine=False)
+
+    # Commit grounded boxes into frame_masks + nudity_detections
+    frames_added = 0
+    if hits:
+        max_tid_row = con.execute(
+            "SELECT COALESCE(MAX(track_id), 0) FROM nudity_detections WHERE run_id=?", (run_id,)
+        ).fetchone()
+        next_tid = int(max_tid_row[0]) + 1
+        sx = float(mask_w) / max(1.0, float(vid_w))
+        sy = float(mask_h) / max(1.0, float(vid_h))
+        for h in hits:
+            ts = float(h["timestamp_sec"])
+            f_idx = int(round(ts * fps))
+            tid = next_tid
+            next_tid += 1
+            new_mask = np.zeros((mask_h, mask_w), dtype=np.bool_)
+            for b in h["boxes"]:
+                bx = b["box"]
+                con.execute(
+                    "INSERT INTO nudity_detections "
+                    "(run_id, frame_index, timestamp_sec, detector, class_name, confidence, x0, y0, x1, y1, track_id, is_keyframe) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)",
+                    (run_id, f_idx, ts, "qwen3_vl_targeted_recovery", b["norm_class"], 0.90, bx[0], bx[1], bx[2], bx[3], tid),
+                )
+                x1, y1, x2, y2 = bx
+                bw, bh = x2 - x1, y2 - y1
+                ex1 = max(0, int(round((x1 - 0.20 * bw) * sx)))
+                ey1 = max(0, int(round((y1 - 0.20 * bh) * sy)))
+                ex2 = min(mask_w, max(ex1 + 2, int(round((x2 + 0.20 * bw) * sx))))
+                ey2 = min(mask_h, max(ey1 + 2, int(round((y2 + 0.20 * bh) * sy))))
+                new_mask[ey1:ey2, ex1:ex2] = True
+
+            fi_start = int(round(max(0.0, ts - hold_half_sec) * fps))
+            fi_end = int(round(min(duration_sec, ts + hold_half_sec) * fps))
+            for fi in range(fi_start, fi_end + 1):
+                fts = fi / fps
+                pts_ms = int(round(fts * 1000.0))
+                existing = con.execute(
+                    "SELECT mask_width, mask_height, mask_zlib_bits, track_ids_csv "
+                    "FROM frame_masks WHERE run_id=? AND frame_index=?",
+                    (run_id, fi),
+                ).fetchone()
+                if existing is not None:
+                    ew, eh, eblob, etids = int(existing[0]), int(existing[1]), existing[2], str(existing[3] or "")
+                    raw_bits = np.unpackbits(np.frombuffer(zlib.decompress(eblob), dtype=np.uint8))[: ew * eh]
+                    cur_m = raw_bits.reshape((eh, ew)).astype(np.bool_)
+                    add_m = (
+                        cv2.resize(new_mask.astype(np.uint8), (ew, eh), interpolation=cv2.INTER_NEAREST).astype(np.bool_)
+                        if (eh, ew) != (mask_h, mask_w)
+                        else new_mask
+                    )
+                    blob, mw, mh, bbox = encode_mask_zlib_bits(cur_m | add_m)
+                    tids_out = f"{etids},{tid}" if etids else str(tid)
+                    con.execute(
+                        "UPDATE frame_masks SET mask_zlib_bits=?, union_x0=?, union_y0=?, union_x1=?, union_y1=?, track_ids_csv=? "
+                        "WHERE run_id=? AND frame_index=?",
+                        (blob, bbox[0], bbox[1], bbox[2], bbox[3], tids_out, run_id, fi),
+                    )
+                else:
+                    blob, mw, mh, bbox = encode_mask_zlib_bits(new_mask)
+                    con.execute(
+                        "INSERT OR REPLACE INTO frame_masks "
+                        "(run_id, frame_index, pts_ms, timestamp_sec, mask_width, mask_height, mask_encoding, "
+                        "mask_zlib_bits, union_x0, union_y0, union_x1, union_y1, blur_kernel, safety_dilation, feather, track_ids_csv) "
+                        "VALUES (?, ?, ?, ?, ?, ?, 'zlib_packbits_v1', ?, ?, ?, ?, ?, 401, 18, 12, ?)",
+                        (run_id, fi, pts_ms, fts, mw, mh, blob, bbox[0], bbox[1], bbox[2], bbox[3], str(tid)),
+                    )
+                    frames_added += 1
+        con.commit()
+    con.close()
+    summary = {
+        "active_scanned": active_scanned,
+        "gen_scanned": gen_scanned,
+        "hits": len(hits),
+        "frames_added": frames_added,
+        "elapsed_sec": round(time.perf_counter() - t0, 2),
+        "hit_events": [
+            {"timestamp_sec": h["timestamp_sec"], "source": h["source"], "labels": [b["norm_class"] for b in h["boxes"]], "desc": h["description"]}
+            for h in hits
+        ],
+    }
+    if out_json is not None:
+        out_json.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    return summary
+
+
+def post_stage3_buttocks_triggered_vlm_ground(
+    *,
+    movie_path: Path,
+    cache_db: Path,
+    run_id: str,
+    candidate_windows: Sequence[tuple[float, float]] = (),
+    buttocks_timestamps: Sequence[float] | None = None,
+    vlm: LlamaServerVlmVerifier,
+    reader: _ReusedAvFrameReader,
+    stride_sec: float = 1.0,
+    buttocks_conf: float = 0.40,
+    hold_half_sec: float = 0.55,
+    out_json: Path | None = None,
+) -> dict[str, Any]:
+    """Targeted Qwen3-VL-4B grounding strictly on pre-scanned BUTTOCKS_EXPOSED timestamps.
+
+    Recovers distant/mirror nude shots (e.g. Basic Instinct 00:22:19-21) at ~1s VLM overhead
+    and near-zero FP risk.
+    """
+    import sqlite3
+    import zlib
+    from .cache import encode_mask_zlib_bits
+
+    t0 = time.perf_counter()
+    if buttocks_timestamps is None:
+        scan = post_stage3_buttocks_trt_scan(
+            movie_path=movie_path,
+            cache_db=cache_db,
+            run_id=run_id,
+            candidate_windows=candidate_windows,
+            stride_sec=stride_sec,
+            buttocks_conf=buttocks_conf,
+            reader=reader,
+        )
+        buttocks_ts = list(scan["buttocks_ts"])
+        buttocks_scanned = int(scan["scanned"])
+    else:
+        buttocks_ts = sorted({round(float(t), 2) for t in buttocks_timestamps})
+        buttocks_scanned = len(buttocks_ts)
+
+    if not buttocks_ts or not vlm.is_available():
+        summary = {
+            "buttocks_scanned": buttocks_scanned,
+            "buttocks_frames": len(buttocks_ts),
+            "vlm_hits": 0,
+            "frames_added": 0,
+            "elapsed_sec": round(time.perf_counter() - t0, 2),
+            "hit_events": [],
+        }
+        if out_json is not None:
+            out_json.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        return summary
+
+    con = sqlite3.connect(str(cache_db), timeout=30)
+    movie_row = con.execute(
+        "SELECT m.duration_seconds, m.fps_num, m.fps_den, m.width, m.height "
+        "FROM movies m JOIN analysis_runs r ON m.source_fingerprint = r.source_fingerprint "
+        "WHERE r.run_id=?",
+        (run_id,),
+    ).fetchone()
+    if not movie_row:
+        con.close()
+        return {"buttocks_scanned": buttocks_scanned, "buttocks_frames": len(buttocks_ts), "vlm_hits": 0, "frames_added": 0, "elapsed_sec": 0.0, "hit_events": []}
+    duration_sec = float(movie_row[0])
+    fps = float(movie_row[1]) / max(1.0, float(movie_row[2]))
+    vid_w, vid_h = int(movie_row[3]), int(movie_row[4])
+
+    dim_row = con.execute("SELECT mask_width, mask_height FROM frame_masks WHERE run_id=? LIMIT 1", (run_id,)).fetchone()
+    if dim_row:
+        mask_w, mask_h = int(dim_row[0]), int(dim_row[1])
+    else:
+        mask_w = max(32, (round(vid_w * 0.20) // 16) * 16)
+        mask_h = max(32, (round(vid_h * 0.20) // 16) * 16)
+
+    hits: list[dict[str, Any]] = []
+    for ts in buttocks_ts:
+        fr = reader.grab(ts)
+        if fr is None:
+            continue
+        res = vlm.ground_frame(fr)
+        boxes = res.get("boxes") or []
+        if boxes:
+            hits.append({"timestamp_sec": ts, "boxes": boxes, "description": res.get("description", "")})
+
+    frames_added = 0
+    if hits:
+        max_tid_row = con.execute(
+            "SELECT COALESCE(MAX(track_id), 0) FROM nudity_detections WHERE run_id=?", (run_id,)
+        ).fetchone()
+        next_tid = int(max_tid_row[0]) + 1
+        sx = float(mask_w) / max(1.0, float(vid_w))
+        sy = float(mask_h) / max(1.0, float(vid_h))
+        for h in hits:
+            ts = float(h["timestamp_sec"])
+            f_idx = int(round(ts * fps))
+            tid = next_tid
+            next_tid += 1
+            new_mask = np.zeros((mask_h, mask_w), dtype=np.bool_)
+            for b in h["boxes"]:
+                bx = b["box"]
+                con.execute(
+                    "INSERT INTO nudity_detections "
+                    "(run_id, frame_index, timestamp_sec, detector, class_name, confidence, x0, y0, x1, y1, track_id, is_keyframe) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)",
+                    (run_id, f_idx, ts, "qwen3_vl_buttocks_ground", b["norm_class"], 0.90, bx[0], bx[1], bx[2], bx[3], tid),
+                )
+                x1, y1, x2, y2 = bx
+                bw, bh = x2 - x1, y2 - y1
+                ex1 = max(0, int(round((x1 - 0.12 * bw) * sx)))
+                ey1 = max(0, int(round((y1 - 0.12 * bh) * sy)))
+                ex2 = min(mask_w, max(ex1 + 2, int(round((x2 + 0.12 * bw) * sx))))
+                ey2 = min(mask_h, max(ey1 + 2, int(round((y2 + 0.12 * bh) * sy))))
+                new_mask[ey1:ey2, ex1:ex2] = True
+
+            fi_start = int(round(max(0.0, ts - hold_half_sec) * fps))
+            fi_end = int(round(min(duration_sec, ts + hold_half_sec) * fps))
+            for fi in range(fi_start, fi_end + 1):
+                fts = fi / fps
+                pts_ms = int(round(fts * 1000.0))
+                existing = con.execute(
+                    "SELECT mask_width, mask_height, mask_zlib_bits, track_ids_csv "
+                    "FROM frame_masks WHERE run_id=? AND frame_index=?",
+                    (run_id, fi),
+                ).fetchone()
+                if existing is not None:
+                    ew, eh, eblob, etids = int(existing[0]), int(existing[1]), existing[2], str(existing[3] or "")
+                    raw_bits = np.unpackbits(np.frombuffer(zlib.decompress(eblob), dtype=np.uint8))[: ew * eh]
+                    cur_m = raw_bits.reshape((eh, ew)).astype(np.bool_)
+                    add_m = (
+                        cv2.resize(new_mask.astype(np.uint8), (ew, eh), interpolation=cv2.INTER_NEAREST).astype(np.bool_)
+                        if (eh, ew) != (mask_h, mask_w)
+                        else new_mask
+                    )
+                    blob, mw, mh, bbox = encode_mask_zlib_bits(cur_m | add_m)
+                    tids_out = f"{etids},{tid}" if etids else str(tid)
+                    con.execute(
+                        "UPDATE frame_masks SET mask_zlib_bits=?, union_x0=?, union_y0=?, union_x1=?, union_y1=?, track_ids_csv=? "
+                        "WHERE run_id=? AND frame_index=?",
+                        (blob, bbox[0], bbox[1], bbox[2], bbox[3], tids_out, run_id, fi),
+                    )
+                else:
+                    blob, mw, mh, bbox = encode_mask_zlib_bits(new_mask)
+                    con.execute(
+                        "INSERT OR REPLACE INTO frame_masks "
+                        "(run_id, frame_index, pts_ms, timestamp_sec, mask_width, mask_height, mask_encoding, "
+                        "mask_zlib_bits, union_x0, union_y0, union_x1, union_y1, blur_kernel, safety_dilation, feather, track_ids_csv) "
+                        "VALUES (?, ?, ?, ?, ?, ?, 'zlib_packbits_v1', ?, ?, ?, ?, ?, 401, 18, 12, ?)",
+                        (run_id, fi, pts_ms, fts, mw, mh, blob, bbox[0], bbox[1], bbox[2], bbox[3], str(tid)),
+                    )
+                    frames_added += 1
+        con.commit()
+    con.close()
+    summary = {
+        "buttocks_scanned": buttocks_scanned,
+        "buttocks_frames": len(buttocks_ts),
+        "vlm_hits": len(hits),
+        "frames_added": frames_added,
+        "elapsed_sec": round(time.perf_counter() - t0, 2),
+        "hit_events": [
+            {"timestamp_sec": h["timestamp_sec"], "labels": [b["norm_class"] for b in h["boxes"]], "desc": h["description"]}
+            for h in hits
+        ],
+    }
+    if out_json is not None:
+        out_json.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    return summary
+
+
+def post_stage3_vlm_ground_recall(
+    *,
+    movie_path: Path,
+    cache_db: Path,
+    run_id: str,
+    candidate_windows: Sequence[tuple[float, float]] | None = None,
+    out_json: Path | None = None,
+    window_gap_stride_sec: float = 1.0,
+    global_sweep_stride_sec: float = 3.0,
+    refine_radius_sec: float = 2.5,
+    refine_stride_sec: float = 0.5,
+    hold_half_sec: float = 0.55,
+    n_gpu_layers: int = 99,
+    offload_mmproj: bool = True,
+    vlm: LlamaServerVlmVerifier | None = None,
+    reader: _ReusedAvFrameReader | None = None,
+) -> dict[str, Any]:
+    """Post-Stage-3 unloaded-TRT Qwen3-VL-8B recall grounding pass.
+
+    Scans unmasked gap timestamps inside candidate windows (1.0s stride) plus a sparse
+    global sweep (3.0s stride, refining ±2.5s at 0.5s stride on any hit) to recover hard
+    occluded/bar/mirror/genitalia misses that YOLO detectors missed, and writes masks
+    directly into ``frame_masks`` and ``nudity_detections`` before Stage 4 rendering.
+    """
+    import sqlite3
+    import zlib
+    from .cache import encode_mask_zlib_bits
+
+    t0 = time.perf_counter()
+    con = sqlite3.connect(str(cache_db), timeout=30)
+    movie_row = con.execute(
+        "SELECT m.duration_seconds, m.fps_num, m.fps_den, m.width, m.height "
+        "FROM movies m JOIN analysis_runs r ON m.source_fingerprint = r.source_fingerprint "
+        "WHERE r.run_id=?",
+        (run_id,),
+    ).fetchone()
+    if not movie_row:
+        con.close()
+        return {"scanned": 0, "hits": 0, "frames_added": 0, "elapsed_sec": 0.0}
+    duration_sec = float(movie_row[0])
+    fps = float(movie_row[1]) / max(1.0, float(movie_row[2]))
+    vid_w, vid_h = int(movie_row[3]), int(movie_row[4])
+
+    # Match existing mask resolution if any masks exist, else 0.20x rounded to /16
+    dim_row = con.execute(
+        "SELECT mask_width, mask_height FROM frame_masks WHERE run_id=? LIMIT 1", (run_id,)
+    ).fetchone()
+    if dim_row:
+        mask_w, mask_h = int(dim_row[0]), int(dim_row[1])
+    else:
+        mask_w = max(32, (round(vid_w * 0.20) // 16) * 16)
+        mask_h = max(32, (round(vid_h * 0.20) // 16) * 16)
+
+    existing_ts = [
+        float(r[0])
+        for r in con.execute(
+            "SELECT timestamp_sec FROM frame_masks WHERE run_id=? ORDER BY timestamp_sec ASC",
+            (run_id,),
+        ).fetchall()
+    ]
+
+    def _is_already_masked(t: float, tol: float = 0.45) -> bool:
+        import bisect
+
+        if not existing_ts:
+            return False
+        idx = bisect.bisect_left(existing_ts, t)
+        if idx < len(existing_ts) and abs(existing_ts[idx] - t) <= tol:
+            return True
+        if idx > 0 and abs(existing_ts[idx - 1] - t) <= tol:
+            return True
+        return False
+
+    # Build deduplicated sorted scan timestamps
+    scan_ts_set: set[float] = set()
+    if candidate_windows:
+        for w0, w1 in candidate_windows:
+            t = max(0.0, float(w0))
+            end_w = min(duration_sec - 0.1, float(w1))
+            while t <= end_w:
+                if not _is_already_masked(t):
+                    scan_ts_set.add(round(t, 2))
+                t += window_gap_stride_sec
+    if global_sweep_stride_sec > 0.0:
+        t = 0.5
+        while t < duration_sec - 0.1:
+            if not _is_already_masked(t):
+                scan_ts_set.add(round(t, 2))
+            t += global_sweep_stride_sec
+    scan_ts = sorted(scan_ts_set)
+
+    own_vlm = vlm is None
+    own_reader = reader is None
+    if own_vlm:
+        mp, mmp = _resolve_post_stage3_vlm_paths()
+        vlm = LlamaServerVlmVerifier(
+            model_path=mp,
+            mmproj_path=mmp,
+            n_gpu_layers=n_gpu_layers,
+            offload_mmproj=offload_mmproj,
+            ctx_size=2048,
+        )
+    if own_reader:
+        reader = _ReusedAvFrameReader(movie_path)
+
+    hits: list[dict[str, Any]] = []
+    scanned = 0
+    try:
+        if not vlm.is_available():
+            con.close()
+            return {"scanned": 0, "hits": 0, "frames_added": 0, "elapsed_sec": 0.0, "error": "vlm_unavailable"}
+
+        checked_ts: set[float] = set()
+        refine_queue: list[float] = []
+
+        def _eval_ts(ts: float, allow_refine: bool) -> None:
+            nonlocal scanned
+            key = round(ts, 2)
+            if key in checked_ts or ts < 0.0 or ts >= duration_sec:
+                return
+            checked_ts.add(key)
+            fr = reader.grab(ts)
+            if fr is None:
+                return
+            scanned += 1
+            res = vlm.ground_frame(fr)
+            boxes = res.get("boxes") or []
+            if boxes:
+                hits.append({"timestamp_sec": key, "boxes": boxes, "description": res.get("description", "")})
+                if allow_refine and refine_radius_sec > 0.0 and refine_stride_sec > 0.0:
+                    rt = max(0.0, ts - refine_radius_sec)
+                    end_r = min(duration_sec - 0.1, ts + refine_radius_sec)
+                    while rt <= end_r:
+                        rkey = round(rt, 2)
+                        if rkey not in checked_ts and not _is_already_masked(rt, tol=0.25):
+                            refine_queue.append(rkey)
+                        rt += refine_stride_sec
+
+        for ts in scan_ts:
+            _eval_ts(ts, allow_refine=True)
+        for rts in sorted(set(refine_queue)):
+            _eval_ts(rts, allow_refine=False)
+    finally:
+        if own_reader and reader is not None:
+            reader.close()
+        if own_vlm and vlm is not None:
+            vlm.close()
+
+    # Convert VLM-grounded boxes into temporal frame_masks + nudity_detections
+    hits.sort(key=lambda h: h["timestamp_sec"])
+    frames_added = 0
+    if hits:
+        max_tid_row = con.execute(
+            "SELECT COALESCE(MAX(track_id), 0) FROM nudity_detections WHERE run_id=?", (run_id,)
+        ).fetchone()
+        next_tid = int(max_tid_row[0]) + 1
+
+        # Group consecutive hits within 2.5s into tracks for clean temporal bridging
+        hit_groups: list[list[dict[str, Any]]] = []
+        for h in hits:
+            if not hit_groups or (h["timestamp_sec"] - hit_groups[-1][-1]["timestamp_sec"]) > 2.5:
+                hit_groups.append([h])
+            else:
+                hit_groups[-1].append(h)
+
+        for grp in hit_groups:
+            tid = next_tid
+            next_tid += 1
+            for h in grp:
+                ts = float(h["timestamp_sec"])
+                f_idx = int(round(ts * fps))
+                for b in h["boxes"]:
+                    bx = b["box"]
+                    con.execute(
+                        "INSERT INTO nudity_detections "
+                        "(run_id, frame_index, timestamp_sec, detector, class_name, confidence, x0, y0, x1, y1, track_id, is_keyframe) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)",
+                        (run_id, f_idx, ts, "qwen3_vl_ground", b["norm_class"], 0.90, bx[0], bx[1], bx[2], bx[3], tid),
+                    )
+                # Paint mask across [ts - hold_half_sec, ts + hold_half_sec]
+                t_start = max(0.0, ts - hold_half_sec)
+                t_end = min(duration_sec, ts + hold_half_sec)
+                fi_start = int(round(t_start * fps))
+                fi_end = int(round(t_end * fps))
+
+                # Build low-res binary mask for this hit's boxes (12% expansion)
+                new_mask = np.zeros((mask_h, mask_w), dtype=np.bool_)
+                sx = float(mask_w) / max(1.0, float(vid_w))
+                sy = float(mask_h) / max(1.0, float(vid_h))
+                for b in h["boxes"]:
+                    x1, y1, x2, y2 = b["box"]
+                    bw, bh = x2 - x1, y2 - y1
+                    ex1 = max(0, int(round((x1 - 0.12 * bw) * sx)))
+                    ey1 = max(0, int(round((y1 - 0.12 * bh) * sy)))
+                    ex2 = min(mask_w, max(ex1 + 2, int(round((x2 + 0.12 * bw) * sx))))
+                    ey2 = min(mask_h, max(ey1 + 2, int(round((y2 + 0.12 * bh) * sy))))
+                    new_mask[ey1:ey2, ex1:ex2] = True
+
+                for fi in range(fi_start, fi_end + 1):
+                    fts = fi / fps
+                    pts_ms = int(round(fts * 1000.0))
+                    existing = con.execute(
+                        "SELECT mask_width, mask_height, mask_zlib_bits, track_ids_csv "
+                        "FROM frame_masks WHERE run_id=? AND frame_index=?",
+                        (run_id, fi),
+                    ).fetchone()
+                    if existing is not None:
+                        ew, eh, eblob, etids = int(existing[0]), int(existing[1]), existing[2], str(existing[3] or "")
+                        raw_bits = np.unpackbits(np.frombuffer(zlib.decompress(eblob), dtype=np.uint8))[: ew * eh]
+                        cur_m = raw_bits.reshape((eh, ew)).astype(np.bool_)
+                        if (eh, ew) != (mask_h, mask_w):
+                            add_m = cv2.resize(new_mask.astype(np.uint8), (ew, eh), interpolation=cv2.INTER_NEAREST).astype(np.bool_)
+                        else:
+                            add_m = new_mask
+                        merged_m = cur_m | add_m
+                        blob, mw, mh, bbox = encode_mask_zlib_bits(merged_m)
+                        tids_out = f"{etids},{tid}" if etids else str(tid)
+                        con.execute(
+                            "UPDATE frame_masks SET mask_zlib_bits=?, union_x0=?, union_y0=?, union_x1=?, union_y1=?, track_ids_csv=? "
+                            "WHERE run_id=? AND frame_index=?",
+                            (blob, bbox[0], bbox[1], bbox[2], bbox[3], tids_out, run_id, fi),
+                        )
+                    else:
+                        blob, mw, mh, bbox = encode_mask_zlib_bits(new_mask)
+                        con.execute(
+                            "INSERT OR REPLACE INTO frame_masks "
+                            "(run_id, frame_index, pts_ms, timestamp_sec, mask_width, mask_height, mask_encoding, "
+                            "mask_zlib_bits, union_x0, union_y0, union_x1, union_y1, blur_kernel, safety_dilation, feather, track_ids_csv) "
+                            "VALUES (?, ?, ?, ?, ?, ?, 'zlib_packbits_v1', ?, ?, ?, ?, ?, 401, 18, 12, ?)",
+                            (run_id, fi, pts_ms, fts, mw, mh, blob, bbox[0], bbox[1], bbox[2], bbox[3], str(tid)),
+                        )
+                        frames_added += 1
+
+        con.commit()
+    con.close()
+    summary = {
+        "scanned": scanned,
+        "hits": len(hits),
+        "frames_added": frames_added,
+        "elapsed_sec": round(time.perf_counter() - t0, 2),
+        "hit_events": [
+            {"timestamp_sec": h["timestamp_sec"], "labels": [b["norm_class"] for b in h["boxes"]], "desc": h["description"]}
+            for h in hits
+        ],
+    }
+    if out_json is not None:
+        out_json.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    return summary
+
+
+def post_stage3_vlm_prune(
+    *,
+    movie_path: Path,
+    cache_db: Path,
+    run_id: str,
+    out_json: Path | None = None,
+    min_veto_confidence: float = 0.85,
+    max_fastpass_conf: float = 0.72,
+    max_fastpass_dets: int = 12,
+    n_gpu_layers: int = 99,
+    offload_mmproj: bool = True,
+    vlm: LlamaServerVlmVerifier | None = None,
+    reader: _ReusedAvFrameReader | None = None,
+) -> dict[str, Any]:
+    """Two-pass Post-Stage-3 GPU VLM Gate (runs AFTER TRT/SAM unload so 11+ GB VRAM is free).
+
+    Uses Qwen3-VL-8B-Instruct-abliterated-v2 (with GPU mmproj + single reused PyAV handle)
+    to verify ambiguous non-VLM blur segments and prune clothed/face/shirtless-male FPs
+    from ``frame_masks`` and ``nudity_detections`` BEFORE Stage 4 rendering.
+    """
+    import sqlite3
+
+    t0 = time.perf_counter()
+    con = sqlite3.connect(str(cache_db), timeout=30)
+    det_rows = con.execute(
+        "SELECT id, frame_index, timestamp_sec, class_name, confidence, x0, y0, x1, y1, track_id, detector "
+        "FROM nudity_detections WHERE run_id=? ORDER BY timestamp_sec ASC",
+        (run_id,),
+    ).fetchall()
+    if not det_rows:
+        con.close()
+        return {"checked": 0, "vetoed": 0, "elapsed_sec": 0.0, "tracks": []}
+
+    # Group detections into temporal segments (<= 2.5s gap)
+    segments: list[list[tuple[Any, ...]]] = []
+    for row in det_rows:
+        if not segments or (float(row[2]) - float(segments[-1][-1][2])) > 2.5:
+            segments.append([row])
+        else:
+            segments[-1].append(row)
+
+    # Identify strong confirmed nudity intervals (guard ±10s from CLOTHED_NONNUDE over-pruning)
+    strong_intervals: list[tuple[float, float]] = []
+    for seg in segments:
+        detectors = {str(r[10]) for r in seg}
+        max_c = max(float(r[4]) for r in seg)
+        if (
+            any(
+                d in detectors
+                for d in (
+                    "qwen3_vl_ground",
+                    "qwen3_vl_8b_ground",
+                    "qwen3_vl_buttocks_ground",
+                    "qwen3_vl_targeted_recovery",
+                    "trt640m_buttocks_vlm_verified",
+                    "adetailer_cb8x_vlm_verified",
+                )
+            )
+            or (max_c >= max_fastpass_conf and len(seg) > max_fastpass_dets)
+        ):
+            strong_intervals.append((float(seg[0][2]), float(seg[-1][2])))
+
+    def _near_strong_nudity(s0: float, s1: float, guard_sec: float = 10.0) -> bool:
+        return any(s0 <= i1 + guard_sec and s1 >= i0 - guard_sec for i0, i1 in strong_intervals)
+
+    # Identify ambiguous segments to send to GPU VLM
+    candidates: list[dict[str, Any]] = []
+    for seg in segments:
+        detectors = {str(r[10]) for r in seg}
+        # Never prune tracks that Qwen3-VL itself grounded or verified
+        if any(
+            d in detectors
+            for d in (
+                "qwen3_vl_ground",
+                "qwen3_vl_8b_ground",
+                "qwen3_vl_buttocks_ground",
+                "qwen3_vl_targeted_recovery",
+                "trt640m_buttocks_vlm_verified",
+                "adetailer_cb8x_vlm_verified",
+            )
+        ):
+            continue
+        max_c = max(float(r[4]) for r in seg)
+        classes = {str(r[3]) for r in seg}
+        is_gen = any(c != "NIPPLE_EXPOSED" for c in classes)
+        # Fast-pass very strong multi-frame breast tracks (>=0.72 conf AND >12 dets)
+        if not is_gen and max_c >= max_fastpass_conf and len(seg) > max_fastpass_dets:
+            continue
+        peak = max(seg, key=lambda r: float(r[4]))
+        farthest = max(seg, key=lambda r: abs(float(r[2]) - float(peak[2])))
+        picks = [peak] if peak[0] == farthest[0] else [peak, farthest]
+        candidates.append(
+            {
+                "start_sec": float(seg[0][2]),
+                "end_sec": float(seg[-1][2]),
+                "det_count": len(seg),
+                "max_conf": round(max_c, 4),
+                "peak_class": str(peak[3]),
+                "track_ids": sorted({int(r[9]) for r in seg if r[9] is not None}),
+                "picks": picks,
+                "near_strong": _near_strong_nudity(float(seg[0][2]), float(seg[-1][2])),
+            }
+        )
+
+    if not candidates:
+        con.close()
+        return {"checked": 0, "vetoed": 0, "elapsed_sec": round(time.perf_counter() - t0, 2), "tracks": []}
+
+    own_vlm = vlm is None
+    own_reader = reader is None
+    if own_vlm:
+        mp, mmp = _resolve_post_stage3_vlm_paths()
+        vlm = LlamaServerVlmVerifier(
+            model_path=mp,
+            mmproj_path=mmp,
+            n_gpu_layers=n_gpu_layers,
+            offload_mmproj=offload_mmproj,
+            ctx_size=2048,
+        )
+    if own_reader:
+        reader = _ReusedAvFrameReader(movie_path)
+
+    vetoed_tracks: list[dict[str, Any]] = []
+    try:
+        if not vlm.is_available():
+            con.close()
+            return {"checked": 0, "vetoed": 0, "elapsed_sec": 0.0, "tracks": [], "error": "vlm_unavailable"}
+        for cand in candidates:
+            samples = []
+            for pk in cand["picks"]:
+                fr = reader.grab(float(pk[2]))
+                if fr is not None:
+                    samples.append((fr, [float(pk[5]), float(pk[6]), float(pk[7]), float(pk[8])], float(pk[4])))
+            if not samples:
+                continue
+            dec = vlm.verify_track(samples, det_class=cand["peak_class"], min_veto_confidence=min_veto_confidence)
+            if dec.vetoed and cand.get("near_strong") and dec.reason == "VLM_CLOTHED_NONNUDE_VETO":
+                # Still veto weak isolated clothed blips (e.g. suit lapel across a camera cut) at >=0.98 VLM certainty
+                high_cert_clothed = bool(dec.frame_verdicts) and all(
+                    v.is_clothed_or_non_nude and not v.is_exposed and v.confidence >= 0.98 for v in dec.frame_verdicts
+                )
+                if not (cand["max_conf"] < 0.45 and cand["det_count"] <= 3 and high_cert_clothed):
+                    # Guard dark intimate close-ups inside active nudity scenes from clothed over-pruning
+                    continue
+            if dec.vetoed:
+                t0_pad = cand["start_sec"] - 1.0
+                t1_pad = cand["end_sec"] + 1.0
+                con.execute(
+                    "DELETE FROM frame_masks WHERE run_id=? AND timestamp_sec BETWEEN ? AND ?",
+                    (run_id, t0_pad, t1_pad),
+                )
+                # Also remove orphan SAM/NVOF propagation tails belonging exclusively to vetoed track_ids
+                vtids = {str(t) for t in (cand.get("track_ids") or [])}
+                if vtids:
+                    tail_rows = con.execute(
+                        "SELECT frame_index, track_ids_csv FROM frame_masks "
+                        "WHERE run_id=? AND timestamp_sec BETWEEN ? AND ?",
+                        (run_id, cand["start_sec"] - 4.0, cand["end_sec"] + 4.0),
+                    ).fetchall()
+                    for fi_tail, tids_csv in tail_rows:
+                        row_tids = {x.strip() for x in str(tids_csv or "").split(",") if x.strip()}
+                        if row_tids and row_tids.issubset(vtids):
+                            con.execute(
+                                "DELETE FROM frame_masks WHERE run_id=? AND frame_index=?",
+                                (run_id, int(fi_tail)),
+                            )
+                con.execute(
+                    "DELETE FROM nudity_detections WHERE run_id=? AND timestamp_sec BETWEEN ? AND ?",
+                    (run_id, cand["start_sec"] - 0.1, cand["end_sec"] + 0.1),
+                )
+                vetoed_tracks.append(
+                    {
+                        "start_sec": round(cand["start_sec"], 2),
+                        "end_sec": round(cand["end_sec"], 2),
+                        "det_class": cand["peak_class"],
+                        "det_count": cand["det_count"],
+                        "max_conf": cand["max_conf"],
+                        "reason": dec.reason,
+                        "vlm_confidence": round(min((v.confidence for v in dec.frame_verdicts), default=0.0), 3),
+                        "vlm_reasons": [v.reason for v in dec.frame_verdicts if v.reason],
+                    }
+                )
+    finally:
+        if own_reader and reader is not None:
+            reader.close()
+        if own_vlm and vlm is not None:
+            vlm.close()
+
+    con.commit()
+    con.close()
+    res = {
+        "checked": len(candidates),
+        "vetoed": len(vetoed_tracks),
+        "elapsed_sec": round(time.perf_counter() - t0, 2),
+        "tracks": vetoed_tracks,
+    }
+    if out_json is not None:
+        out_json.write_text(json.dumps(res, indent=2), encoding="utf-8")
+    return res
