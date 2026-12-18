@@ -175,11 +175,13 @@ def _run_phase2(args: argparse.Namespace) -> int:
             reader=reader,
             out_json=qual_dir / "buttocks-vlm-verified.json",
         )
+        # Only ground VLM-confirmed buttocks timestamps (skips 80%+ rejected clothed events)
+        confirmed_buttocks_ts = bver.get("confirmed_ts", [])
         bgnd = post_stage3_buttocks_triggered_vlm_ground(
             movie_path=movie_path,
             cache_db=db,
             run_id=rid,
-            buttocks_timestamps=p1["bscan"].get("buttocks_ts", []),
+            buttocks_timestamps=confirmed_buttocks_ts,
             vlm=vlm,
             reader=reader,
             out_json=qual_dir / "vlm-buttocks-grounding.json",
@@ -193,6 +195,16 @@ def _run_phase2(args: argparse.Namespace) -> int:
             reader=reader,
             out_json=qual_dir / "rcb8x-vlm-verified.json",
         )
+        # Run VLM Prune BEFORE Zoom8B so Zoom8B never wastes minutes scanning around FP tracks!
+        prune = post_stage3_vlm_prune(
+            movie_path=movie_path,
+            cache_db=db,
+            run_id=rid,
+            out_json=qual_dir / "vlm-vetoed-tracks.json",
+            min_veto_confidence=0.85,
+            vlm=vlm,
+            reader=reader,
+        )
         trec = post_stage3_targeted_vlm_recovery(
             movie_path=movie_path,
             cache_db=db,
@@ -204,15 +216,6 @@ def _run_phase2(args: argparse.Namespace) -> int:
             genitalia_window_stride_sec=0.0,
             genitalia_global_stride_sec=0.0,
             out_json=qual_dir / "vlm-targeted-recovery.json",
-        )
-        prune = post_stage3_vlm_prune(
-            movie_path=movie_path,
-            cache_db=db,
-            run_id=rid,
-            out_json=qual_dir / "vlm-vetoed-tracks.json",
-            min_veto_confidence=0.85,
-            vlm=vlm,
-            reader=reader,
         )
 
     p2_sec = round(time.perf_counter() - t0, 2)

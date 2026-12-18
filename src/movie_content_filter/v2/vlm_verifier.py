@@ -867,7 +867,10 @@ def post_stage3_genitalia_yolo_scan(
             return True
         return False
 
+    from .recall_upgrade import _fp16_predict_kwargs
+
     is_engine = resolved.suffix.lower() == ".engine"
+    fp16_kw = {} if is_engine else _fp16_predict_kwargs()
     model = YOLO(str(resolved), task="segment")
     raw_hits: list[dict[str, Any]] = []
     scanned = 0
@@ -882,9 +885,9 @@ def post_stage3_genitalia_yolo_scan(
             batch_frames,
             imgsz=imgsz,
             conf=conf,
-            half=(not is_engine),
             verbose=False,
             device=0,
+            **fp16_kw,
         )
         for ts_val, res in zip(batch_ts, results):
             if res.boxes is not None and len(res.boxes) > 0:
@@ -1011,6 +1014,8 @@ def post_stage3_verify_genitalia_candidates(
     ).fetchone()
     next_tid = int(max_tid_row[0]) + 1
 
+    from concurrent.futures import ThreadPoolExecutor
+
     confirmed = 0
     rejected = 0
     frames_added = 0
@@ -1024,29 +1029,22 @@ def post_stage3_verify_genitalia_candidates(
         out = cv2.cvtColor(cv2.merge([_clahe_gen.apply(l_ch), a_ch, b_ch]), cv2.COLOR_LAB2BGR)
         return cv2.LUT(out, _gamma_lut)
 
-    for cand in candidates:
-        hits = cand.get("hits") or []
-        if not hits:
-            continue
-        start_hit = hits[0]
-        peak_hit = max(hits, key=lambda h: float(h["conf"]))
-        sample_hits = [start_hit]
-        if peak_hit["timestamp_sec"] != start_hit["timestamp_sec"]:
-            sample_hits.append(peak_hit)
+    n_workers = max(1, min(getattr(vlm, "parallel", 1), 2))
+    if n_workers > 1 and len(candidates) > 1:
+        vlm._ensure_started()
 
+    def _eval_gen_cand(
+        item: tuple[dict[str, Any], list[tuple[dict[str, Any], np.ndarray]]]
+    ) -> tuple[dict[str, Any], list[dict[str, Any]], str, dict[str, Any] | None, str, list[dict[str, Any]]]:
+        cand_obj, grabbed_samples = item
         admitted_boxes: list[dict[str, Any]] = []
         admitted_desc = ""
         admitted_hit: dict[str, Any] | None = None
         last_desc = ""
         checked_samples: list[dict[str, Any]] = []
-        for sh in sample_hits:
-            fr = reader.grab(float(sh["timestamp_sec"]))
-            if fr is None:
-                continue
-            fr_enh = _enhance_dark_gen(fr)
+        for sh, fr_enh in grabbed_samples:
             g = vlm.ground_genitalia_frame(fr_enh, max_dim=768)
             raw_g_boxes = g.get("boxes") or []
-            # Require spatial overlap between R_CB8x box and VLM genitalia box (prevents unrelated-region hallucinations)
             rx1, ry1, rx2, ry2 = [float(v) for v in sh["box"]]
             r_pad_x = 0.25 * max(32.0, rx2 - rx1)
             r_pad_y = 0.25 * max(32.0, ry2 - ry1)
@@ -1076,155 +1074,187 @@ def post_stage3_verify_genitalia_candidates(
                 admitted_desc = g_desc
                 admitted_hit = sh
                 break
+        return cand_obj, admitted_boxes, admitted_desc, admitted_hit, last_desc, checked_samples
 
-        if not checked_samples:
+    # Process in RAM-bounded chunks of 16 candidates with 2-thread VLM concurrency
+    cand_list = list(candidates)
+    for c_start in range(0, len(cand_list), 16):
+        chunk_items: list[tuple[dict[str, Any], list[tuple[dict[str, Any], np.ndarray]]]] = []
+        for cand in cand_list[c_start : c_start + 16]:
+            hits = cand.get("hits") or []
+            if not hits:
+                continue
+            start_hit = hits[0]
+            peak_hit = max(hits, key=lambda h: float(h["conf"]))
+            sample_hits = [start_hit]
+            if peak_hit["timestamp_sec"] != start_hit["timestamp_sec"]:
+                sample_hits.append(peak_hit)
+            grabbed: list[tuple[dict[str, Any], np.ndarray]] = []
+            for sh in sample_hits:
+                fr = reader.grab(float(sh["timestamp_sec"]))
+                if fr is not None:
+                    grabbed.append((sh, _enhance_dark_gen(fr)))
+            if grabbed:
+                chunk_items.append((cand, grabbed))
+        if not chunk_items:
             continue
-        chosen_h = admitted_hit or peak_hit
-        ev = {
-            "start_sec": cand["start_sec"],
-            "end_sec": cand["end_sec"],
-            "checked_sec": chosen_h["timestamp_sec"],
-            "yolo_conf": chosen_h["conf"],
-            "vlm_exposed": bool(admitted_boxes),
-            "vlm_uncertain": False,
-            "vlm_conf": 0.95 if admitted_boxes else 0.98,
-            "vlm_reason": admitted_desc or last_desc,
-            "samples": checked_samples,
-        }
-        if not admitted_boxes:
-            rejected += 1
-            ev["status"] = "rejected"
+        if n_workers > 1 and len(chunk_items) > 1:
+            with ThreadPoolExecutor(max_workers=n_workers) as pool:
+                chunk_results = list(pool.map(_eval_gen_cand, chunk_items))
+        else:
+            chunk_results = [_eval_gen_cand(it) for it in chunk_items]
+
+        for cand, admitted_boxes, admitted_desc, admitted_hit, last_desc, checked_samples in chunk_results:
+            hits = cand.get("hits") or []
+            peak_hit = max(hits, key=lambda h: float(h["conf"]))
+            if not checked_samples:
+                continue
+            chosen_h = admitted_hit or peak_hit
+            ev = {
+                "start_sec": cand["start_sec"],
+                "end_sec": cand["end_sec"],
+                "checked_sec": chosen_h["timestamp_sec"],
+                "yolo_conf": chosen_h["conf"],
+                "vlm_exposed": bool(admitted_boxes),
+                "vlm_uncertain": False,
+                "vlm_conf": 0.95 if admitted_boxes else 0.98,
+                "vlm_reason": admitted_desc or last_desc,
+                "samples": checked_samples,
+            }
+            if not admitted_boxes:
+                rejected += 1
+                ev["status"] = "rejected"
+                events_log.append(ev)
+                continue
+
+            confirmed += 1
+            ev["status"] = "confirmed"
             events_log.append(ev)
-            continue
+            norm_cls = str(admitted_boxes[0].get("norm_class") or "MALE_GENITALIA_EXPOSED")
 
-        confirmed += 1
-        ev["status"] = "confirmed"
-        events_log.append(ev)
-        norm_cls = str(admitted_boxes[0].get("norm_class") or "MALE_GENITALIA_EXPOSED")
+            tid = next_tid
+            next_tid += 1
+            sx = float(mask_w) / max(1.0, float(vid_w))
+            sy = float(mask_h) / max(1.0, float(vid_h))
+            for h in hits:
+                ts = float(h["timestamp_sec"])
+                f_idx = int(round(ts * fps))
+                bx = h["box"]
+                con.execute(
+                    "INSERT INTO nudity_detections "
+                    "(run_id, frame_index, timestamp_sec, detector, class_name, confidence, x0, y0, x1, y1, track_id, is_keyframe) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)",
+                    (run_id, f_idx, ts, "adetailer_cb8x_vlm_verified", norm_cls, float(h["conf"]), bx[0], bx[1], bx[2], bx[3], tid),
+                )
+                # Union R_CB8x box and VLM genitalia grounding boxes (+18% padding) for full coverage
+                boxes_to_mask = [bx] + [b["box"] for b in admitted_boxes]
+                ux1 = min(float(mb[0]) for mb in boxes_to_mask)
+                uy1 = min(float(mb[1]) for mb in boxes_to_mask)
+                ux2 = max(float(mb[2]) for mb in boxes_to_mask)
+                uy2 = max(float(mb[3]) for mb in boxes_to_mask)
 
-        tid = next_tid
-        next_tid += 1
-        sx = float(mask_w) / max(1.0, float(vid_w))
-        sy = float(mask_h) / max(1.0, float(vid_h))
-        for h in hits:
-            ts = float(h["timestamp_sec"])
-            f_idx = int(round(ts * fps))
-            bx = h["box"]
-            con.execute(
-                "INSERT INTO nudity_detections "
-                "(run_id, frame_index, timestamp_sec, detector, class_name, confidence, x0, y0, x1, y1, track_id, is_keyframe) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)",
-                (run_id, f_idx, ts, "adetailer_cb8x_vlm_verified", norm_cls, float(h["conf"]), bx[0], bx[1], bx[2], bx[3], tid),
-            )
-            # Union R_CB8x box and VLM genitalia grounding boxes (+18% padding) for full coverage
-            boxes_to_mask = [bx] + [b["box"] for b in admitted_boxes]
-            ux1 = min(float(mb[0]) for mb in boxes_to_mask)
-            uy1 = min(float(mb[1]) for mb in boxes_to_mask)
-            ux2 = max(float(mb[2]) for mb in boxes_to_mask)
-            uy2 = max(float(mb[3]) for mb in boxes_to_mask)
+                def _box_to_mask(b_xyxy: Sequence[float]) -> np.ndarray:
+                    m_out = np.zeros((mask_h, mask_w), dtype=np.bool_)
+                    x1, y1, x2, y2 = [float(v) for v in b_xyxy]
+                    bw, bh = max(24.0, x2 - x1), max(24.0, y2 - y1)
+                    ex1 = max(0, int(round((x1 - 0.18 * bw) * sx)))
+                    ey1 = max(0, int(round((y1 - 0.18 * bh) * sy)))
+                    ex2 = min(mask_w, max(ex1 + 2, int(round((x2 + 0.18 * bw) * sx))))
+                    ey2 = min(mask_h, max(ey1 + 2, int(round((y2 + 0.18 * bh) * sy))))
+                    m_out[ey1:ey2, ex1:ex2] = True
+                    return m_out
 
-            def _box_to_mask(b_xyxy: Sequence[float]) -> np.ndarray:
-                m_out = np.zeros((mask_h, mask_w), dtype=np.bool_)
-                x1, y1, x2, y2 = [float(v) for v in b_xyxy]
-                bw, bh = max(24.0, x2 - x1), max(24.0, y2 - y1)
-                ex1 = max(0, int(round((x1 - 0.18 * bw) * sx)))
-                ey1 = max(0, int(round((y1 - 0.18 * bh) * sy)))
-                ex2 = min(mask_w, max(ex1 + 2, int(round((x2 + 0.18 * bw) * sx))))
-                ey2 = min(mask_h, max(ey1 + 2, int(round((y2 + 0.18 * bh) * sy))))
-                m_out[ey1:ey2, ex1:ex2] = True
-                return m_out
+                # Same-shot forward/backward extension (up to ±2.5s until camera cut) with template pan tracking
+                anchor_fr = reader.grab(ts)
+                shot_keyframes: list[tuple[float, list[float]]] = [(ts, [ux1, uy1, ux2, uy2])]
+                if anchor_fr is not None:
+                    def _frame_hist(img_bgr: np.ndarray) -> np.ndarray:
+                        hsv = cv2.cvtColor(cv2.resize(img_bgr, (160, 90)), cv2.COLOR_BGR2HSV)
+                        hist = cv2.calcHist([hsv], [0, 1], None, [16, 16], [0, 180, 0, 256])
+                        cv2.normalize(hist, hist)
+                        return hist
 
-            # Same-shot forward/backward extension (up to ±2.5s until camera cut) with template pan tracking
-            anchor_fr = reader.grab(ts)
-            shot_keyframes: list[tuple[float, list[float]]] = [(ts, [ux1, uy1, ux2, uy2])]
-            if anchor_fr is not None:
-                def _frame_hist(img_bgr: np.ndarray) -> np.ndarray:
-                    hsv = cv2.cvtColor(cv2.resize(img_bgr, (160, 90)), cv2.COLOR_BGR2HSV)
-                    hist = cv2.calcHist([hsv], [0, 1], None, [16, 16], [0, 180, 0, 256])
-                    cv2.normalize(hist, hist)
-                    return hist
+                    anchor_hist = _frame_hist(anchor_fr)
+                    anchor_gray = cv2.cvtColor(anchor_fr, cv2.COLOR_BGR2GRAY)
+                    ax1 = max(0, min(vid_w - 24, int(round(ux1))))
+                    ay1 = max(0, min(vid_h - 24, int(round(uy1))))
+                    ax2 = max(ax1 + 24, min(vid_w, int(round(ux2))))
+                    ay2 = max(ay1 + 24, min(vid_h, int(round(uy2))))
+                    tpl = anchor_gray[ay1:ay2, ax1:ax2]
+                    tw, th = ax2 - ax1, ay2 - ay1
 
-                anchor_hist = _frame_hist(anchor_fr)
-                anchor_gray = cv2.cvtColor(anchor_fr, cv2.COLOR_BGR2GRAY)
-                ax1 = max(0, min(vid_w - 24, int(round(ux1))))
-                ay1 = max(0, min(vid_h - 24, int(round(uy1))))
-                ax2 = max(ax1 + 24, min(vid_w, int(round(ux2))))
-                ay2 = max(ay1 + 24, min(vid_h, int(round(uy2))))
-                tpl = anchor_gray[ay1:ay2, ax1:ax2]
-                tw, th = ax2 - ax1, ay2 - ay1
+                    for direction in (-1.0, 1.0):
+                        cur_box = [ux1, uy1, ux2, uy2]
+                        cur_tpl = tpl
+                        for step_i in range(1, 11):  # up to 2.5s at 0.25s steps
+                            t_step = ts + direction * (step_i * 0.25)
+                            if t_step < 0.0 or t_step > duration_sec:
+                                break
+                            fr_s = reader.grab(t_step)
+                            if fr_s is None:
+                                break
+                            sim = float(cv2.compareHist(anchor_hist, _frame_hist(fr_s), cv2.HISTCMP_CORREL))
+                            if sim < 0.72:
+                                break  # camera cut detected
+                            # Track slow pan via template match inside ±160px search window
+                            g_s = cv2.cvtColor(fr_s, cv2.COLOR_BGR2GRAY)
+                            sx1 = max(0, int(round(cur_box[0])) - 160)
+                            sy1 = max(0, int(round(cur_box[1])) - 120)
+                            sx2 = min(vid_w, int(round(cur_box[2])) + 160)
+                            sy2 = min(vid_h, int(round(cur_box[3])) + 120)
+                            roi = g_s[sy1:sy2, sx1:sx2]
+                            if cur_tpl.size > 0 and roi.shape[0] >= cur_tpl.shape[0] and roi.shape[1] >= cur_tpl.shape[1]:
+                                res_m = cv2.matchTemplate(roi, cur_tpl, cv2.TM_CCOEFF_NORMED)
+                                _, max_val, _, max_loc = cv2.minMaxLoc(res_m)
+                                if max_val >= 0.45:
+                                    nx1 = float(sx1 + max_loc[0])
+                                    ny1 = float(sy1 + max_loc[1])
+                                    cur_box = [nx1, ny1, nx1 + float(tw), ny1 + float(th)]
+                                    cur_tpl = g_s[int(ny1) : int(ny1) + th, int(nx1) : int(nx1) + tw]
+                            shot_keyframes.append((t_step, list(cur_box)))
 
-                for direction in (-1.0, 1.0):
-                    cur_box = [ux1, uy1, ux2, uy2]
-                    cur_tpl = tpl
-                    for step_i in range(1, 11):  # up to 2.5s at 0.25s steps
-                        t_step = ts + direction * (step_i * 0.25)
-                        if t_step < 0.0 or t_step > duration_sec:
-                            break
-                        fr_s = reader.grab(t_step)
-                        if fr_s is None:
-                            break
-                        sim = float(cv2.compareHist(anchor_hist, _frame_hist(fr_s), cv2.HISTCMP_CORREL))
-                        if sim < 0.72:
-                            break  # camera cut detected
-                        # Track slow pan via template match inside ±160px search window
-                        g_s = cv2.cvtColor(fr_s, cv2.COLOR_BGR2GRAY)
-                        sx1 = max(0, int(round(cur_box[0])) - 160)
-                        sy1 = max(0, int(round(cur_box[1])) - 120)
-                        sx2 = min(vid_w, int(round(cur_box[2])) + 160)
-                        sy2 = min(vid_h, int(round(cur_box[3])) + 120)
-                        roi = g_s[sy1:sy2, sx1:sx2]
-                        if cur_tpl.size > 0 and roi.shape[0] >= cur_tpl.shape[0] and roi.shape[1] >= cur_tpl.shape[1]:
-                            res_m = cv2.matchTemplate(roi, cur_tpl, cv2.TM_CCOEFF_NORMED)
-                            _, max_val, _, max_loc = cv2.minMaxLoc(res_m)
-                            if max_val >= 0.45:
-                                nx1 = float(sx1 + max_loc[0])
-                                ny1 = float(sy1 + max_loc[1])
-                                cur_box = [nx1, ny1, nx1 + float(tw), ny1 + float(th)]
-                                cur_tpl = g_s[int(ny1) : int(ny1) + th, int(nx1) : int(nx1) + tw]
-                        shot_keyframes.append((t_step, list(cur_box)))
-
-            shot_keyframes.sort(key=lambda item: item[0])
-            min_ts_k = max(0.0, shot_keyframes[0][0] - 0.15)
-            max_ts_k = min(duration_sec, shot_keyframes[-1][0] + 0.15)
-            fi_start = int(round(min_ts_k * fps))
-            fi_end = int(round(max_ts_k * fps))
-            for fi in range(fi_start, fi_end + 1):
-                fts = fi / fps
-                # Pick nearest tracked keyframe box for this frame timestamp
-                nearest_box = min(shot_keyframes, key=lambda item: abs(item[0] - fts))[1]
-                new_mask = _box_to_mask(nearest_box)
-                pts_ms = int(round(fts * 1000.0))
-                existing = con.execute(
-                    "SELECT mask_width, mask_height, mask_zlib_bits, track_ids_csv "
-                    "FROM frame_masks WHERE run_id=? AND frame_index=?",
-                    (run_id, fi),
-                ).fetchone()
-                if existing is not None:
-                    ew, eh, eblob, etids = int(existing[0]), int(existing[1]), existing[2], str(existing[3] or "")
-                    raw_bits = np.unpackbits(np.frombuffer(zlib.decompress(eblob), dtype=np.uint8))[: ew * eh]
-                    cur_m = raw_bits.reshape((eh, ew)).astype(np.bool_)
-                    add_m = (
-                        cv2.resize(new_mask.astype(np.uint8), (ew, eh), interpolation=cv2.INTER_NEAREST).astype(np.bool_)
-                        if (eh, ew) != (mask_h, mask_w)
-                        else new_mask
-                    )
-                    blob, mw, mh, bbox = encode_mask_zlib_bits(cur_m | add_m)
-                    tids_out = f"{etids},{tid}" if etids else str(tid)
-                    con.execute(
-                        "UPDATE frame_masks SET mask_zlib_bits=?, union_x0=?, union_y0=?, union_x1=?, union_y1=?, track_ids_csv=? "
-                        "WHERE run_id=? AND frame_index=?",
-                        (blob, bbox[0], bbox[1], bbox[2], bbox[3], tids_out, run_id, fi),
-                    )
-                else:
-                    blob, mw, mh, bbox = encode_mask_zlib_bits(new_mask)
-                    con.execute(
-                        "INSERT OR REPLACE INTO frame_masks "
-                        "(run_id, frame_index, pts_ms, timestamp_sec, mask_width, mask_height, mask_encoding, "
-                        "mask_zlib_bits, union_x0, union_y0, union_x1, union_y1, blur_kernel, safety_dilation, feather, track_ids_csv) "
-                        "VALUES (?, ?, ?, ?, ?, ?, 'zlib_packbits_v1', ?, ?, ?, ?, ?, 401, 18, 12, ?)",
-                        (run_id, fi, pts_ms, fts, mw, mh, blob, bbox[0], bbox[1], bbox[2], bbox[3], str(tid)),
-                    )
-                    frames_added += 1
+                shot_keyframes.sort(key=lambda item: item[0])
+                min_ts_k = max(0.0, shot_keyframes[0][0] - 0.15)
+                max_ts_k = min(duration_sec, shot_keyframes[-1][0] + 0.15)
+                fi_start = int(round(min_ts_k * fps))
+                fi_end = int(round(max_ts_k * fps))
+                for fi in range(fi_start, fi_end + 1):
+                    fts = fi / fps
+                    # Pick nearest tracked keyframe box for this frame timestamp
+                    nearest_box = min(shot_keyframes, key=lambda item: abs(item[0] - fts))[1]
+                    new_mask = _box_to_mask(nearest_box)
+                    pts_ms = int(round(fts * 1000.0))
+                    existing = con.execute(
+                        "SELECT mask_width, mask_height, mask_zlib_bits, track_ids_csv "
+                        "FROM frame_masks WHERE run_id=? AND frame_index=?",
+                        (run_id, fi),
+                    ).fetchone()
+                    if existing is not None:
+                        ew, eh, eblob, etids = int(existing[0]), int(existing[1]), existing[2], str(existing[3] or "")
+                        raw_bits = np.unpackbits(np.frombuffer(zlib.decompress(eblob), dtype=np.uint8))[: ew * eh]
+                        cur_m = raw_bits.reshape((eh, ew)).astype(np.bool_)
+                        add_m = (
+                            cv2.resize(new_mask.astype(np.uint8), (ew, eh), interpolation=cv2.INTER_NEAREST).astype(np.bool_)
+                            if (eh, ew) != (mask_h, mask_w)
+                            else new_mask
+                        )
+                        blob, mw, mh, bbox = encode_mask_zlib_bits(cur_m | add_m)
+                        tids_out = f"{etids},{tid}" if etids else str(tid)
+                        con.execute(
+                            "UPDATE frame_masks SET mask_zlib_bits=?, union_x0=?, union_y0=?, union_x1=?, union_y1=?, track_ids_csv=? "
+                            "WHERE run_id=? AND frame_index=?",
+                            (blob, bbox[0], bbox[1], bbox[2], bbox[3], tids_out, run_id, fi),
+                        )
+                    else:
+                        blob, mw, mh, bbox = encode_mask_zlib_bits(new_mask)
+                        con.execute(
+                            "INSERT OR REPLACE INTO frame_masks "
+                            "(run_id, frame_index, pts_ms, timestamp_sec, mask_width, mask_height, mask_encoding, "
+                            "mask_zlib_bits, union_x0, union_y0, union_x1, union_y1, blur_kernel, safety_dilation, feather, track_ids_csv) "
+                            "VALUES (?, ?, ?, ?, ?, ?, 'zlib_packbits_v1', ?, ?, ?, ?, ?, 401, 18, 12, ?)",
+                            (run_id, fi, pts_ms, fts, mw, mh, blob, bbox[0], bbox[1], bbox[2], bbox[3], str(tid)),
+                        )
+                        frames_added += 1
 
     con.commit()
     con.close()
@@ -1277,21 +1307,20 @@ def post_stage3_buttocks_trt_scan(
     duration_sec = float(movie_row[0])
     vid_w, vid_h = int(movie_row[1]), int(movie_row[2])
 
-    windows = list(candidate_windows) if candidate_windows else [(0.0, duration_sec)]
-    scan_ts_set: set[float] = set()
-    for w0, w1 in windows:
-        t = max(0.0, float(w0))
-        end_w = min(duration_sec - 0.1, float(w1))
-        while t <= end_w:
-            scan_ts_set.add(round(t, 2))
-            t += stride_sec
-    scan_ts = sorted(scan_ts_set)
-    if not scan_ts:
+    windows = sorted((max(0.0, float(w0)), min(duration_sec - 0.1, float(w1))) for w0, w1 in (candidate_windows or [(0.0, duration_sec)]))
+    if not windows:
         return {"scanned": 0, "buttocks_ts": [], "buttocks_hits": [], "elapsed_sec": 0.0}
-
-    own_reader = reader is None
-    if own_reader:
-        reader = _ReusedAvFrameReader(movie_path)
+    # Merge overlapping candidate windows for O(1) sequential inclusion checks
+    merged_w: list[list[float]] = []
+    for w0, w1 in windows:
+        if w1 < w0:
+            continue
+        if not merged_w or w0 > merged_w[-1][1] + 0.1:
+            merged_w.append([w0, w1])
+        else:
+            merged_w[-1][1] = max(merged_w[-1][1], w1)
+    if not merged_w:
+        return {"scanned": 0, "buttocks_ts": [], "buttocks_hits": [], "elapsed_sec": 0.0}
 
     model = YOLO(str(trt_path), task="detect")
     buttocks_ts: list[float] = []
@@ -1301,8 +1330,14 @@ def post_stage3_buttocks_trt_scan(
     nh = max(1, int(round(vid_h * scale)))
     ox = (640 - nw) // 2
     oy = (640 - nh) // 2
+    scanned = 0
+    cap = cv2.VideoCapture(str(movie_path))
     try:
-        # NudeNet 640m class index 2 == BUTTOCKS_EXPOSED (full letterbox + left/right square tiles, batched b32!)
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 23.976)
+        if fps <= 1.0 or fps > 120.0:
+            fps = 23.976
+        step = max(1, int(round(fps * float(stride_sec))))
+        # NudeNet 640m class index 2 == BUTTOCKS_EXPOSED (full letterbox + left/right square tiles, sequential decode + b30!)
         b_canvases: list[np.ndarray] = []
         # Each meta entry: (ts, offset_x_src, offset_y_src, scale_to_640, pad_ox_640, pad_oy_640)
         b_meta: list[tuple[float, float, float, float, float, float]] = []
@@ -1335,32 +1370,43 @@ def post_stage3_buttocks_trt_scan(
             b_canvases.clear()
             b_meta.clear()
 
-        for ts in scan_ts:
-            fr = reader.grab(ts)
-            if fr is None:
-                continue
-            canvas = np.zeros((640, 640, 3), dtype=np.uint8)
-            canvas[oy : oy + nh, ox : ox + nw] = cv2.resize(fr, (nw, nh), interpolation=cv2.INTER_AREA)
-            b_canvases.append(canvas)
-            b_meta.append((ts, 0.0, 0.0, scale, float(ox), float(oy)))
-            if use_tiles:
-                # Left and right square tiles recover small distant doorway buttocks (e.g. 00:22:11)
-                b_canvases.append(cv2.resize(fr[:, :vid_h], (640, 640), interpolation=cv2.INTER_AREA))
-                b_meta.append((ts, 0.0, 0.0, tile_scale, 0.0, 0.0))
-                b_canvases.append(cv2.resize(fr[:, vid_w - vid_h :], (640, 640), interpolation=cv2.INTER_AREA))
-                b_meta.append((ts, float(vid_w - vid_h), 0.0, tile_scale, 0.0, 0.0))
-            if len(b_canvases) >= 30:
-                _flush_b32()
+        w_idx = 0
+        fi = 0
+        max_end = merged_w[-1][1]
+        while True:
+            if not cap.grab():
+                break
+            if fi % step == 0:
+                ts = round(fi / fps, 2)
+                if ts > max_end + 0.05:
+                    break
+                while w_idx < len(merged_w) and ts > merged_w[w_idx][1] + 0.05:
+                    w_idx += 1
+                if w_idx < len(merged_w) and merged_w[w_idx][0] - 0.05 <= ts <= merged_w[w_idx][1] + 0.05:
+                    ok, fr = cap.retrieve()
+                    if ok and fr is not None:
+                        scanned += 1
+                        canvas = np.zeros((640, 640, 3), dtype=np.uint8)
+                        canvas[oy : oy + nh, ox : ox + nw] = cv2.resize(fr, (nw, nh), interpolation=cv2.INTER_AREA)
+                        b_canvases.append(canvas)
+                        b_meta.append((ts, 0.0, 0.0, scale, float(ox), float(oy)))
+                        if use_tiles:
+                            b_canvases.append(cv2.resize(fr[:, :vid_h], (640, 640), interpolation=cv2.INTER_AREA))
+                            b_meta.append((ts, 0.0, 0.0, tile_scale, 0.0, 0.0))
+                            b_canvases.append(cv2.resize(fr[:, vid_w - vid_h :], (640, 640), interpolation=cv2.INTER_AREA))
+                            b_meta.append((ts, float(vid_w - vid_h), 0.0, tile_scale, 0.0, 0.0))
+                        if len(b_canvases) >= 30:
+                            _flush_b32()
+            fi += 1
         _flush_b32()
     finally:
-        if own_reader and reader is not None:
-            reader.close()
+        cap.release()
         del model
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
     return {
-        "scanned": len(scan_ts),
+        "scanned": scanned,
         "buttocks_ts": buttocks_ts,
         "buttocks_hits": buttocks_hits,
         "elapsed_sec": round(time.perf_counter() - t0, 2),
@@ -1426,93 +1472,119 @@ def post_stage3_verify_and_blur_buttocks(
     ).fetchone()
     next_tid = int(max_tid_row[0]) + 1
 
+    from concurrent.futures import ThreadPoolExecutor
+
     confirmed = 0
     rejected = 0
     frames_added = 0
+    confirmed_ts: list[float] = []
     log_events: list[dict[str, Any]] = []
     sx = float(mask_w) / max(1.0, float(vid_w))
     sy = float(mask_h) / max(1.0, float(vid_h))
 
-    for ev_hits in events:
-        peak = max(ev_hits, key=lambda h: float(h["conf"]))
-        fr = reader.grab(float(peak["timestamp_sec"]))
-        if fr is None:
-            continue
-        v = vlm.verify_frame(fr, peak["box"], det_class="BUTTOCKS_EXPOSED")
-        admitted = bool(v.strictly_exposed and v.confidence >= min_admit_confidence)
-        rec = {
-            "start_sec": ev_hits[0]["timestamp_sec"],
-            "end_sec": ev_hits[-1]["timestamp_sec"],
-            "peak_sec": peak["timestamp_sec"],
-            "yolo_conf": peak["conf"],
-            "vlm_conf": round(v.confidence, 3),
-            "vlm_buttocks": v.exposed_female_buttocks,
-            "vlm_reason": v.reason,
-            "status": "confirmed" if admitted else "rejected",
-        }
-        log_events.append(rec)
-        if not admitted:
-            rejected += 1
-            continue
+    n_workers = max(1, min(getattr(vlm, "parallel", 1), 2))
+    if n_workers > 1 and len(events) > 1:
+        vlm._ensure_started()
 
-        confirmed += 1
-        tid = next_tid
-        next_tid += 1
-        for h in ev_hits:
-            ts = float(h["timestamp_sec"])
-            f_idx = int(round(ts * fps))
-            bx = h["box"]
-            con.execute(
-                "INSERT INTO nudity_detections "
-                "(run_id, frame_index, timestamp_sec, detector, class_name, confidence, x0, y0, x1, y1, track_id, is_keyframe) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)",
-                (run_id, f_idx, ts, "trt640m_buttocks_vlm_verified", "BUTTOCKS_EXPOSED", float(h["conf"]), bx[0], bx[1], bx[2], bx[3], tid),
-            )
-            new_mask = np.zeros((mask_h, mask_w), dtype=np.bool_)
-            x1, y1, x2, y2 = bx
-            bw, bh = x2 - x1, y2 - y1
-            ex1 = max(0, int(round((x1 - 0.15 * bw) * sx)))
-            ey1 = max(0, int(round((y1 - 0.15 * bh) * sy)))
-            ex2 = min(mask_w, max(ex1 + 2, int(round((x2 + 0.15 * bw) * sx))))
-            ey2 = min(mask_h, max(ey1 + 2, int(round((y2 + 0.15 * bh) * sy))))
-            new_mask[ey1:ey2, ex1:ex2] = True
+    def _eval_buttocks_ev(
+        item: tuple[list[dict[str, Any]], dict[str, Any], np.ndarray]
+    ) -> tuple[list[dict[str, Any]], dict[str, Any], VlmFrameVerdict]:
+        ev_h, pk, frame_bgr = item
+        v = vlm.verify_frame(frame_bgr, pk["box"], det_class="BUTTOCKS_EXPOSED")
+        return ev_h, pk, v
 
-            fi_start = int(round(max(0.0, ts - hold_half_sec) * fps))
-            fi_end = int(round(min(duration_sec, ts + hold_half_sec) * fps))
-            for fi in range(fi_start, fi_end + 1):
-                fts = fi / fps
-                pts_ms = int(round(fts * 1000.0))
-                existing = con.execute(
-                    "SELECT mask_width, mask_height, mask_zlib_bits, track_ids_csv "
-                    "FROM frame_masks WHERE run_id=? AND frame_index=?",
-                    (run_id, fi),
-                ).fetchone()
-                if existing is not None:
-                    ew, eh, eblob, etids = int(existing[0]), int(existing[1]), existing[2], str(existing[3] or "")
-                    raw_bits = np.unpackbits(np.frombuffer(zlib.decompress(eblob), dtype=np.uint8))[: ew * eh]
-                    cur_m = raw_bits.reshape((eh, ew)).astype(np.bool_)
-                    add_m = (
-                        cv2.resize(new_mask.astype(np.uint8), (ew, eh), interpolation=cv2.INTER_NEAREST).astype(np.bool_)
-                        if (eh, ew) != (mask_h, mask_w)
-                        else new_mask
-                    )
-                    blob, mw, mh, bbox = encode_mask_zlib_bits(cur_m | add_m)
-                    tids_out = f"{etids},{tid}" if etids else str(tid)
-                    con.execute(
-                        "UPDATE frame_masks SET mask_zlib_bits=?, union_x0=?, union_y0=?, union_x1=?, union_y1=?, track_ids_csv=? "
-                        "WHERE run_id=? AND frame_index=?",
-                        (blob, bbox[0], bbox[1], bbox[2], bbox[3], tids_out, run_id, fi),
-                    )
-                else:
-                    blob, mw, mh, bbox = encode_mask_zlib_bits(new_mask)
-                    con.execute(
-                        "INSERT OR REPLACE INTO frame_masks "
-                        "(run_id, frame_index, pts_ms, timestamp_sec, mask_width, mask_height, mask_encoding, "
-                        "mask_zlib_bits, union_x0, union_y0, union_x1, union_y1, blur_kernel, safety_dilation, feather, track_ids_csv) "
-                        "VALUES (?, ?, ?, ?, ?, ?, 'zlib_packbits_v1', ?, ?, ?, ?, ?, 401, 18, 12, ?)",
-                        (run_id, fi, pts_ms, fts, mw, mh, blob, bbox[0], bbox[1], bbox[2], bbox[3], str(tid)),
-                    )
-                    frames_added += 1
+    for ev_start in range(0, len(events), 16):
+        b_items: list[tuple[list[dict[str, Any]], dict[str, Any], np.ndarray]] = []
+        for ev_hits in events[ev_start : ev_start + 16]:
+            peak = max(ev_hits, key=lambda h: float(h["conf"]))
+            fr = reader.grab(float(peak["timestamp_sec"]))
+            if fr is not None:
+                b_items.append((ev_hits, peak, fr))
+        if not b_items:
+            continue
+        if n_workers > 1 and len(b_items) > 1:
+            with ThreadPoolExecutor(max_workers=n_workers) as pool:
+                b_results = list(pool.map(_eval_buttocks_ev, b_items))
+        else:
+            b_results = [_eval_buttocks_ev(it) for it in b_items]
+
+        for ev_hits, peak, v in b_results:
+            admitted = bool(v.strictly_exposed and v.confidence >= min_admit_confidence)
+            rec = {
+                "start_sec": ev_hits[0]["timestamp_sec"],
+                "end_sec": ev_hits[-1]["timestamp_sec"],
+                "peak_sec": peak["timestamp_sec"],
+                "yolo_conf": peak["conf"],
+                "vlm_conf": round(v.confidence, 3),
+                "vlm_buttocks": v.exposed_female_buttocks,
+                "vlm_reason": v.reason,
+                "status": "confirmed" if admitted else "rejected",
+            }
+            log_events.append(rec)
+            if not admitted:
+                rejected += 1
+                continue
+
+            confirmed += 1
+            for h in ev_hits:
+                confirmed_ts.append(round(float(h["timestamp_sec"]), 2))
+            tid = next_tid
+            next_tid += 1
+            for h in ev_hits:
+                ts = float(h["timestamp_sec"])
+                f_idx = int(round(ts * fps))
+                bx = h["box"]
+                con.execute(
+                    "INSERT INTO nudity_detections "
+                    "(run_id, frame_index, timestamp_sec, detector, class_name, confidence, x0, y0, x1, y1, track_id, is_keyframe) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)",
+                    (run_id, f_idx, ts, "trt640m_buttocks_vlm_verified", "BUTTOCKS_EXPOSED", float(h["conf"]), bx[0], bx[1], bx[2], bx[3], tid),
+                )
+                new_mask = np.zeros((mask_h, mask_w), dtype=np.bool_)
+                x1, y1, x2, y2 = bx
+                bw, bh = x2 - x1, y2 - y1
+                ex1 = max(0, int(round((x1 - 0.15 * bw) * sx)))
+                ey1 = max(0, int(round((y1 - 0.15 * bh) * sy)))
+                ex2 = min(mask_w, max(ex1 + 2, int(round((x2 + 0.15 * bw) * sx))))
+                ey2 = min(mask_h, max(ey1 + 2, int(round((y2 + 0.15 * bh) * sy))))
+                new_mask[ey1:ey2, ex1:ex2] = True
+
+                fi_start = int(round(max(0.0, ts - hold_half_sec) * fps))
+                fi_end = int(round(min(duration_sec, ts + hold_half_sec) * fps))
+                for fi in range(fi_start, fi_end + 1):
+                    fts = fi / fps
+                    pts_ms = int(round(fts * 1000.0))
+                    existing = con.execute(
+                        "SELECT mask_width, mask_height, mask_zlib_bits, track_ids_csv "
+                        "FROM frame_masks WHERE run_id=? AND frame_index=?",
+                        (run_id, fi),
+                    ).fetchone()
+                    if existing is not None:
+                        ew, eh, eblob, etids = int(existing[0]), int(existing[1]), existing[2], str(existing[3] or "")
+                        raw_bits = np.unpackbits(np.frombuffer(zlib.decompress(eblob), dtype=np.uint8))[: ew * eh]
+                        cur_m = raw_bits.reshape((eh, ew)).astype(np.bool_)
+                        add_m = (
+                            cv2.resize(new_mask.astype(np.uint8), (ew, eh), interpolation=cv2.INTER_NEAREST).astype(np.bool_)
+                            if (eh, ew) != (mask_h, mask_w)
+                            else new_mask
+                        )
+                        blob, mw, mh, bbox = encode_mask_zlib_bits(cur_m | add_m)
+                        tids_out = f"{etids},{tid}" if etids else str(tid)
+                        con.execute(
+                            "UPDATE frame_masks SET mask_zlib_bits=?, union_x0=?, union_y0=?, union_x1=?, union_y1=?, track_ids_csv=? "
+                            "WHERE run_id=? AND frame_index=?",
+                            (blob, bbox[0], bbox[1], bbox[2], bbox[3], tids_out, run_id, fi),
+                        )
+                    else:
+                        blob, mw, mh, bbox = encode_mask_zlib_bits(new_mask)
+                        con.execute(
+                            "INSERT OR REPLACE INTO frame_masks "
+                            "(run_id, frame_index, pts_ms, timestamp_sec, mask_width, mask_height, mask_encoding, "
+                            "mask_zlib_bits, union_x0, union_y0, union_x1, union_y1, blur_kernel, safety_dilation, feather, track_ids_csv) "
+                            "VALUES (?, ?, ?, ?, ?, ?, 'zlib_packbits_v1', ?, ?, ?, ?, ?, 401, 18, 12, ?)",
+                            (run_id, fi, pts_ms, fts, mw, mh, blob, bbox[0], bbox[1], bbox[2], bbox[3], str(tid)),
+                        )
+                        frames_added += 1
 
     con.commit()
     con.close()
@@ -1521,6 +1593,7 @@ def post_stage3_verify_and_blur_buttocks(
         "confirmed": confirmed,
         "rejected": rejected,
         "frames_added": frames_added,
+        "confirmed_ts": sorted(set(confirmed_ts)),
         "elapsed_sec": round(time.perf_counter() - t0, 2),
         "events": log_events,
     }
@@ -1895,15 +1968,34 @@ def post_stage3_buttocks_triggered_vlm_ground(
         mask_w = max(32, (round(vid_w * 0.20) // 16) * 16)
         mask_h = max(32, (round(vid_h * 0.20) // 16) * 16)
 
+    from concurrent.futures import ThreadPoolExecutor
+
     hits: list[dict[str, Any]] = []
-    for ts in buttocks_ts:
-        fr = reader.grab(ts)
-        if fr is None:
+    n_workers = max(1, min(getattr(vlm, "parallel", 1), 2))
+    if n_workers > 1 and len(buttocks_ts) > 1:
+        vlm._ensure_started()
+
+    def _eval_bgnd(item: tuple[float, np.ndarray]) -> tuple[float, dict[str, Any]]:
+        ts_v, fr_v = item
+        return ts_v, vlm.ground_frame(fr_v)
+
+    for b_start in range(0, len(buttocks_ts), 16):
+        g_items: list[tuple[float, np.ndarray]] = []
+        for ts in buttocks_ts[b_start : b_start + 16]:
+            fr = reader.grab(ts)
+            if fr is not None:
+                g_items.append((ts, fr))
+        if not g_items:
             continue
-        res = vlm.ground_frame(fr)
-        boxes = res.get("boxes") or []
-        if boxes:
-            hits.append({"timestamp_sec": ts, "boxes": boxes, "description": res.get("description", "")})
+        if n_workers > 1 and len(g_items) > 1:
+            with ThreadPoolExecutor(max_workers=n_workers) as pool:
+                g_results = list(pool.map(_eval_bgnd, g_items))
+        else:
+            g_results = [_eval_bgnd(it) for it in g_items]
+        for ts, res in g_results:
+            boxes = res.get("boxes") or []
+            if boxes:
+                hits.append({"timestamp_sec": ts, "boxes": boxes, "description": res.get("description", "")})
 
     frames_added = 0
     if hits:
@@ -2361,66 +2453,88 @@ def post_stage3_vlm_prune(
     if own_reader:
         reader = _ReusedAvFrameReader(movie_path)
 
+    from concurrent.futures import ThreadPoolExecutor
+
     vetoed_tracks: list[dict[str, Any]] = []
     try:
         if not vlm.is_available():
             con.close()
             return {"checked": 0, "vetoed": 0, "elapsed_sec": 0.0, "tracks": [], "error": "vlm_unavailable"}
-        for cand in candidates:
-            samples = []
-            for pk in cand["picks"]:
-                fr = reader.grab(float(pk[2]))
-                if fr is not None:
-                    samples.append((fr, [float(pk[5]), float(pk[6]), float(pk[7]), float(pk[8])], float(pk[4])))
-            if not samples:
+        n_workers = max(1, min(getattr(vlm, "parallel", 1), 2))
+        if n_workers > 1 and len(candidates) > 1:
+            vlm._ensure_started()
+
+        def _eval_prune_cand(
+            item: tuple[dict[str, Any], list[tuple[np.ndarray, list[float], float]]]
+        ) -> tuple[dict[str, Any], VlmTrackDecision]:
+            c_obj, smps = item
+            return c_obj, vlm.verify_track(smps, det_class=c_obj["peak_class"], min_veto_confidence=min_veto_confidence)
+
+        for p_start in range(0, len(candidates), 16):
+            p_items: list[tuple[dict[str, Any], list[tuple[np.ndarray, list[float], float]]]] = []
+            for cand in candidates[p_start : p_start + 16]:
+                samples = []
+                for pk in cand["picks"]:
+                    fr = reader.grab(float(pk[2]))
+                    if fr is not None:
+                        samples.append((fr, [float(pk[5]), float(pk[6]), float(pk[7]), float(pk[8])], float(pk[4])))
+                if samples:
+                    p_items.append((cand, samples))
+            if not p_items:
                 continue
-            dec = vlm.verify_track(samples, det_class=cand["peak_class"], min_veto_confidence=min_veto_confidence)
-            if dec.vetoed and cand.get("near_strong") and dec.reason == "VLM_CLOTHED_NONNUDE_VETO":
-                # Still veto weak isolated clothed blips (e.g. suit lapel across a camera cut) at >=0.98 VLM certainty
-                high_cert_clothed = bool(dec.frame_verdicts) and all(
-                    v.is_clothed_or_non_nude and not v.is_exposed and v.confidence >= 0.98 for v in dec.frame_verdicts
-                )
-                if not (cand["max_conf"] < 0.45 and cand["det_count"] <= 3 and high_cert_clothed):
-                    # Guard dark intimate close-ups inside active nudity scenes from clothed over-pruning
-                    continue
-            if dec.vetoed:
-                t0_pad = cand["start_sec"] - 1.0
-                t1_pad = cand["end_sec"] + 1.0
-                con.execute(
-                    "DELETE FROM frame_masks WHERE run_id=? AND timestamp_sec BETWEEN ? AND ?",
-                    (run_id, t0_pad, t1_pad),
-                )
-                # Also remove orphan SAM/NVOF propagation tails belonging exclusively to vetoed track_ids
-                vtids = {str(t) for t in (cand.get("track_ids") or [])}
-                if vtids:
-                    tail_rows = con.execute(
-                        "SELECT frame_index, track_ids_csv FROM frame_masks "
-                        "WHERE run_id=? AND timestamp_sec BETWEEN ? AND ?",
-                        (run_id, cand["start_sec"] - 4.0, cand["end_sec"] + 4.0),
-                    ).fetchall()
-                    for fi_tail, tids_csv in tail_rows:
-                        row_tids = {x.strip() for x in str(tids_csv or "").split(",") if x.strip()}
-                        if row_tids and row_tids.issubset(vtids):
-                            con.execute(
-                                "DELETE FROM frame_masks WHERE run_id=? AND frame_index=?",
-                                (run_id, int(fi_tail)),
-                            )
-                con.execute(
-                    "DELETE FROM nudity_detections WHERE run_id=? AND timestamp_sec BETWEEN ? AND ?",
-                    (run_id, cand["start_sec"] - 0.1, cand["end_sec"] + 0.1),
-                )
-                vetoed_tracks.append(
-                    {
-                        "start_sec": round(cand["start_sec"], 2),
-                        "end_sec": round(cand["end_sec"], 2),
-                        "det_class": cand["peak_class"],
-                        "det_count": cand["det_count"],
-                        "max_conf": cand["max_conf"],
-                        "reason": dec.reason,
-                        "vlm_confidence": round(min((v.confidence for v in dec.frame_verdicts), default=0.0), 3),
-                        "vlm_reasons": [v.reason for v in dec.frame_verdicts if v.reason],
-                    }
-                )
+            if n_workers > 1 and len(p_items) > 1:
+                with ThreadPoolExecutor(max_workers=n_workers) as pool:
+                    p_results = list(pool.map(_eval_prune_cand, p_items))
+            else:
+                p_results = [_eval_prune_cand(it) for it in p_items]
+
+            for cand, dec in p_results:
+                if dec.vetoed and cand.get("near_strong") and dec.reason == "VLM_CLOTHED_NONNUDE_VETO":
+                    # Still veto weak isolated clothed blips (e.g. suit lapel across a camera cut) at >=0.98 VLM certainty
+                    high_cert_clothed = bool(dec.frame_verdicts) and all(
+                        v.is_clothed_or_non_nude and not v.is_exposed and v.confidence >= 0.98 for v in dec.frame_verdicts
+                    )
+                    if not (cand["max_conf"] < 0.45 and cand["det_count"] <= 3 and high_cert_clothed):
+                        # Guard dark intimate close-ups inside active nudity scenes from clothed over-pruning
+                        continue
+                if dec.vetoed:
+                    t0_pad = cand["start_sec"] - 1.0
+                    t1_pad = cand["end_sec"] + 1.0
+                    con.execute(
+                        "DELETE FROM frame_masks WHERE run_id=? AND timestamp_sec BETWEEN ? AND ?",
+                        (run_id, t0_pad, t1_pad),
+                    )
+                    # Also remove orphan SAM/NVOF propagation tails belonging exclusively to vetoed track_ids
+                    vtids = {str(t) for t in (cand.get("track_ids") or [])}
+                    if vtids:
+                        tail_rows = con.execute(
+                            "SELECT frame_index, track_ids_csv FROM frame_masks "
+                            "WHERE run_id=? AND timestamp_sec BETWEEN ? AND ?",
+                            (run_id, cand["start_sec"] - 4.0, cand["end_sec"] + 4.0),
+                        ).fetchall()
+                        for fi_tail, tids_csv in tail_rows:
+                            row_tids = {x.strip() for x in str(tids_csv or "").split(",") if x.strip()}
+                            if row_tids and row_tids.issubset(vtids):
+                                con.execute(
+                                    "DELETE FROM frame_masks WHERE run_id=? AND frame_index=?",
+                                    (run_id, int(fi_tail)),
+                                )
+                    con.execute(
+                        "DELETE FROM nudity_detections WHERE run_id=? AND timestamp_sec BETWEEN ? AND ?",
+                        (run_id, cand["start_sec"] - 0.1, cand["end_sec"] + 0.1),
+                    )
+                    vetoed_tracks.append(
+                        {
+                            "start_sec": round(cand["start_sec"], 2),
+                            "end_sec": round(cand["end_sec"], 2),
+                            "det_class": cand["peak_class"],
+                            "det_count": cand["det_count"],
+                            "max_conf": cand["max_conf"],
+                            "reason": dec.reason,
+                            "vlm_confidence": round(min((v.confidence for v in dec.frame_verdicts), default=0.0), 3),
+                            "vlm_reasons": [v.reason for v in dec.frame_verdicts if v.reason],
+                        }
+                    )
     finally:
         if own_reader and reader is not None:
             reader.close()
