@@ -229,6 +229,9 @@ def run_tiled_pass(
         if dark_raw_idxs:
             raw_crops: list[np.ndarray] = []
             raw_meta: list[tuple[int, int, int, int, int, str]] = []
+            prev_zoom_thumb: np.ndarray | None = None
+            prev_zoom_fi: int = -999
+            zoom_static_follow: dict[int, list[int]] = {}
             for fi in dark_raw_idxs:
                 fr_raw = frames[fi]
                 for x1, y1, crop in make_640m_tiles(fr_raw):
@@ -236,10 +239,30 @@ def run_tiled_pass(
                     raw_crops.append(crop)
                     raw_meta.append((fi, x1, y1, cw, ch, "tiled_raw"))
                 if dark_raw_lumas[fi] < float(dark_raw_zoom_luma_max):
-                    for x1, y1, crop in make_zoom_tiles(fr_raw):
-                        ch, cw = crop.shape[:2]
-                        raw_crops.append(crop)
-                        raw_meta.append((fi, x1, y1, cw, ch, "tiled_zoom_raw"))
+                    # Skip redundant 12-tile zoom pass if full-frame EraX already has a strong hit on this frame
+                    # or if this frame is a near-identical static duplicate of the previous zoomed frame (carrying forward hits)
+                    existing_strong = any(
+                        d.spatial_candidate and float(d.confidence) >= 0.45
+                        for d in enhanced_per_frame.get(fi, ())
+                    )
+                    if not existing_strong:
+                        z_thumb = cv2.resize(
+                            cv2.cvtColor(fr_raw, cv2.COLOR_BGR2GRAY), (64, 36), interpolation=cv2.INTER_AREA
+                        ).astype(np.float32)
+                        is_static_dup = (
+                            prev_zoom_thumb is not None
+                            and (fi - prev_zoom_fi) <= (raw_stride * 2)
+                            and float(np.mean(np.abs(z_thumb - prev_zoom_thumb))) < 1.8
+                        )
+                        if is_static_dup:
+                            zoom_static_follow.setdefault(prev_zoom_fi, []).append(fi)
+                        else:
+                            prev_zoom_thumb = z_thumb
+                            prev_zoom_fi = fi
+                            for x1, y1, crop in make_zoom_tiles(fr_raw):
+                                ch, cw = crop.shape[:2]
+                                raw_crops.append(crop)
+                                raw_meta.append((fi, x1, y1, cw, ch, "tiled_zoom_raw"))
             dark_raw_seeds: list[tuple[int, list[int]]] = []
             for b0 in range(0, len(raw_crops), batch_size):
                 b_crops = raw_crops[b0 : b0 + batch_size]
@@ -288,6 +311,21 @@ def run_tiled_pass(
                         )
                         if _ERAX_NORM[sc] == "NIPPLE_EXPOSED" and float(cf) >= 0.20:
                             dark_raw_seeds.append((fi, fbox))
+                        if vname == "tiled_zoom_raw" and fi in zoom_static_follow:
+                            for dup_fi in zoom_static_follow[fi]:
+                                enhanced_per_frame.setdefault(dup_fi, []).append(
+                                    VariantDetection(
+                                        frame_number=dup_fi,
+                                        clip_seconds=dup_fi / fps,
+                                        movie_seconds=frame_pts_ms[dup_fi] / 1000.0,
+                                        source_class=sc,
+                                        normalized_class=_ERAX_NORM[sc],
+                                        confidence=float(cf),
+                                        box=list(fbox),
+                                        variant=vname,
+                                        spatial_candidate=True,
+                                    )
+                                )
 
             # Local neighbor-frame refinement around each sparse dark-raw hit (fi +- 1, fi +- 3)
             if dark_raw_seeds:

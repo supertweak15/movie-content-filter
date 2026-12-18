@@ -874,9 +874,11 @@ def post_stage3_genitalia_yolo_scan(
     model = YOLO(str(resolved), task="segment")
     raw_hits: list[dict[str, Any]] = []
     scanned = 0
+    skipped_static = 0
     batch_size = 1
     batch_frames: list[np.ndarray] = []
     batch_ts: list[float] = []
+    static_follow_map: dict[float, list[float]] = {}
 
     def _flush_batch() -> None:
         if not batch_frames:
@@ -892,13 +894,12 @@ def post_stage3_genitalia_yolo_scan(
         for ts_val, res in zip(batch_ts, results):
             if res.boxes is not None and len(res.boxes) > 0:
                 best = max(res.boxes, key=lambda b: float(b.conf.item()))
-                raw_hits.append(
-                    {
-                        "timestamp_sec": round(ts_val, 2),
-                        "conf": round(float(best.conf.item()), 3),
-                        "box": [round(float(x), 1) for x in best.xyxy[0].tolist()],
-                    }
-                )
+                hit_conf = round(float(best.conf.item()), 3)
+                hit_box = [round(float(x), 1) for x in best.xyxy[0].tolist()]
+                r_ts = round(ts_val, 2)
+                raw_hits.append({"timestamp_sec": r_ts, "conf": hit_conf, "box": hit_box})
+                for dup_ts in static_follow_map.get(r_ts, ()):
+                    raw_hits.append({"timestamp_sec": dup_ts, "conf": hit_conf, "box": hit_box})
         batch_frames.clear()
         batch_ts.clear()
 
@@ -908,6 +909,8 @@ def post_stage3_genitalia_yolo_scan(
         if fps <= 1.0 or fps > 120.0:
             fps = 23.976
         step = max(1, int(round(fps * float(stride_sec))))
+        prev_thumb: np.ndarray | None = None
+        prev_eval_ts: float = -999.0
         fi = 0
         while True:
             if not cap.grab():
@@ -919,11 +922,18 @@ def post_stage3_genitalia_yolo_scan(
                 if not _is_masked(t):
                     ok, fr = cap.retrieve()
                     if ok and fr is not None:
-                        scanned += 1
-                        batch_frames.append(fr)
-                        batch_ts.append(t)
-                        if len(batch_frames) >= batch_size:
-                            _flush_batch()
+                        thumb = cv2.resize(cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY), (64, 36), interpolation=cv2.INTER_AREA).astype(np.float32)
+                        if prev_thumb is not None and (t - prev_eval_ts) <= 2.0 and float(np.mean(np.abs(thumb - prev_thumb))) < 2.0:
+                            skipped_static += 1
+                            static_follow_map.setdefault(round(prev_eval_ts, 2), []).append(round(t, 2))
+                        else:
+                            prev_thumb = thumb
+                            prev_eval_ts = t
+                            scanned += 1
+                            batch_frames.append(fr)
+                            batch_ts.append(t)
+                            if len(batch_frames) >= batch_size:
+                                _flush_batch()
             fi += 1
         _flush_batch()
     finally:
@@ -1373,6 +1383,8 @@ def post_stage3_buttocks_trt_scan(
         w_idx = 0
         fi = 0
         max_end = merged_w[-1][1]
+        b_prev_thumb: np.ndarray | None = None
+        b_prev_ts: float = -999.0
         while True:
             if not cap.grab():
                 break
@@ -1385,6 +1397,12 @@ def post_stage3_buttocks_trt_scan(
                 if w_idx < len(merged_w) and merged_w[w_idx][0] - 0.05 <= ts <= merged_w[w_idx][1] + 0.05:
                     ok, fr = cap.retrieve()
                     if ok and fr is not None:
+                        thumb = cv2.resize(cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY), (64, 36), interpolation=cv2.INTER_AREA).astype(np.float32)
+                        if b_prev_thumb is not None and (ts - b_prev_ts) <= 1.5 and float(np.mean(np.abs(thumb - b_prev_thumb))) < 2.0:
+                            fi += 1
+                            continue
+                        b_prev_thumb = thumb
+                        b_prev_ts = ts
                         scanned += 1
                         canvas = np.zeros((640, 640, 3), dtype=np.uint8)
                         canvas[oy : oy + nh, ox : ox + nw] = cv2.resize(fr, (nw, nh), interpolation=cv2.INTER_AREA)
