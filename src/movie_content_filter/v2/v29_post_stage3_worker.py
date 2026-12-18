@@ -1,0 +1,250 @@
+"""SafeVision v2.9 2-Process VRAM-Isolated Worker for Full-Library Batch Runner.
+
+Splits every nudity-blur movie/episode into two clean OS processes so 12 GB GPUs
+(e.g., RTX 5070) NEVER spill VRAM between Stage 1-3 (TRT/SAM/PyTorch) and
+Post-Stage-3 Qwen3-VL-8B (--parallel 2):
+
+  Phase 1 (--phase 1):
+    Stage 1-3 (C4_fp_filtered + Whisper) -> Tiled BUTTOCKS TRT 640m ->
+    Sequential R_CockAndBallYolo8x_v1 @1280 -> save v29_phase1_state.json -> EXIT.
+
+  Phase 2 (--phase 2):
+    Fresh process (100% VRAM free) -> Qwen3-VL-8B-Instruct-abliterated-v2 (--parallel 2) ->
+      1. Buttocks VLM verify (512px composite)
+      2. Buttocks-triggered VLM grounding
+      3. R_CB8x genitalia VLM verify (dark-enhanced 768px + overlap + same-shot pan tracking)
+      4. Zoom8B active-scene occlusion recovery (--parallel 2 + static skip)
+      5. VLM Prune (±10s guard + weak-blip >=0.98 cross-cut veto)
+    -> save v29_phase2_state.json -> EXIT.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sqlite3
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+
+def _run_phase1(args: argparse.Namespace) -> int:
+    os.environ["SAFEVISION_SAM_BF16"] = "1"
+    os.environ["SAFEVISION_AUTO_UPDATE_MODELS"] = "0"
+    os.environ["SAFEVISION_ENABLE_VLM_GATE"] = "0"
+
+    from .full_movie_qualifier import (
+        DEFAULT_WHISPER_BATCH_SIZE,
+        DEFAULT_WHISPER_BEAM_SIZE,
+        DEFAULT_WHISPER_MODEL,
+        run_full_movie_qualification,
+    )
+    from .vlm_verifier import (
+        post_stage3_buttocks_trt_scan,
+        post_stage3_genitalia_yolo_scan,
+    )
+
+    movie_path = Path(args.movie)
+    qual_dir = Path(args.qual_dir)
+    qual_dir.mkdir(parents=True, exist_ok=True)
+    state_path = qual_dir / "v29_phase1_state.json"
+
+    t0 = time.perf_counter()
+    analysis_res = run_full_movie_qualification(
+        movie_path=movie_path,
+        qual_dir=qual_dir,
+        enable_clip_male_veto=True,
+        enable_clip_screen_recovery=True,
+        run_profanity=bool(args.run_profanity),
+        run_nudity_blur=True,
+        skip_if_no_hits=True,
+        skip_streaming_validation=True,
+        whisper_model=DEFAULT_WHISPER_MODEL,
+        whisper_batch_size=DEFAULT_WHISPER_BATCH_SIZE,
+        whisper_beam_size=DEFAULT_WHISPER_BEAM_SIZE,
+        prefetched_wav_path=Path(args.prefetched_wav) if args.prefetched_wav else None,
+    )
+    stage1_3_sec = round(time.perf_counter() - t0, 2)
+
+    if analysis_res.get("qualification_status") == "SKIPPED_NO_CONTENT" or not analysis_res.get("processed", True):
+        state = {
+            "skipped": True,
+            "reason": str(analysis_res.get("reason") or "0 f-words and 0 nudity hits"),
+            "stage1_3_sec": stage1_3_sec,
+        }
+        state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+        return 0
+
+    cache_db = Path(str(analysis_res["sqlite_cache_path"]))
+    run_id = str(analysis_res["sqlite_cache_run_id"])
+
+    cand_windows: list[tuple[float, float]] = []
+    cw_file = qual_dir / "candidate-windows.json"
+    if cw_file.is_file():
+        try:
+            cw_data = json.loads(cw_file.read_text(encoding="utf-8"))
+            raw_w = cw_data if isinstance(cw_data, list) else (cw_data.get("windows") or cw_data.get("candidate_windows") or [])
+            for w in raw_w:
+                if isinstance(w, dict) and "start_sec" in w and "end_sec" in w:
+                    cand_windows.append((float(w["start_sec"]), float(w["end_sec"])))
+                elif isinstance(w, (list, tuple)) and len(w) >= 2:
+                    cand_windows.append((float(w[0]), float(w[1])))
+        except Exception:
+            pass
+
+    bscan = post_stage3_buttocks_trt_scan(
+        movie_path=movie_path,
+        cache_db=cache_db,
+        run_id=run_id,
+        candidate_windows=cand_windows,
+        stride_sec=0.5,
+        buttocks_conf=0.22,
+    )
+
+    rcb = post_stage3_genitalia_yolo_scan(
+        movie_path=movie_path,
+        cache_db=cache_db,
+        run_id=run_id,
+        stride_sec=0.5,
+        conf=0.72,
+        imgsz=1280,
+    )
+
+    state: dict[str, Any] = {
+        "skipped": False,
+        "sqlite_cache_path": str(cache_db),
+        "sqlite_cache_run_id": run_id,
+        "cand_windows": [list(w) for w in cand_windows],
+        "bscan": bscan,
+        "rcb": rcb,
+        "stage1_3_sec": stage1_3_sec,
+        "phase1_total_sec": round(time.perf_counter() - t0, 2),
+    }
+    state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    print(
+        f"[v2.9 P1] Done in {state['phase1_total_sec']}s | "
+        f"ButtocksTRT={len(bscan.get('buttocks_hits', []))} | R_CB8x={len(rcb.get('candidates', []))} cands",
+        flush=True,
+    )
+    return 0
+
+
+def _run_phase2(args: argparse.Namespace) -> int:
+    from .vlm_verifier import (
+        LlamaServerVlmVerifier,
+        _ReusedAvFrameReader,
+        _resolve_post_stage3_vlm_paths,
+        post_stage3_buttocks_triggered_vlm_ground,
+        post_stage3_targeted_vlm_recovery,
+        post_stage3_verify_and_blur_buttocks,
+        post_stage3_verify_genitalia_candidates,
+        post_stage3_vlm_prune,
+    )
+
+    movie_path = Path(args.movie)
+    qual_dir = Path(args.qual_dir)
+    p1 = json.loads((qual_dir / "v29_phase1_state.json").read_text(encoding="utf-8"))
+    if p1.get("skipped"):
+        return 0
+
+    db = Path(p1["sqlite_cache_path"])
+    rid = str(p1["sqlite_cache_run_id"])
+    cand_windows = [tuple(w) for w in p1.get("cand_windows", [])]
+
+    t0 = time.perf_counter()
+    mp, mmp = _resolve_post_stage3_vlm_paths(prefer_8b=True)
+    with (
+        LlamaServerVlmVerifier(
+            model_path=mp,
+            mmproj_path=mmp,
+            n_gpu_layers=99,
+            offload_mmproj=True,
+            ctx_size=2048,
+            parallel=2,
+        ) as vlm,
+        _ReusedAvFrameReader(movie_path) as reader,
+    ):
+        bver = post_stage3_verify_and_blur_buttocks(
+            movie_path=movie_path,
+            cache_db=db,
+            run_id=rid,
+            buttocks_hits=p1["bscan"].get("buttocks_hits", []),
+            vlm=vlm,
+            reader=reader,
+            out_json=qual_dir / "buttocks-vlm-verified.json",
+        )
+        bgnd = post_stage3_buttocks_triggered_vlm_ground(
+            movie_path=movie_path,
+            cache_db=db,
+            run_id=rid,
+            buttocks_timestamps=p1["bscan"].get("buttocks_ts", []),
+            vlm=vlm,
+            reader=reader,
+            out_json=qual_dir / "vlm-buttocks-grounding.json",
+        )
+        gver = post_stage3_verify_genitalia_candidates(
+            movie_path=movie_path,
+            cache_db=db,
+            run_id=rid,
+            candidates=p1["rcb"].get("candidates", []),
+            vlm=vlm,
+            reader=reader,
+            out_json=qual_dir / "rcb8x-vlm-verified.json",
+        )
+        trec = post_stage3_targeted_vlm_recovery(
+            movie_path=movie_path,
+            cache_db=db,
+            run_id=rid,
+            candidate_windows=cand_windows,
+            vlm=vlm,
+            reader=reader,
+            active_scene_stride_sec=1.0,
+            genitalia_window_stride_sec=0.0,
+            genitalia_global_stride_sec=0.0,
+            out_json=qual_dir / "vlm-targeted-recovery.json",
+        )
+        prune = post_stage3_vlm_prune(
+            movie_path=movie_path,
+            cache_db=db,
+            run_id=rid,
+            out_json=qual_dir / "vlm-vetoed-tracks.json",
+            min_veto_confidence=0.85,
+            vlm=vlm,
+            reader=reader,
+        )
+
+    p2_sec = round(time.perf_counter() - t0, 2)
+    summary = {
+        "vlm_model": mp.name,
+        "phase2_vlm_sec": p2_sec,
+        "buttocks_vlm": {"checked": bver["events_checked"], "confirmed": bver["confirmed"], "frames_added": bver["frames_added"]},
+        "buttocks_ground": {"hits": bgnd["vlm_hits"], "frames_added": bgnd["frames_added"]},
+        "rcb8x_vlm": {"checked": gver["checked"], "confirmed": gver["confirmed"], "frames_added": gver["frames_added"]},
+        "zoom8b": {"hits": trec["hits"], "frames_added": trec["frames_added"]},
+        "vlm_prune": {"checked": prune["checked"], "vetoed": prune["vetoed"]},
+    }
+    (qual_dir / "v29_phase2_state.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    print(
+        f"[v2.9 P2] VLM done in {p2_sec}s | Buttocks={bver['confirmed']}/{bver['events_checked']} | "
+        f"ButtocksGround={bgnd['vlm_hits']} | R_CB8x={gver['confirmed']}/{gver['checked']} | "
+        f"Zoom8B={trec['hits']} (+{trec['frames_added']}f) | Prune={prune['vetoed']}/{prune['checked']}",
+        flush=True,
+    )
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="SafeVision v2.9 2-process VRAM-isolated worker")
+    ap.add_argument("--phase", type=int, choices=(1, 2), required=True)
+    ap.add_argument("--movie", required=True)
+    ap.add_argument("--qual-dir", required=True)
+    ap.add_argument("--run-profanity", action="store_true")
+    ap.add_argument("--prefetched-wav", default="")
+    args = ap.parse_args(argv)
+    return _run_phase1(args) if args.phase == 1 else _run_phase2(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

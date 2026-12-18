@@ -876,7 +876,10 @@ def filter_window_detections(
         conf = float(det.get("confidence", 0.0))
         norm_cls = str(det.get("normalized_class", ""))
         variants = det.get("variants") or []
-        is_yolo26 = "yolo26_fullframe" in variants or det.get("detection_source") == "yolo26_female_breast_exposed"
+        is_yolo26 = (
+            any(str(v).startswith(("yolo26", "felldude")) for v in variants)
+            or det.get("detection_source") == "yolo26_female_breast_exposed"
+        )
         var_count = int(det.get("variant_count", len(variants) or 1))
 
         # Per-class confidence floor
@@ -971,6 +974,9 @@ def filter_window_detections(
                     continue
                 # Do not let an edge-adjacent ARMPITS box (low IoU, e.g. lying-flat morgue breast) veto a breast box
                 if cname in ("ARMPITS_COVERED", "ARMPITS_EXPOSED") and norm_cls == "NIPPLE_EXPOSED" and ov < 0.45:
+                    continue
+                # Do not let a side-adjacent FACE_MALE (intimate close-up, e.g. BI 00:03:48) veto a breast box in L1
+                if cname == "FACE_MALE" and norm_cls == "NIPPLE_EXPOSED" and ov < 0.40:
                     continue
                 strong_part = cname in ("HAND", "FACE_MALE", "FACE_FEMALE", "BELLY_EXPOSED", "ARMPITS_EXPOSED", "ARMPITS_COVERED")
                 if vconf >= conf * config.non_nude_veto_ratio or (strong_part and vconf >= 0.45 and conf < 0.72):
@@ -1440,7 +1446,10 @@ def filter_window_detections(
                 if gs.non_nude_prob >= 0.97 and gs_w.non_nude_prob >= 0.95:
                     votes += 1
             else:
-                if gs.non_nude_prob >= config.clip_genitalia_nonnude_veto or gs_w.non_nude_prob >= config.clip_genitalia_wide_nonnude_veto:
+                if (
+                    gs.non_nude_prob >= config.clip_genitalia_nonnude_veto
+                    and gs_w.non_nude_prob >= config.clip_genitalia_wide_nonnude_veto
+                ):
                     votes += 1
         return total > 0 and votes * 2 > total
 
@@ -1565,7 +1574,7 @@ def filter_window_detections(
             and (
                 not config.recall_first_mode
                 or male_breast_votes > 0
-                or _clip_vetoes_male_chest(sample_fns, by_f_best)
+                or (track_erax_max < 0.28 and _clip_vetoes_male_chest(sample_fns, by_f_best))
             )
         ):
             stats.tracks_rejected_640m_male_breast += 1
@@ -1699,10 +1708,6 @@ def filter_window_detections(
             ):
                 stats.tracks_rejected_clip_male_chest += 1
                 _bump_reason("CLIP_CLOTHED_OR_ROBOT_VETO")
-                continue
-            if cls_name == "FEMALE_GENITALIA_EXPOSED" and _clip_vetoes_clothed_torso_above_genitalia(sample_fns, by_f_best):
-                stats.tracks_rejected_640m_non_nude += 1
-                _bump_reason("CLIP_CLOTHED_TORSO_ABOVE_GEN_VETO")
                 continue
             if cls_name in ("FEMALE_GENITALIA_EXPOSED", "MALE_GENITALIA_EXPOSED", "ANUS_EXPOSED") and _clip_vetoes_nongenital_object(
                 sample_fns, by_f_best, strict_confirmed=True
@@ -1952,12 +1957,15 @@ def filter_window_detections(
                 int(d["frame_number"])
                 for d in tr
                 if float(d["confidence"]) >= config.erax_strong_genitalia_min_conf
-                and int(d.get("variant_count", len(d.get("variants") or []))) >= 2
+                and (
+                    config.recall_first_mode
+                    or int(d.get("variant_count", len(d.get("variants") or []))) >= 2
+                )
             }
             rf_y26_gen_frames = {
                 int(d["frame_number"])
                 for d in tr
-                if "yolo26_fullframe" in (d.get("variants") or [])
+                if any(str(v).startswith(("yolo26", "felldude")) for v in (d.get("variants") or []))
                 and float(d["confidence"]) >= config.recall_first_yolo26_genitalia_min_conf
             }
             if (
@@ -1968,10 +1976,6 @@ def filter_window_detections(
                     and len(rf_y26_gen_frames) >= config.recall_first_yolo26_genitalia_min_frames
                 )
             ):
-                if cls_name == "FEMALE_GENITALIA_EXPOSED" and _clip_vetoes_clothed_torso_above_genitalia(sample_fns, by_f_best):
-                    stats.tracks_rejected_640m_non_nude += 1
-                    _bump_reason("CLIP_CLOTHED_TORSO_ABOVE_GEN_VETO")
-                    continue
                 if _clip_vetoes_nongenital_object(sample_fns, by_f_best):
                     stats.tracks_rejected_640m_non_nude += 1
                     _bump_reason("CLIP_NON_GENITAL_OBJECT_VETO")
