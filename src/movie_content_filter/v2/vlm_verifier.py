@@ -1538,7 +1538,7 @@ def post_stage3_prescreen_genitalia_candidates_4b(
         idx, cand, fr, box = item
         if fr is None:
             return idx, cand, True
-        v = vlm4.verify_frame(fr, box, "MALE_GENITALIA_EXPOSED", panel_size=384)
+        v = vlm4.verify_frame(fr, box, "MALE_GENITALIA_EXPOSED")
         # Drop ONLY if 4B is >= reject_min_conf certain it is NOT exposed and NOT uncertain
         drop = (not v.strictly_exposed) and (not v.is_uncertain) and float(v.confidence) >= float(reject_min_conf)
         return idx, cand, (not drop)
