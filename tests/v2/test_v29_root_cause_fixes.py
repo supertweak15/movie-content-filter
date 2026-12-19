@@ -63,3 +63,13 @@ def test_verify_track_emits_infant_or_child_veto() -> None:
     assert dec.vetoed is True
     assert dec.reason == "VLM_INFANT_OR_CHILD_VETO"
 
+
+def test_clothed_contradiction_regex_blocks_4b_pants_but_keeps_real_bare_buttocks() -> None:
+    from movie_content_filter.v2.vlm_verifier import _CLOTHED_CONTRADICTION_RE
+
+    assert _CLOTHED_CONTRADICTION_RE.search("person wearing dark pants, with the buttocks area exposed")
+    assert _CLOTHED_CONTRADICTION_RE.search("covered only by a garment that is not a bikini")
+    assert not _CLOTHED_CONTRADICTION_RE.search("bare, uncovered adult female buttocks with no pants or clothing covering")
+    assert not _CLOTHED_CONTRADICTION_RE.search("completely bare female buttocks, no underwear")
+
+

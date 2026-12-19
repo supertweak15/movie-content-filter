@@ -21,6 +21,7 @@ import os
 import re
 import socket
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -103,6 +104,11 @@ _INFANT_CHILD_RE = re.compile(
 )
 _NON_NUDE_DESC_RE = re.compile(
     r"\b(?:tank\s+top|dress|dresses|shirt|blouse|bra|bikini|top\s+with|bare\s+shoulders?|upper\s+chest|cleavage|neckline|jacket|suit|sweater|sleeveless|clothed)\b",
+    re.IGNORECASE,
+)
+_CLOTHED_CONTRADICTION_RE = re.compile(
+    r"\b(?:wearing\s+(?:a\s+|dark\s+|black\s+|white\s+|blue\s+|pink\s+|red\s+|brown\s+|grey\s+|gray\s+)?(?:pants|jeans|shorts|skirt|dress|leggings|underwear|bikini|trousers|garment)"
+    r"|covered\s+(?:only\s+)?by\s+(?:a\s+)?(?:garment|fabric|clothing|pants|shorts|skirt|dress|underwear|bikini))\b",
     re.IGNORECASE,
 )
 
@@ -317,6 +323,7 @@ class LlamaServerVlmVerifier:
         self._proc: subprocess.Popen[bytes] | None = None
         self._active_url: str = self._external_base_url
         self._startup_failed: bool = False
+        self._start_lock = threading.Lock()
         atexit.register(self.close)
 
     def is_available(self) -> bool:
@@ -347,6 +354,14 @@ class LlamaServerVlmVerifier:
             return True
         if self._startup_failed or not self.is_available():
             return False
+        with self._start_lock:
+            if self._proc is not None and self._proc.poll() is None:
+                return True
+            if self._startup_failed or not self.is_available():
+                return False
+            return self._start_server_locked()
+
+    def _start_server_locked(self) -> bool:
 
         port = _find_free_port()
         url = f"http://127.0.0.1:{port}"
@@ -1578,6 +1593,7 @@ def post_stage3_prescreen_genitalia_candidates_4b(
 
     workers = max(1, min(int(getattr(vlm4, "parallel", 1) or 1), 6, len(work))) if work else 1
     if workers > 1:
+        vlm4._ensure_started()
         with ThreadPoolExecutor(max_workers=workers) as pool:
             res = list(pool.map(_eval_one, work))
     else:
@@ -1996,16 +2012,22 @@ def post_stage3_verify_and_blur_buttocks(
 
         for ev_hits, peak, v in b_results:
             is_child = _is_infant_or_child_reason(v.reason)
-            admitted = bool((not is_child) and v.strictly_exposed and v.confidence >= min_admit_confidence)
+            is_clothed_contradiction = bool(_CLOTHED_CONTRADICTION_RE.search(str(v.reason or "")))
+            admitted = bool(
+                (not is_child)
+                and (not is_clothed_contradiction)
+                and v.strictly_exposed
+                and v.confidence >= min_admit_confidence
+            )
             rec = {
                 "start_sec": ev_hits[0]["timestamp_sec"],
                 "end_sec": ev_hits[-1]["timestamp_sec"],
                 "peak_sec": peak["timestamp_sec"],
                 "yolo_conf": peak["conf"],
                 "vlm_conf": round(v.confidence, 3),
-                "vlm_buttocks": bool(v.exposed_female_buttocks and not is_child),
+                "vlm_buttocks": bool(v.exposed_female_buttocks and not is_child and not is_clothed_contradiction),
                 "vlm_reason": v.reason,
-                "status": "confirmed" if admitted else ("rejected_child" if is_child else "rejected"),
+                "status": "confirmed" if admitted else ("rejected_child" if is_child else ("rejected_clothed" if is_clothed_contradiction else "rejected")),
             }
             log_events.append(rec)
             if not admitted:
@@ -2942,13 +2964,11 @@ def post_stage3_vlm_prune(
         else:
             segments[-1].append(row)
 
-    # Identify strong nudity intervals (guard +/-16s from CLOTHED_NONNUDE over-pruning on adjacent strong TPs
-    # like Devil's Advocate 00:58:23 near 00:58:01-07). Includes VLM-verified tracks AND high-confidence
-    # multi-frame Stage 3 tracks (max_conf >= 0.75, >= 8 dets).
+    # Seed strong_intervals ONLY from already VLM-grounded/verified non-buttocks tracks;
+    # Stage 3 tracks are added ONLY AFTER VLM Prune confirms they are NOT vetoed (prevents self-shielding!).
     strong_intervals: list[tuple[float, float]] = []
     for seg in segments:
         detectors = {str(r[10]) for r in seg}
-        seg_max_c = max(float(r[4]) for r in seg)
         is_vlm_strong = any(
             d in detectors
             for d in (
@@ -2956,16 +2976,11 @@ def post_stage3_vlm_prune(
                 "qwen3_vl_8b_ground",
                 "qwen3_vl_buttocks_ground",
                 "qwen3_vl_targeted_recovery",
-                "trt640m_buttocks_vlm_verified",
                 "adetailer_cb8x_vlm_verified",
             )
         )
-        is_stage3_strong = (seg_max_c >= 0.75) and (len(seg) >= 8)
-        if is_vlm_strong or is_stage3_strong:
+        if is_vlm_strong:
             strong_intervals.append((float(seg[0][2]), float(seg[-1][2])))
-
-    def _near_strong_nudity(s0: float, s1: float, guard_sec: float = 16.0) -> bool:
-        return any(s0 <= i1 + guard_sec and s1 >= i0 - guard_sec for i0, i1 in strong_intervals)
 
     # Identify all non-VLM Stage 3 segments to verify with GPU VLM (no blind fast-pass bypass!)
     candidates: list[dict[str, Any]] = []
@@ -3002,7 +3017,6 @@ def post_stage3_vlm_prune(
                 "peak_class": str(peak[3]),
                 "track_ids": sorted({int(r[9]) for r in seg if r[9] is not None}),
                 "picks": picks,
-                "near_strong": _near_strong_nudity(float(seg[0][2]), float(seg[-1][2])),
                 "is_strong_stage3": is_strong_stage3,
             }
         )
@@ -3043,6 +3057,11 @@ def post_stage3_vlm_prune(
             req_conf = max(min_veto_confidence, 0.92) if c_obj.get("is_strong_stage3") else min_veto_confidence
             return c_obj, vlm.verify_track(smps, det_class=c_obj["peak_class"], min_veto_confidence=req_conf)
 
+        # Two-pass evaluation: evaluate all candidates first, then add VLM-confirmed strong Stage 3 tracks
+        # (not vetoed, max_conf >= 0.75, >= 8 dets) to strong_intervals so real nudity guards adjacent
+        # dark close-ups (e.g. Devil's Advocate 00:58:23) while clothed FPs (e.g. Mulholland Drive 00:44:51)
+        # can NEVER shield themselves!
+        all_results: list[tuple[dict[str, Any], VlmTrackDecision]] = []
         for p_start in range(0, len(candidates), 16):
             p_items: list[tuple[dict[str, Any], list[tuple[np.ndarray, list[float], float]]]] = []
             for cand in candidates[p_start : p_start + 16]:
@@ -3060,55 +3079,64 @@ def post_stage3_vlm_prune(
                     p_results = list(pool.map(_eval_prune_cand, p_items))
             else:
                 p_results = [_eval_prune_cand(it) for it in p_items]
+            all_results.extend(p_results)
 
-            for cand, dec in p_results:
-                if dec.vetoed and cand.get("near_strong") and dec.reason == "VLM_CLOTHED_NONNUDE_VETO":
-                    # Still veto weak clothed/face FPs (e.g. forehead/cheek/suit lapel within ±10s of nudity)
-                    # when Qwen3-VL-8B is >=0.95 certain on every sampled frame and Stage 3 max_conf < 0.50!
-                    high_cert_clothed = bool(dec.frame_verdicts) and all(
-                        v.is_clothed_or_non_nude and not v.is_exposed and v.confidence >= 0.95 for v in dec.frame_verdicts
-                    )
-                    if not (cand["max_conf"] < 0.50 and high_cert_clothed):
-                        # Guard dark intimate close-ups inside active nudity scenes from clothed over-pruning
-                        continue
-                if dec.vetoed:
-                    t0_pad = cand["start_sec"] - 1.0
-                    t1_pad = cand["end_sec"] + 1.0
-                    con.execute(
-                        "DELETE FROM frame_masks WHERE run_id=? AND timestamp_sec BETWEEN ? AND ?",
-                        (run_id, t0_pad, t1_pad),
-                    )
-                    # Also remove orphan SAM/NVOF propagation tails belonging exclusively to vetoed track_ids
-                    vtids = {str(t) for t in (cand.get("track_ids") or [])}
-                    if vtids:
-                        tail_rows = con.execute(
-                            "SELECT frame_index, track_ids_csv FROM frame_masks "
-                            "WHERE run_id=? AND timestamp_sec BETWEEN ? AND ?",
-                            (run_id, cand["start_sec"] - 4.0, cand["end_sec"] + 4.0),
-                        ).fetchall()
-                        for fi_tail, tids_csv in tail_rows:
-                            row_tids = {x.strip() for x in str(tids_csv or "").split(",") if x.strip()}
-                            if row_tids and row_tids.issubset(vtids):
-                                con.execute(
-                                    "DELETE FROM frame_masks WHERE run_id=? AND frame_index=?",
-                                    (run_id, int(fi_tail)),
-                                )
-                    con.execute(
-                        "DELETE FROM nudity_detections WHERE run_id=? AND timestamp_sec BETWEEN ? AND ?",
-                        (run_id, cand["start_sec"] - 0.1, cand["end_sec"] + 0.1),
-                    )
-                    vetoed_tracks.append(
-                        {
-                            "start_sec": round(cand["start_sec"], 2),
-                            "end_sec": round(cand["end_sec"], 2),
-                            "det_class": cand["peak_class"],
-                            "det_count": cand["det_count"],
-                            "max_conf": cand["max_conf"],
-                            "reason": dec.reason,
-                            "vlm_confidence": round(min((v.confidence for v in dec.frame_verdicts), default=0.0), 3),
-                            "vlm_reasons": [v.reason for v in dec.frame_verdicts if v.reason],
-                        }
-                    )
+        for cand, dec in all_results:
+            if (not dec.vetoed) and cand["max_conf"] >= 0.75 and cand["det_count"] >= 8:
+                strong_intervals.append((cand["start_sec"], cand["end_sec"]))
+
+        def _near_strong_nudity(s0: float, s1: float, guard_sec: float = 16.0) -> bool:
+            return any(s0 <= i1 + guard_sec and s1 >= i0 - guard_sec for i0, i1 in strong_intervals)
+
+        for cand, dec in all_results:
+            near_strong = _near_strong_nudity(cand["start_sec"], cand["end_sec"])
+            if dec.vetoed and near_strong and dec.reason == "VLM_CLOTHED_NONNUDE_VETO":
+                # Still veto weak clothed/face FPs (e.g. forehead/cheek/suit lapel within ±16s of nudity)
+                # when Qwen3-VL-8B is >=0.95 certain on every sampled frame and Stage 3 max_conf < 0.50!
+                high_cert_clothed = bool(dec.frame_verdicts) and all(
+                    v.is_clothed_or_non_nude and not v.is_exposed and v.confidence >= 0.95 for v in dec.frame_verdicts
+                )
+                if not (cand["max_conf"] < 0.50 and high_cert_clothed):
+                    # Guard dark intimate close-ups inside active nudity scenes from clothed over-pruning
+                    continue
+            if dec.vetoed:
+                t0_pad = cand["start_sec"] - 1.0
+                t1_pad = cand["end_sec"] + 1.0
+                con.execute(
+                    "DELETE FROM frame_masks WHERE run_id=? AND timestamp_sec BETWEEN ? AND ?",
+                    (run_id, t0_pad, t1_pad),
+                )
+                # Also remove orphan SAM/NVOF propagation tails belonging exclusively to vetoed track_ids
+                vtids = {str(t) for t in (cand.get("track_ids") or [])}
+                if vtids:
+                    tail_rows = con.execute(
+                        "SELECT frame_index, track_ids_csv FROM frame_masks "
+                        "WHERE run_id=? AND timestamp_sec BETWEEN ? AND ?",
+                        (run_id, cand["start_sec"] - 6.0, cand["end_sec"] + 6.0),
+                    ).fetchall()
+                    for fi_tail, tids_csv in tail_rows:
+                        row_tids = {x.strip() for x in str(tids_csv or "").split(",") if x.strip()}
+                        if row_tids and row_tids.issubset(vtids):
+                            con.execute(
+                                "DELETE FROM frame_masks WHERE run_id=? AND frame_index=?",
+                                (run_id, int(fi_tail)),
+                            )
+                con.execute(
+                    "DELETE FROM nudity_detections WHERE run_id=? AND timestamp_sec BETWEEN ? AND ?",
+                    (run_id, cand["start_sec"] - 0.1, cand["end_sec"] + 0.1),
+                )
+                vetoed_tracks.append(
+                    {
+                        "start_sec": round(cand["start_sec"], 2),
+                        "end_sec": round(cand["end_sec"], 2),
+                        "det_class": cand["peak_class"],
+                        "det_count": cand["det_count"],
+                        "max_conf": cand["max_conf"],
+                        "reason": dec.reason,
+                        "vlm_confidence": round(min((v.confidence for v in dec.frame_verdicts), default=0.0), 3),
+                        "vlm_reasons": [v.reason for v in dec.frame_verdicts if v.reason],
+                    }
+                )
     finally:
         if own_reader and reader is not None:
             reader.close()

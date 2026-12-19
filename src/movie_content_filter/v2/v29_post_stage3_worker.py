@@ -189,52 +189,38 @@ def _run_phase2(args: argparse.Namespace) -> int:
 
     with _ReusedAvFrameReader(movie_path) as reader:
         if use_hybrid_4b:
-            # Fast pass (Qwen3-VL-4B --parallel 6, 2.2x faster): Buttocks Verify + VLM Prune
-            _write_worker_progress(
-                qual_dir, 2, "Loading Qwen3-VL-4B (--parallel 6)", 5.0, "Starting fast 4B VLM for Buttocks Verify & Prune"
-            )
-            with LlamaServerVlmVerifier(
-                model_path=mp4,
-                mmproj_path=mmp4,
-                n_gpu_layers=99,
-                offload_mmproj=True,
-                ctx_size=1536,
-                parallel=6,
-            ) as vlm4:
+            # Fast pass (Qwen3-VL-4B --parallel 6): R_CB8x Fast Pre-Screen (handles 200-300 candidates)
+            rcb_all = p1["rcb"].get("candidates", [])
+            rcb_escalated, rcb_4b_dropped = rcb_all, 0
+            if rcb_all:
                 _write_worker_progress(
-                    qual_dir,
-                    2,
-                    "Buttocks VLM Verify (4B)",
-                    15.0,
-                    f"Verifying {len(p1['bscan'].get('buttocks_hits', []))} buttocks candidates",
+                    qual_dir, 2, "Loading Qwen3-VL-4B (--parallel 6)", 5.0, "Starting fast 4B VLM for R_CB8x Pre-Screen"
                 )
-                bver = post_stage3_verify_and_blur_buttocks(
-                    movie_path=movie_path,
-                    cache_db=db,
-                    run_id=rid,
-                    buttocks_hits=p1["bscan"].get("buttocks_hits", []),
-                    vlm=vlm4,
-                    reader=reader,
-                    out_json=qual_dir / "buttocks-vlm-verified.json",
-                )
-                rcb_all = p1["rcb"].get("candidates", [])
-                _write_worker_progress(
-                    qual_dir,
-                    2,
-                    "R_CB8x Fast Pre-Screen (4B)",
-                    35.0,
-                    f"Pre-screening {len(rcb_all)} genitalia candidates with Qwen3-VL-4B",
-                )
-                rcb_escalated, rcb_4b_dropped = post_stage3_prescreen_genitalia_candidates_4b(
-                    candidates=rcb_all,
-                    vlm4=vlm4,
-                    reader=reader,
-                    reject_min_conf=0.90,
-                )
+                with LlamaServerVlmVerifier(
+                    model_path=mp4,
+                    mmproj_path=mmp4,
+                    n_gpu_layers=99,
+                    offload_mmproj=True,
+                    ctx_size=1536,
+                    parallel=6,
+                ) as vlm4:
+                    _write_worker_progress(
+                        qual_dir,
+                        2,
+                        "R_CB8x Fast Pre-Screen (4B)",
+                        20.0,
+                        f"Pre-screening {len(rcb_all)} genitalia candidates with Qwen3-VL-4B",
+                    )
+                    rcb_escalated, rcb_4b_dropped = post_stage3_prescreen_genitalia_candidates_4b(
+                        candidates=rcb_all,
+                        vlm4=vlm4,
+                        reader=reader,
+                        reject_min_conf=0.90,
+                    )
 
-            # Precision pass (Qwen3-VL-8B --parallel 5, ctx=1280): Buttocks Grounding + R_CB8x + VLM Prune + Zoom8B
+            # Precision pass (Qwen3-VL-8B --parallel 5, ctx=1280): Buttocks Verify + Grounding + R_CB8x + VLM Prune + Zoom8B
             _write_worker_progress(
-                qual_dir, 2, "Loading Qwen3-VL-8B (--parallel 5)", 45.0, f"4B dropped {rcb_4b_dropped}/{len(rcb_all)} R_CB8x FPs; starting 8B VLM"
+                qual_dir, 2, "Loading Qwen3-VL-8B (--parallel 5)", 38.0, f"4B dropped {rcb_4b_dropped}/{len(rcb_all)} R_CB8x FPs; starting 8B VLM"
             )
             with LlamaServerVlmVerifier(
                 model_path=mp8,
@@ -244,6 +230,22 @@ def _run_phase2(args: argparse.Namespace) -> int:
                 ctx_size=1280,
                 parallel=5,
             ) as vlm8:
+                _write_worker_progress(
+                    qual_dir,
+                    2,
+                    "Buttocks VLM Verify (8B)",
+                    44.0,
+                    f"Verifying {len(p1['bscan'].get('buttocks_hits', []))} buttocks candidates with Qwen3-VL-8B",
+                )
+                bver = post_stage3_verify_and_blur_buttocks(
+                    movie_path=movie_path,
+                    cache_db=db,
+                    run_id=rid,
+                    buttocks_hits=p1["bscan"].get("buttocks_hits", []),
+                    vlm=vlm8,
+                    reader=reader,
+                    out_json=qual_dir / "buttocks-vlm-verified.json",
+                )
                 confirmed_buttocks_ts = bver.get("confirmed_ts", [])
                 _write_worker_progress(
                     qual_dir,
