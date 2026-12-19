@@ -2157,50 +2157,13 @@ def post_stage3_targeted_vlm_recovery(
             return True
         return False
 
-    # Prefetch on main thread (PyAV reader is single-threaded) and skip static duplicate frames (diff < 2.0)
-    # Full-frame dark-enhanced catches left/bottom-edge breasts (e.g. 00:36:41, 00:36:51, 00:37:24);
-    # dark center-torso zoom (luma < 55, unmasked frames only) additionally catches barred breasts (e.g. 00:03:47).
-    work_items: list[tuple[float, np.ndarray, int, int]] = []
-    skipped_static = 0
-    prev_thumb: np.ndarray | None = None
-    prev_ts: float = -999.0
-    static_follow_map: dict[float, list[float]] = {}
-    last_eval_ts: float | None = None
-    for idx_t, ts in enumerate(sorted(active_ts_set)):
-        # Skip already-masked frames so Zoom8B focuses strictly on recovering unmasked occlusions/edge frames!
-        if _has_mask_near(ts, tol=0.35):
-            continue
-        fr = reader.grab(ts)
-        if fr is None:
-            continue
-        raw_luma = float(np.mean(fr[::8, ::8]))
-        # Keep full 1.0s stride on dark scenes (luma < 60), subsample bright scenes to 2.0s stride (2x faster Zoom8B!)
-        if raw_luma >= 60.0 and (idx_t % 2 == 1):
-            continue
-        enh = enhance_dark_bgr(fr)
-        fh, fw = enh.shape[:2]
-        thumb = cv2.resize(cv2.cvtColor(enh, cv2.COLOR_BGR2GRAY), (64, 36), interpolation=cv2.INTER_AREA).astype(np.float32)
-        if prev_thumb is not None and (ts - prev_ts) <= 2.0 and float(np.mean(np.abs(thumb - prev_thumb))) < 2.0:
-            skipped_static += 1
-            if last_eval_ts is not None:
-                static_follow_map.setdefault(last_eval_ts, []).append(ts)
-            continue
-        prev_thumb = thumb
-        prev_ts = ts
-        last_eval_ts = ts
-        # Full-frame dark-enhanced scan (zero blind spots on left/right/bottom edges!)
-        work_items.append((ts, enh, 0, 0))
-        if raw_luma < 55.0:
-            # Dark occluded unmasked scenes (e.g. iron bars at 00:03:47) also get zoomed center-torso crop
-            cy1, cy2 = int(fh * 0.42), int(fh * 0.94)
-            cx1, cx2 = int(fw * 0.32), int(fw * 0.80)
-            work_items.append((ts, enh[cy1:cy2, cx1:cx2], cx1, cy1))
+    # Overlap PyAV frame grab with concurrent llama-server VLM inference (eliminates serial prefetch + CLAHE stall!)
+    # Full-frame dark-enhanced catches left/bottom-edge breasts (00:36:41, 00:36:51, 00:37:24);
+    # dark center-torso zoom (luma < 55, unmasked frames only) catches barred breasts (00:03:47).
+    n_workers = max(1, min(getattr(vlm, "parallel", 1), 6))
 
-    active_scanned = len(work_items)
-    n_workers = max(1, min(getattr(vlm, "parallel", 1), 4))
-
-    def _run_zoom_item(item: tuple[float, np.ndarray, int, int]) -> tuple[float, list[dict[str, Any]], str]:
-        ts_val, crop_img, ox, oy = item
+    def _run_zoom_item(ts_val: float, raw_img: np.ndarray, do_enhance: bool, ox: int, oy: int) -> tuple[float, list[dict[str, Any]], str]:
+        crop_img = enhance_dark_bgr(raw_img) if do_enhance else raw_img
         res = vlm.ground_frame(crop_img, max_dim=768)
         boxes = res.get("boxes") or []
         mapped: list[dict[str, Any]] = []
@@ -2220,12 +2183,49 @@ def post_stage3_targeted_vlm_recovery(
             )
         return ts_val, mapped, str(res.get("description", ""))
 
-    if n_workers > 1 and len(work_items) > 1:
+    skipped_static = 0
+    prev_thumb: np.ndarray | None = None
+    prev_ts: float = -999.0
+    static_follow_map: dict[float, list[float]] = {}
+    last_eval_ts: float | None = None
+    active_scanned = 0
+    zoom_results: list[tuple[float, list[dict[str, Any]], str]] = []
+
+    if n_workers > 1:
         vlm._ensure_started()
-        with ThreadPoolExecutor(max_workers=n_workers) as pool:
-            zoom_results = list(pool.map(_run_zoom_item, work_items))
-    else:
-        zoom_results = [_run_zoom_item(it) for it in work_items]
+    with ThreadPoolExecutor(max_workers=n_workers) as pool:
+        futs = []
+        for idx_t, ts in enumerate(sorted(active_ts_set)):
+            # Skip already-masked frames so Zoom8B focuses strictly on recovering unmasked occlusions/edge frames!
+            if _has_mask_near(ts, tol=0.35):
+                continue
+            fr = reader.grab(ts)
+            if fr is None:
+                continue
+            raw_luma = float(np.mean(fr[::8, ::8]))
+            # Keep full 1.0s stride on dark scenes (luma < 60), subsample bright scenes to 2.0s stride (2x faster Zoom8B!)
+            if raw_luma >= 60.0 and (idx_t % 2 == 1):
+                continue
+            fh, fw = fr.shape[:2]
+            thumb = cv2.resize(cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY), (64, 36), interpolation=cv2.INTER_AREA).astype(np.float32)
+            if prev_thumb is not None and (ts - prev_ts) <= 2.0 and float(np.mean(np.abs(thumb - prev_thumb))) < 2.0:
+                skipped_static += 1
+                if last_eval_ts is not None:
+                    static_follow_map.setdefault(last_eval_ts, []).append(ts)
+                continue
+            prev_thumb = thumb
+            prev_ts = ts
+            last_eval_ts = ts
+            do_enh = raw_luma < 85.0
+            active_scanned += 1
+            futs.append(pool.submit(_run_zoom_item, ts, fr, do_enh, 0, 0))
+            if raw_luma < 55.0:
+                # Dark occluded unmasked scenes (e.g. iron bars at 00:03:47) also get zoomed center-torso crop
+                cy1, cy2 = int(fh * 0.42), int(fh * 0.94)
+                cx1, cx2 = int(fw * 0.32), int(fw * 0.80)
+                active_scanned += 1
+                futs.append(pool.submit(_run_zoom_item, ts, fr[cy1:cy2, cx1:cx2], True, cx1, cy1))
+        zoom_results = [f.result() for f in futs]
 
     for ts, mapped_boxes, desc in zoom_results:
         if mapped_boxes:

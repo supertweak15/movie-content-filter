@@ -1245,11 +1245,30 @@ def _analyze_chunk_c4_fp_filtered(
     stage_t["sam_keyframes"] = sam_s
     tracks = build_spatial_tracks(keyframes)
 
+    normal_dist = round(1.5 * fps)
+    # 3.0s per side (matching SafeVision 1.0 --nipple-max-flow-seconds 3) bridges up to 6.0s continuous-shot
+    # occlusions (headboard bars, hands, side-profile turns in Basic Instinct 00:03:20-00:03:46) while our
+    # hard-cut detector still stops propagation cleanly at every scene cut!
+    nipple_dist = round(3.0 * fps)
+
+    # Bit-exact sliced NVOF: only compute optical flow & cut detection over the active frame span
+    # [min_kf - max_dist - 2 .. max_kf + max_dist + 3] that propagation can actually reach!
+    if tracks:
+        min_kf = min(k.local_index for tr in tracks for k in tr)
+        max_kf = max(k.local_index for tr in tracks for k in tr)
+        max_pad = max(nipple_dist if tr[0].class_name == "NIPPLE_EXPOSED" else normal_dist for tr in tracks)
+        flow_start = max(0, min_kf - max_pad - 2)
+        flow_end = min(n, max_kf + max_pad + 3)
+    else:
+        flow_start, flow_end = 0, n
+    flow_frames = frames[flow_start:flow_end]
+    flow_n = len(flow_frames)
+
     # Overlap CPU lighting-invariant cut detector with GPU Hardware NVOF (100% bit-exact!)
     def _compute_corr_cuts() -> list[bool]:
-        out_cuts = [False] * max(0, n - 1)
+        out_cuts = [False] * max(0, flow_n - 1)
         prev_small: np.ndarray | None = None
-        for fi, fr in enumerate(frames):
+        for fi, fr in enumerate(flow_frames):
             small = cv2.resize(cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY), (64, 36), interpolation=cv2.INTER_AREA).astype(np.float32)
             if prev_small is not None and (fi - 1) < len(out_cuts):
                 mad = float(np.mean(np.abs(small - prev_small)))
@@ -1264,7 +1283,7 @@ def _analyze_chunk_c4_fp_filtered(
 
     with ThreadPoolExecutor(max_workers=1) as cut_pool:
         corr_cuts_fut = cut_pool.submit(_compute_corr_cuts)
-        forward, backward, cuts, flow_s = nvof.compute_sequence(frames)
+        forward, backward, cuts, flow_s = nvof.compute_sequence(flow_frames)
         corr_cuts = corr_cuts_fut.result()
     stage_t["optical_flow"] = flow_s
     flow_w, flow_h = nvof.out_w, nvof.out_h
@@ -1272,11 +1291,6 @@ def _analyze_chunk_c4_fp_filtered(
     cuts = [bool(c1 or c2) for c1, c2 in zip(cuts, corr_cuts)] if len(corr_cuts) == len(cuts) else list(cuts)
 
     t_prop = time.perf_counter()
-    normal_dist = round(1.5 * fps)
-    # 3.0s per side (matching SafeVision 1.0 --nipple-max-flow-seconds 3) bridges up to 6.0s continuous-shot
-    # occlusions (headboard bars, hands, side-profile turns in Basic Instinct 00:03:20-00:03:46) while our
-    # hard-cut detector still stops propagation cleanly at every scene cut!
-    nipple_dist = round(3.0 * fps)
     propagated_tracks: list[tuple[int, list[Keyframe], list[np.ndarray | None]]] = []
     track_records: list[NudityTrackRecord] = []
     detection_records: list[NudityDetectionRecord] = []
@@ -1288,7 +1302,7 @@ def _analyze_chunk_c4_fp_filtered(
     for track in tracks:
         local_track = [
             Keyframe(
-                k.local_index,
+                k.local_index - flow_start,
                 k.confidence,
                 k.box,
                 cv2.resize(k.mask.astype(np.uint8), (flow_w, flow_h), interpolation=cv2.INTER_NEAREST) > 0,
@@ -1305,9 +1319,9 @@ def _analyze_chunk_c4_fp_filtered(
 
     def _run_track_prop(job: tuple[int, list[Keyframe], list[Keyframe], int]) -> list[np.ndarray | None]:
         _, _, local_tr, dist = job
-        return propagate_track_masks(
+        sub_masks = propagate_track_masks(
             local_tr,
-            n,
+            flow_n,
             forward,
             backward,
             cuts,
@@ -1318,6 +1332,11 @@ def _analyze_chunk_c4_fp_filtered(
             forward_maps=fwd_maps,
             backward_maps=bwd_maps,
         )
+        if flow_start == 0 and flow_end == n:
+            return sub_masks
+        full_masks: list[np.ndarray | None] = [None] * n
+        full_masks[flow_start:flow_end] = sub_masks
+        return full_masks
 
     if len(track_jobs) > 1:
         with ThreadPoolExecutor(max_workers=min(4, len(track_jobs))) as prop_pool:

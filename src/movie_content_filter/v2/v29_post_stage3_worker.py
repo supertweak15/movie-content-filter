@@ -244,17 +244,17 @@ def _run_phase2(args: argparse.Namespace) -> int:
                     reject_min_conf=0.90,
                 )
 
-            # Precision pass (Qwen3-VL-8B --parallel 4): Buttocks Grounding + R_CB8x Genitalia + Zoom8B
+            # Precision pass (Qwen3-VL-8B --parallel 5, ctx=1280): Buttocks Grounding + R_CB8x Genitalia + Zoom8B
             _write_worker_progress(
-                qual_dir, 2, "Loading Qwen3-VL-8B (--parallel 4)", 50.0, f"4B dropped {rcb_4b_dropped}/{len(rcb_all)} R_CB8x FPs; starting 8B VLM"
+                qual_dir, 2, "Loading Qwen3-VL-8B (--parallel 5)", 50.0, f"4B dropped {rcb_4b_dropped}/{len(rcb_all)} R_CB8x FPs; starting 8B VLM"
             )
             with LlamaServerVlmVerifier(
                 model_path=mp8,
                 mmproj_path=mmp8,
                 n_gpu_layers=99,
                 offload_mmproj=True,
-                ctx_size=1536,
-                parallel=4,
+                ctx_size=1280,
+                parallel=5,
             ) as vlm8:
                 confirmed_buttocks_ts = bver.get("confirmed_ts", [])
                 _write_worker_progress(
