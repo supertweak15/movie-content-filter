@@ -2855,31 +2855,28 @@ def post_stage3_vlm_prune(
         else:
             segments[-1].append(row)
 
-    # Identify strong confirmed nudity intervals (guard ±10s from CLOTHED_NONNUDE over-pruning)
+    # Identify strong VLM-verified nudity intervals (guard ±10s from CLOTHED_NONNUDE over-pruning).
+    # Never include unverified Stage 3 tracks here so fast-passed FPs cannot shield their neighbors!
     strong_intervals: list[tuple[float, float]] = []
     for seg in segments:
         detectors = {str(r[10]) for r in seg}
-        max_c = max(float(r[4]) for r in seg)
-        if (
-            any(
-                d in detectors
-                for d in (
-                    "qwen3_vl_ground",
-                    "qwen3_vl_8b_ground",
-                    "qwen3_vl_buttocks_ground",
-                    "qwen3_vl_targeted_recovery",
-                    "trt640m_buttocks_vlm_verified",
-                    "adetailer_cb8x_vlm_verified",
-                )
+        if any(
+            d in detectors
+            for d in (
+                "qwen3_vl_ground",
+                "qwen3_vl_8b_ground",
+                "qwen3_vl_buttocks_ground",
+                "qwen3_vl_targeted_recovery",
+                "trt640m_buttocks_vlm_verified",
+                "adetailer_cb8x_vlm_verified",
             )
-            or (max_c >= max_fastpass_conf and len(seg) > max_fastpass_dets)
         ):
             strong_intervals.append((float(seg[0][2]), float(seg[-1][2])))
 
     def _near_strong_nudity(s0: float, s1: float, guard_sec: float = 10.0) -> bool:
         return any(s0 <= i1 + guard_sec and s1 >= i0 - guard_sec for i0, i1 in strong_intervals)
 
-    # Identify ambiguous segments to send to GPU VLM
+    # Identify all non-VLM Stage 3 segments to verify with GPU VLM (no blind fast-pass bypass!)
     candidates: list[dict[str, Any]] = []
     for seg in segments:
         detectors = {str(r[10]) for r in seg}
@@ -2899,9 +2896,9 @@ def post_stage3_vlm_prune(
         max_c = max(float(r[4]) for r in seg)
         classes = {str(r[3]) for r in seg}
         is_gen = any(c != "NIPPLE_EXPOSED" for c in classes)
-        # Fast-pass very strong multi-frame breast tracks (>=0.72 conf AND >12 dets)
-        if not is_gen and max_c >= max_fastpass_conf and len(seg) > max_fastpass_dets:
-            continue
+        # Strong multi-frame Stage 3 tracks (>=0.72 conf AND >12 dets) are still VLM-checked,
+        # but require stricter unanimous high-confidence VLM veto (>=0.92) to protect real nudity!
+        is_strong_stage3 = (not is_gen) and max_c >= max_fastpass_conf and len(seg) > max_fastpass_dets
         peak = max(seg, key=lambda r: float(r[4]))
         farthest = max(seg, key=lambda r: abs(float(r[2]) - float(peak[2])))
         picks = [peak] if peak[0] == farthest[0] else [peak, farthest]
@@ -2915,6 +2912,7 @@ def post_stage3_vlm_prune(
                 "track_ids": sorted({int(r[9]) for r in seg if r[9] is not None}),
                 "picks": picks,
                 "near_strong": _near_strong_nudity(float(seg[0][2]), float(seg[-1][2])),
+                "is_strong_stage3": is_strong_stage3,
             }
         )
 
@@ -2943,7 +2941,7 @@ def post_stage3_vlm_prune(
         if not vlm.is_available():
             con.close()
             return {"checked": 0, "vetoed": 0, "elapsed_sec": 0.0, "tracks": [], "error": "vlm_unavailable"}
-        n_workers = max(1, min(getattr(vlm, "parallel", 1), 4))
+        n_workers = max(1, min(getattr(vlm, "parallel", 1), 6))
         if n_workers > 1 and len(candidates) > 1:
             vlm._ensure_started()
 
@@ -2951,7 +2949,8 @@ def post_stage3_vlm_prune(
             item: tuple[dict[str, Any], list[tuple[np.ndarray, list[float], float]]]
         ) -> tuple[dict[str, Any], VlmTrackDecision]:
             c_obj, smps = item
-            return c_obj, vlm.verify_track(smps, det_class=c_obj["peak_class"], min_veto_confidence=min_veto_confidence)
+            req_conf = max(min_veto_confidence, 0.92) if c_obj.get("is_strong_stage3") else min_veto_confidence
+            return c_obj, vlm.verify_track(smps, det_class=c_obj["peak_class"], min_veto_confidence=req_conf)
 
         for p_start in range(0, len(candidates), 16):
             p_items: list[tuple[dict[str, Any], list[tuple[np.ndarray, list[float], float]]]] = []
