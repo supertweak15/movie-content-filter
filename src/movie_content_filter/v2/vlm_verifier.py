@@ -2016,7 +2016,9 @@ def post_stage3_verify_and_blur_buttocks(
             admitted = bool(
                 (not is_child)
                 and (not is_clothed_contradiction)
-                and v.strictly_exposed
+                and v.exposed_female_buttocks
+                and (not v.is_uncertain)
+                and (not v.error)
                 and v.confidence >= min_admit_confidence
             )
             rec = {
@@ -3106,13 +3108,13 @@ def post_stage3_vlm_prune(
                     "DELETE FROM frame_masks WHERE run_id=? AND timestamp_sec BETWEEN ? AND ?",
                     (run_id, t0_pad, t1_pad),
                 )
-                # Also remove orphan SAM/NVOF propagation tails belonging exclusively to vetoed track_ids
+                # Also remove ALL orphan SAM/NVOF propagation tails belonging exclusively to vetoed track_ids
+                # (uncapped across the run so >6s tails like 12 Years a Slave 00:30:18 never survive)
                 vtids = {str(t) for t in (cand.get("track_ids") or [])}
                 if vtids:
                     tail_rows = con.execute(
-                        "SELECT frame_index, track_ids_csv FROM frame_masks "
-                        "WHERE run_id=? AND timestamp_sec BETWEEN ? AND ?",
-                        (run_id, cand["start_sec"] - 6.0, cand["end_sec"] + 6.0),
+                        "SELECT frame_index, track_ids_csv FROM frame_masks WHERE run_id=?",
+                        (run_id,),
                     ).fetchall()
                     for fi_tail, tids_csv in tail_rows:
                         row_tids = {x.strip() for x in str(tids_csv or "").split(",") if x.strip()}
