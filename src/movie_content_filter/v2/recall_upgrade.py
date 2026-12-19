@@ -177,6 +177,9 @@ def run_tiled_pass(
             if prev_t_fi >= 0:
                 tiled_static_follow.setdefault(prev_t_fi, []).append(fi)
             continue
+        # Skip redundant 6-tile pass when full-frame EraX already has a confident hit (>=0.45) on this frame
+        if any(d.spatial_candidate and float(d.confidence) >= 0.45 for d in enhanced_per_frame.get(fi, ())):
+            continue
         th = cv2.resize(cv2.cvtColor(frames[fi], cv2.COLOR_BGR2GRAY), (64, 36), interpolation=cv2.INTER_AREA).astype(np.float32)
         if prev_t_thumb is not None and (fi - prev_t_fi) <= (stride * 2) and float(np.mean(np.abs(th - prev_t_thumb))) < 1.8:
             tiled_static_follow.setdefault(prev_t_fi, []).append(fi)

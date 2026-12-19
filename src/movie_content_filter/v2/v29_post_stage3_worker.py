@@ -165,6 +165,7 @@ def _run_phase2(args: argparse.Namespace) -> int:
         _ReusedAvFrameReader,
         _resolve_post_stage3_vlm_paths,
         post_stage3_buttocks_triggered_vlm_ground,
+        post_stage3_prescreen_genitalia_candidates_4b,
         post_stage3_targeted_vlm_recovery,
         post_stage3_verify_and_blur_buttocks,
         post_stage3_verify_genitalia_candidates,
@@ -228,10 +229,24 @@ def _run_phase2(args: argparse.Namespace) -> int:
                     vlm=vlm4,
                     reader=reader,
                 )
+                rcb_all = p1["rcb"].get("candidates", [])
+                _write_worker_progress(
+                    qual_dir,
+                    2,
+                    "R_CB8x Fast Pre-Screen (4B)",
+                    45.0,
+                    f"Pre-screening {len(rcb_all)} genitalia candidates with Qwen3-VL-4B",
+                )
+                rcb_escalated, rcb_4b_dropped = post_stage3_prescreen_genitalia_candidates_4b(
+                    candidates=rcb_all,
+                    vlm4=vlm4,
+                    reader=reader,
+                    reject_min_conf=0.90,
+                )
 
             # Precision pass (Qwen3-VL-8B --parallel 4): Buttocks Grounding + R_CB8x Genitalia + Zoom8B
             _write_worker_progress(
-                qual_dir, 2, "Loading Qwen3-VL-8B (--parallel 4)", 50.0, "Starting 8B VLM for Grounding, R_CB8x & Zoom8B"
+                qual_dir, 2, "Loading Qwen3-VL-8B (--parallel 4)", 50.0, f"4B dropped {rcb_4b_dropped}/{len(rcb_all)} R_CB8x FPs; starting 8B VLM"
             )
             with LlamaServerVlmVerifier(
                 model_path=mp8,
@@ -263,13 +278,13 @@ def _run_phase2(args: argparse.Namespace) -> int:
                     2,
                     "R_CB8x Genitalia VLM Verify (8B)",
                     65.0,
-                    f"Verifying {len(p1['rcb'].get('candidates', []))} genitalia candidates",
+                    f"Verifying {len(rcb_escalated)} escalated genitalia candidates (of {len(rcb_all)})",
                 )
                 gver = post_stage3_verify_genitalia_candidates(
                     movie_path=movie_path,
                     cache_db=db,
                     run_id=rid,
-                    candidates=p1["rcb"].get("candidates", []),
+                    candidates=rcb_escalated,
                     vlm=vlm8,
                     reader=reader,
                     out_json=qual_dir / "rcb8x-vlm-verified.json",

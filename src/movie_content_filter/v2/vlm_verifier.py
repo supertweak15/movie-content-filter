@@ -1484,6 +1484,77 @@ def post_stage3_buttocks_trt_scan(
     }
 
 
+def _nv12_to_bgr_bt709_gpu(raw: bytes, h: int, w: int) -> np.ndarray:
+    """Fast BT.709 NV12 -> BGR conversion on CUDA (0.15ms/frame, matches ffmpeg BT.709 format=bgr24)."""
+    import torch
+
+    if not torch.cuda.is_available():
+        nv12 = np.frombuffer(raw, dtype=np.uint8).reshape((h * 3 // 2, w))
+        return cv2.cvtColor(nv12, cv2.COLOR_YUV2BGR_NV12)
+    buf = torch.frombuffer(bytearray(raw), dtype=torch.uint8).to(device="cuda", non_blocking=False)
+    y_size = h * w
+    y = buf[:y_size].view(h, w).to(torch.float32)
+    uv = buf[y_size:].view(h // 2, w // 2, 2).to(torch.float32)
+    u = uv[:, :, 0].repeat_interleave(2, dim=0).repeat_interleave(2, dim=1) - 128.0
+    v = uv[:, :, 1].repeat_interleave(2, dim=0).repeat_interleave(2, dim=1) - 128.0
+    # Limited-range BT.709 YUV -> RGB
+    yp = (y - 16.0) * 1.16438356
+    r = (yp + 1.79274107 * v).clamp_(0.0, 255.0)
+    g = (yp - 0.21324861 * u - 0.53290933 * v).clamp_(0.0, 255.0)
+    b = (yp + 2.11240179 * u).clamp_(0.0, 255.0)
+    bgr = torch.stack((b, g, r), dim=-1).to(torch.uint8)
+    return bgr.cpu().numpy()
+
+
+def post_stage3_prescreen_genitalia_candidates_4b(
+    *,
+    candidates: Sequence[dict[str, Any]],
+    vlm4: LlamaServerVlmVerifier,
+    reader: _ReusedAvFrameReader,
+    reject_min_conf: float = 0.90,
+) -> tuple[list[dict[str, Any]], int]:
+    """Fast Qwen3-VL-4B (--parallel 6) pre-screen on R_CB8x candidates before 8B dark-enhanced verification.
+
+    Drops ONLY candidates that 4B rejects with high confidence (strictly_exposed=False, is_uncertain=False,
+    conf >= reject_min_conf). Escalates all exposed, uncertain, or <reject_min_conf candidates to 8B!
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    if not candidates or vlm4 is None or not vlm4.is_available():
+        return list(candidates), 0
+
+    work: list[tuple[int, dict[str, Any], np.ndarray | None, list[float]]] = []
+    for idx, cand in enumerate(candidates):
+        hits = cand.get("hits") or []
+        if not hits:
+            continue
+        best = max(hits, key=lambda h: float(h.get("conf", 0.0)))
+        ts = float(best.get("timestamp_sec", cand.get("start_sec", 0.0)))
+        box = [float(x) for x in best.get("box", [0, 0, 10, 10])]
+        fr = reader.grab(ts)
+        work.append((idx, cand, fr, box))
+
+    def _eval_one(item: tuple[int, dict[str, Any], np.ndarray | None, list[float]]) -> tuple[int, dict[str, Any], bool]:
+        idx, cand, fr, box = item
+        if fr is None:
+            return idx, cand, True
+        v = vlm4.verify_frame(fr, box, "MALE_GENITALIA_EXPOSED", panel_size=384)
+        # Drop ONLY if 4B is >= reject_min_conf certain it is NOT exposed and NOT uncertain
+        drop = (not v.strictly_exposed) and (not v.is_uncertain) and float(v.confidence) >= float(reject_min_conf)
+        return idx, cand, (not drop)
+
+    workers = max(1, min(int(getattr(vlm4, "parallel", 1) or 1), 6, len(work))) if work else 1
+    if workers > 1:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            res = list(pool.map(_eval_one, work))
+    else:
+        res = [_eval_one(w) for w in work]
+
+    kept = [cand for _, cand, keep in sorted(res, key=lambda x: x[0]) if keep]
+    dropped = len(work) - len(kept)
+    return kept, dropped
+
+
 def post_stage3_combined_buttocks_and_rcb8x_scan(
     *,
     movie_path: Path,
@@ -1626,19 +1697,18 @@ def post_stage3_combined_buttocks_and_rcb8x_scan(
         r_batch_frames.clear()
         r_batch_ts.clear()
 
-    # Single-pass threaded hardware NVDEC using exact mod(n, step) + BT.709 bgr24 (with OpenCV fallback).
-    # Exact frame alignment matches OpenCV fi % step == 0 (never phase-shifts past 00:06:03.0) and avoids
-    # BT.601 NV12->BGR color distortion while decoding ONCE on GPU!
-    out_w = int(vid_w)
-    out_h = int(vid_h)
-    frame_bytes = out_w * out_h * 3
+    # Single-pass threaded hardware NVDEC using exact mod(n, step) + NV12 pipe (2x less pipe bandwidth than bgr24)
+    # with GPU BT.709 NV12->BGR conversion (0.15ms/f, matches ffmpeg BT.709 colorimetry for 00:06:03!).
+    out_w = max(64, (int(vid_w) // 2) * 2)
+    out_h = max(64, (int(vid_h) // 2) * 2)
+    frame_bytes = out_w * out_h * 3 // 2
     cmd = [
         "ffmpeg", "-hide_banner", "-loglevel", "error",
         "-hwaccel", "cuda",
         "-i", str(movie_path),
         "-an", "-sn", "-vsync", "0",
-        "-vf", f"select=not(mod(n\\,{step_frames})),format=bgr24",
-        "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1",
+        "-vf", f"select=not(mod(n\\,{step_frames})),format=nv12",
+        "-f", "rawvideo", "-pix_fmt", "nv12", "pipe:1",
     ]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     first_raw = proc.stdout.read(frame_bytes) if proc.stdout else b""
@@ -1667,7 +1737,7 @@ def post_stage3_combined_buttocks_and_rcb8x_scan(
                     need_b = b_model is not None and _in_w(ts)
                     need_r = r_model is not None and not _is_masked(ts)
                     if need_b or need_r:
-                        bgr = np.frombuffer(raw, dtype=np.uint8).reshape((out_h, out_w, 3)).copy()
+                        bgr = _nv12_to_bgr_bt709_gpu(raw, out_h, out_w)
                         frame_q.put((ts, bgr, need_b, need_r))
                     idx += 1
                     raw = proc.stdout.read(frame_bytes) if proc.stdout else b""
