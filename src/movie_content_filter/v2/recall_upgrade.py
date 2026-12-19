@@ -177,11 +177,19 @@ def run_tiled_pass(
             if prev_t_fi >= 0:
                 tiled_static_follow.setdefault(prev_t_fi, []).append(fi)
             continue
-        # Skip redundant 6-tile pass when full-frame EraX already has a confident hit (>=0.45) on this frame
-        if any(d.spatial_candidate and float(d.confidence) >= 0.45 for d in enhanced_per_frame.get(fi, ())):
-            continue
         th = cv2.resize(cv2.cvtColor(frames[fi], cv2.COLOR_BGR2GRAY), (64, 36), interpolation=cv2.INTER_AREA).astype(np.float32)
-        if prev_t_thumb is not None and (fi - prev_t_fi) <= (stride * 2) and float(np.mean(np.abs(th - prev_t_thumb))) < 1.8:
+        frame_motion = float(np.mean(np.abs(th - prev_t_thumb))) if prev_t_thumb is not None else 99.0
+        # Skip redundant 6-tile pass when >=2 strong hits (>=0.55) with low/moderate motion (<12.0)
+        # OR a very confident hit (>=0.72) on a slow/static frame (<4.5), keeping fast-motion multi-subject
+        # frames (e.g. Devil's Advocate 00:58:01) covered without blowing up dark-movie Stage 3 time.
+        ff_dets = [d for d in enhanced_per_frame.get(fi, ()) if d.spatial_candidate]
+        strong_ff_hits = sum(1 for d in ff_dets if float(d.confidence) >= 0.55)
+        max_ff_conf = max((float(d.confidence) for d in ff_dets), default=0.0)
+        if (strong_ff_hits >= 2 and frame_motion < 12.0) or (max_ff_conf >= 0.72 and frame_motion < 4.5):
+            prev_t_thumb = th
+            prev_t_fi = fi
+            continue
+        if prev_t_thumb is not None and (fi - prev_t_fi) <= (stride * 2) and frame_motion < 1.8:
             tiled_static_follow.setdefault(prev_t_fi, []).append(fi)
         else:
             prev_t_thumb = th
@@ -264,20 +272,24 @@ def run_tiled_pass(
                     raw_crops.append(crop)
                     raw_meta.append((fi, x1, y1, cw, ch, "tiled_raw"))
                 if dark_raw_lumas[fi] < float(dark_raw_zoom_luma_max):
-                    # Skip redundant 12-tile zoom pass if full-frame EraX already has a strong hit on this frame
-                    # or if this frame is a near-identical static duplicate of the previous zoomed frame (carrying forward hits)
-                    existing_strong = any(
-                        d.spatial_candidate and float(d.confidence) >= 0.45
-                        for d in enhanced_per_frame.get(fi, ())
-                    )
-                    if not existing_strong:
-                        z_thumb = cv2.resize(
-                            cv2.cvtColor(fr_raw, cv2.COLOR_BGR2GRAY), (64, 36), interpolation=cv2.INTER_AREA
-                        ).astype(np.float32)
+                    # Skip redundant 12-tile zoom pass when >=2 strong hits (>=0.55, motion <12.0) OR
+                    # a strong hit (>=0.55) on a slow/static frame (<5.0), preserving fast-motion recall (00:58:01).
+                    z_thumb = cv2.resize(
+                        cv2.cvtColor(fr_raw, cv2.COLOR_BGR2GRAY), (64, 36), interpolation=cv2.INTER_AREA
+                    ).astype(np.float32)
+                    z_motion = float(np.mean(np.abs(z_thumb - prev_zoom_thumb))) if prev_zoom_thumb is not None else 99.0
+                    z_ff_dets = [d for d in enhanced_per_frame.get(fi, ()) if d.spatial_candidate]
+                    existing_strong_cnt = sum(1 for d in z_ff_dets if float(d.confidence) >= 0.55)
+                    max_z_conf = max((float(d.confidence) for d in z_ff_dets), default=0.0)
+                    skip_zoom = (existing_strong_cnt >= 2 and z_motion < 12.0) or (max_z_conf >= 0.55 and z_motion < 5.0)
+                    if skip_zoom:
+                        prev_zoom_thumb = z_thumb
+                        prev_zoom_fi = fi
+                    else:
                         is_static_dup = (
                             prev_zoom_thumb is not None
                             and (fi - prev_zoom_fi) <= (raw_stride * 2)
-                            and float(np.mean(np.abs(z_thumb - prev_zoom_thumb))) < 1.8
+                            and z_motion < 1.8
                         )
                         if is_static_dup:
                             zoom_static_follow.setdefault(prev_zoom_fi, []).append(fi)

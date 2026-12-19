@@ -448,7 +448,17 @@ def _render_smart_segment_copy(
             with av.open(str(ts_path)) as ci:
                 st = ci.streams.video[0]
                 tb = float(st.time_base)
-                vals = [float(pkt.pts * tb) for pkt in ci.demux(st) if pkt.pts is not None]
+                vals: list[float] = []
+                seen_kf = False
+                for pkt in ci.demux(st):
+                    if pkt.pts is None:
+                        continue
+                    # Skip orphaned leading B-frames before the first IDR keyframe (ffmpeg drops them on decode!)
+                    if not seen_kf:
+                        if not getattr(pkt, "is_keyframe", False):
+                            continue
+                        seen_kf = True
+                    vals.append(float(pkt.pts * tb))
             vals.sort()
             return vals
 
@@ -673,6 +683,11 @@ def _render_smart_segment_copy(
                     torch.cuda.empty_cache()
             if enc_rc != 0:
                 raise RuntimeError(f"Smart BLUR segment {idx} encode failed (rc={enc_rc}): {err_txt[-400:]}")
+            if seg_f_idx != len(p_pts):
+                raise RuntimeError(
+                    f"Smart BLUR segment {idx} PTS count mismatch: decoded {seg_f_idx} frames vs {len(p_pts)} packet PTS "
+                    f"(prevents silent B-frame mask shift; falling back to full NVENC)"
+                )
             # Remove replaced original BLUR .ts part immediately to save disk space
             p_in.unlink(missing_ok=True)
             prev_seg_end_pts = blur_ts_offset + (max(0, seg_f_idx - 1) / max(fps, 1.0))

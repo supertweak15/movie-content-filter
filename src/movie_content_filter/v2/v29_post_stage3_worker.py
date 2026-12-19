@@ -297,6 +297,11 @@ def _run_phase2(args: argparse.Namespace) -> int:
                     80.0,
                     f"Pruned {prune['vetoed']}/{prune['checked']} tracks; running dark-zoom recovery",
                 )
+                vetoed_spans = [
+                    (float(t["start_sec"]), float(t["end_sec"]))
+                    for t in (prune.get("tracks") or [])
+                    if "start_sec" in t and "end_sec" in t
+                ]
                 trec = post_stage3_targeted_vlm_recovery(
                     movie_path=movie_path,
                     cache_db=db,
@@ -307,6 +312,7 @@ def _run_phase2(args: argparse.Namespace) -> int:
                     active_scene_stride_sec=1.0,
                     genitalia_window_stride_sec=0.0,
                     genitalia_global_stride_sec=0.0,
+                    vetoed_intervals=vetoed_spans,
                     out_json=qual_dir / "vlm-targeted-recovery.json",
                 )
         else:
@@ -385,6 +391,11 @@ def _run_phase2(args: argparse.Namespace) -> int:
                     80.0,
                     f"Pruned {prune['vetoed']}/{prune['checked']} tracks; running dark-zoom recovery",
                 )
+                vetoed_spans = [
+                    (float(t["start_sec"]), float(t["end_sec"]))
+                    for t in (prune.get("tracks") or [])
+                    if "start_sec" in t and "end_sec" in t
+                ]
                 trec = post_stage3_targeted_vlm_recovery(
                     movie_path=movie_path,
                     cache_db=db,
@@ -395,6 +406,7 @@ def _run_phase2(args: argparse.Namespace) -> int:
                     active_scene_stride_sec=1.0,
                     genitalia_window_stride_sec=0.0,
                     genitalia_global_stride_sec=0.0,
+                    vetoed_intervals=vetoed_spans,
                     out_json=qual_dir / "vlm-targeted-recovery.json",
                 )
     mp = mp8

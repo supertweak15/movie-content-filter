@@ -788,7 +788,7 @@ def _stage2_full_movie_discovery_scan(
         merged_spans,
         adaptive_chunk_sec,
         duration_sec,
-        overlap_sec=2.0,
+        overlap_sec=4.0,
         merge_gap_sec=3.0,
     )
 
@@ -1344,9 +1344,20 @@ def _analyze_chunk_c4_fp_filtered(
     else:
         all_prop_masks = [_run_track_prop(job) for job in track_jobs]
 
+    _HEAD_TAIL_HOLD_FRAMES = 2
     for (tid, track, _, _), prop_masks in zip(track_jobs, all_prop_masks):
-        propagated_tracks.append((tid, track, prop_masks))
         blurred_idxs = [i for i, pm in enumerate(prop_masks) if pm is not None and np.any(pm)]
+        if blurred_idxs:
+            # v2.9: 2-frame static head/tail hold prevents 1-2 frame boundary leaks when NVOF stops early on motion blur/cuts
+            first_i, last_i = blurred_idxs[0], blurred_idxs[-1]
+            first_m, last_m = prop_masks[first_i], prop_masks[last_i]
+            for h_off in range(1, _HEAD_TAIL_HOLD_FRAMES + 1):
+                if first_i - h_off >= 0 and prop_masks[first_i - h_off] is None:
+                    prop_masks[first_i - h_off] = first_m
+                if last_i + h_off < n and prop_masks[last_i + h_off] is None:
+                    prop_masks[last_i + h_off] = last_m
+            blurred_idxs = [i for i, pm in enumerate(prop_masks) if pm is not None and np.any(pm)]
+        propagated_tracks.append((tid, track, prop_masks))
         if blurred_idxs:
             s_abs = int(round((frame_pts_ms[blurred_idxs[0]] / 1000.0) * fps))
             e_abs = int(round((frame_pts_ms[blurred_idxs[-1]] / 1000.0) * fps))

@@ -45,10 +45,10 @@ DEFAULT_ADET_GENITALIA_TRT_PATH = PROJECT_ROOT / "models" / "trt" / "CockAndBall
 _GROUNDING_SYSTEM_PROMPT = (
     "You are a film-censoring anatomy detector. First briefly describe what is visible in the image "
     "in one short phrase, then return JSON with exact bounding boxes [x1, y1, x2, y2] in 0-1000 "
-    "normalized coordinates ONLY for clearly visible bare uncovered human female breasts/nipples, "
-    "male genitalia, or female genitalia. Ignore clothed bodies, cleavage in dresses or tops, "
-    "sleeveless tops, wall paintings or posters, faces, mouths, hands, shirts, blazers, jackets, "
-    "suits, and shirtless male chests. "
+    "normalized coordinates ONLY for clearly visible bare uncovered ADULT human female breasts/nipples, "
+    "adult male genitalia, or adult female genitalia. Ignore clothed bodies, cleavage in dresses or tops, "
+    "sleeveless tops, tank tops, bare shoulders, wall paintings or posters, faces, mouths, hands, shirts, "
+    "blazers, jackets, suits, shirtless male chests, and all babies, infants, toddlers, and children. "
     'Each box "label" MUST be exactly one single string from: "breast", "male_genitalia", or '
     '"female_genitalia" (never combine labels with "|"). '
     'Output JSON: {"description": "...", "boxes": [{"label": "breast", "bbox_2d": [x1, y1, x2, y2]}]}'
@@ -81,11 +81,11 @@ _SYSTEM_PROMPT = (
     "The image has two panels side by side: LEFT is the full scene with a RED box; "
     "RIGHT is a zoomed crop of the RED box with a GREEN outline. "
     "Classify ONLY what is actually visible inside the RED/GREEN box into ONE of these exact categories:\n"
-    '- "exposed_female_breast": bare uncovered human female breast or female nipple is visible\n'
-    '- "exposed_genitalia": bare uncovered human genitalia or anus is visible\n'
-    '- "exposed_female_buttocks": completely bare, uncovered human female buttocks with NO underwear, bikini, shorts, or pants\n'
+    '- "exposed_female_breast": bare uncovered ADULT human female breast or female nipple is visible\n'
+    '- "exposed_genitalia": bare uncovered ADULT human genitalia or anus is visible\n'
+    '- "exposed_female_buttocks": completely bare, uncovered ADULT human female buttocks with NO underwear, bikini, shorts, or pants (strictly EXCLUDE babies, infants, toddlers, and children)\n'
     '- "shirtless_male": a shirtless man showing a bare male chest/pectorals (no female nudity)\n'
-    '- "clothed_or_non_nude": clothed person (shirt, bra, bikini, dress, pants, underwear), face, hands, arms, belly, background, or object with no bare nudity\n'
+    '- "clothed_or_non_nude": clothed person (shirt, bra, bikini, dress, pants, underwear), baby/infant/toddler/child, face, hands, arms, belly, background, or object with no bare adult nudity\n'
     '- "uncertain": too dark, blurry, or ambiguous to be sure\n'
     "Respond ONLY with compact JSON: "
     '{"category": "...", "confidence": 0.0_to_1.0, "reason": "short_phrase"}'
@@ -97,6 +97,19 @@ _USER_PROMPT_TEMPLATE = (
 )
 
 _JSON_BLOCK_RE = re.compile(r"\{[^{}]*\}", re.DOTALL)
+_INFANT_CHILD_RE = re.compile(
+    r"\b(?:baby|babies|infant|infants|toddler|toddlers|newborn|child|child's|children|kid|kids|young\s+boy|young\s+girl|diaper)\b",
+    re.IGNORECASE,
+)
+_NON_NUDE_DESC_RE = re.compile(
+    r"\b(?:tank\s+top|dress|dresses|shirt|blouse|bra|bikini|top\s+with|bare\s+shoulders?|upper\s+chest|cleavage|neckline|jacket|suit|sweater|sleeveless|clothed)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_infant_or_child_reason(text: str) -> bool:
+    """Return True when VLM reason/description indicates an infant, toddler, or child."""
+    return bool(_INFANT_CHILD_RE.search(str(text or "")))
 
 
 @dataclass(frozen=True)
@@ -230,13 +243,20 @@ def parse_vlm_json_response(text: str, elapsed_ms: float = 0.0) -> VlmFrameVerdi
             exposed_butt = bool(data.get("exposed_female_buttocks", False))
             shirtless_m = bool(data.get("is_shirtless_male", False))
             clothed = bool(data.get("is_clothed_or_non_nude", False))
+        reason_str = str(data.get("reason", ""))[:120]
+        if _is_infant_or_child_reason(reason_str) and (exposed_fb or exposed_gen or exposed_butt):
+            exposed_fb = False
+            exposed_gen = False
+            exposed_butt = False
+            clothed = True
+            is_uncertain = False
         return VlmFrameVerdict(
             exposed_female_breast=exposed_fb,
             exposed_genitalia=exposed_gen,
             is_shirtless_male=shirtless_m,
             is_clothed_or_non_nude=clothed,
             confidence=max(0.0, min(1.0, float(data.get("confidence", 0.0)))),
-            reason=str(data.get("reason", ""))[:120],
+            reason=reason_str,
             raw_text=raw,
             elapsed_ms=elapsed_ms,
             is_uncertain=is_uncertain,
@@ -487,6 +507,19 @@ class LlamaServerVlmVerifier:
                     frame_verdicts=tuple(verdicts),
                     elapsed_ms=total_ms,
                 )
+
+        # Age-aware child/infant veto: if any sampled frame identifies a baby/infant/toddler/child
+        # with >=0.80 confidence and no frame confirms adult exposed nudity, veto as VLM_INFANT_OR_CHILD_VETO.
+        has_child = any(
+            _is_infant_or_child_reason(v.reason) and float(v.confidence) >= 0.80 for v in verdicts
+        )
+        if has_child and not any(v.strictly_exposed and not _is_infant_or_child_reason(v.reason) for v in verdicts):
+            return VlmTrackDecision(
+                vetoed=True,
+                reason="VLM_INFANT_OR_CHILD_VETO",
+                frame_verdicts=tuple(verdicts),
+                elapsed_ms=total_ms,
+            )
 
         veto_votes = sum(1 for v in verdicts if v.supports_veto(min_veto_confidence))
         if veto_votes == len(verdicts) and veto_votes > 0:
@@ -1962,16 +1995,17 @@ def post_stage3_verify_and_blur_buttocks(
             b_results = [_eval_buttocks_ev(it) for it in b_items]
 
         for ev_hits, peak, v in b_results:
-            admitted = bool(v.strictly_exposed and v.confidence >= min_admit_confidence)
+            is_child = _is_infant_or_child_reason(v.reason)
+            admitted = bool((not is_child) and v.strictly_exposed and v.confidence >= min_admit_confidence)
             rec = {
                 "start_sec": ev_hits[0]["timestamp_sec"],
                 "end_sec": ev_hits[-1]["timestamp_sec"],
                 "peak_sec": peak["timestamp_sec"],
                 "yolo_conf": peak["conf"],
                 "vlm_conf": round(v.confidence, 3),
-                "vlm_buttocks": v.exposed_female_buttocks,
+                "vlm_buttocks": bool(v.exposed_female_buttocks and not is_child),
                 "vlm_reason": v.reason,
-                "status": "confirmed" if admitted else "rejected",
+                "status": "confirmed" if admitted else ("rejected_child" if is_child else "rejected"),
             }
             log_events.append(rec)
             if not admitted:
@@ -2067,6 +2101,7 @@ def post_stage3_targeted_vlm_recovery(
     genitalia_window_stride_sec: float = 1.0,
     genitalia_global_stride_sec: float = 2.0,
     hold_half_sec: float = 0.55,
+    vetoed_intervals: Sequence[tuple[float, float]] | None = None,
     out_json: Path | None = None,
 ) -> dict[str, Any]:
     """Targeted Qwen3-VL-4B recovery with zero clothed-woman breast FPs:
@@ -2107,14 +2142,47 @@ def post_stage3_targeted_vlm_recovery(
         mask_w = max(32, (round(vid_w * 0.20) // 16) * 16)
         mask_h = max(32, (round(vid_h * 0.20) // 16) * 16)
 
-    # Active confirmed nudity intervals from SURVIVING post-prune frame_masks (>=5 frames in a 2.5s group).
-    # Reading frame_masks (not nudity_detections) guarantees Zoom8B skips all tracks already pruned by VLM Prune!
-    det_ts = [
-        float(r[0])
-        for r in con.execute(
-            "SELECT timestamp_sec FROM frame_masks WHERE run_id=? ORDER BY timestamp_sec ASC", (run_id,)
-        ).fetchall()
-    ]
+    # Load VLM-vetoed intervals (either explicitly passed or auto-loaded from sibling vlm-vetoed-tracks.json)
+    # so Zoom8B never resurrects tracks that VLM Prune already vetoed (e.g. child bare chest 01:18:39-47)!
+    vetoed_spans: list[tuple[float, float]] = []
+    if vetoed_intervals is not None:
+        vetoed_spans = [(float(a), float(b)) for a, b in vetoed_intervals]
+    else:
+        vjson = Path(cache_db).parent / "vlm-vetoed-tracks.json"
+        if vjson.is_file():
+            try:
+                vdata = json.loads(vjson.read_text(encoding="utf-8"))
+                for tr_v in (vdata.get("tracks") or []):
+                    if "start_sec" in tr_v and "end_sec" in tr_v:
+                        vetoed_spans.append((float(tr_v["start_sec"]), float(tr_v["end_sec"])))
+            except Exception:
+                pass
+
+    def _in_vetoed_span(t_val: float, pad: float = 1.5) -> bool:
+        return any((v0 - pad) <= t_val <= (v1 + pad) for v0, v1 in vetoed_spans)
+
+    # Active confirmed nudity intervals from SURVIVING post-prune breast/genitalia frame_masks (>=3 frames in 2.5s).
+    # Exclude buttocks-only tracks so a buttocks hit never drags surrounding clothed/child scenes into Zoom8B,
+    # and tighten expansion to +/-3.0s (instead of +/-10.0s) to stop bleeding into adjacent clothed scenes!
+    buttocks_only_tids: set[str] = set()
+    tid_dets: dict[str, set[str]] = {}
+    for tid_r, det_r in con.execute(
+        "SELECT track_id, detector FROM nudity_detections WHERE run_id=?", (run_id,)
+    ).fetchall():
+        if tid_r is not None:
+            tid_dets.setdefault(str(tid_r), set()).add(str(det_r))
+    for tid_s, dset in tid_dets.items():
+        if dset and dset.issubset({"trt640m_buttocks_vlm_verified", "qwen3_vl_buttocks_ground"}):
+            buttocks_only_tids.add(tid_s)
+
+    det_ts: list[float] = []
+    for ts_r, csv_r in con.execute(
+        "SELECT timestamp_sec, track_ids_csv FROM frame_masks WHERE run_id=? ORDER BY timestamp_sec ASC", (run_id,)
+    ).fetchall():
+        tids_here = [t for t in str(csv_r or "").split(",") if t]
+        if tids_here and all(t in buttocks_only_tids for t in tids_here):
+            continue
+        det_ts.append(float(ts_r))
     active_intervals: list[tuple[float, float]] = []
     grp: list[float] = []
     for dt in det_ts:
@@ -2122,10 +2190,10 @@ def post_stage3_targeted_vlm_recovery(
             grp.append(dt)
         else:
             if len(grp) >= 3:
-                active_intervals.append((max(0.0, grp[0] - 10.0), min(duration_sec - 0.1, grp[-1] + 10.0)))
+                active_intervals.append((max(0.0, grp[0] - 5.5), min(duration_sec - 0.1, grp[-1] + 5.5)))
             grp = [dt]
     if len(grp) >= 3:
-        active_intervals.append((max(0.0, grp[0] - 10.0), min(duration_sec - 0.1, grp[-1] + 10.0)))
+        active_intervals.append((max(0.0, grp[0] - 5.5), min(duration_sec - 0.1, grp[-1] + 5.5)))
 
     hits: list[dict[str, Any]] = []
 
@@ -2165,9 +2233,13 @@ def post_stage3_targeted_vlm_recovery(
     def _run_zoom_item(ts_val: float, raw_img: np.ndarray, do_enhance: bool, ox: int, oy: int) -> tuple[float, list[dict[str, Any]], str]:
         crop_img = enhance_dark_bgr(raw_img) if do_enhance else raw_img
         res = vlm.ground_frame(crop_img, max_dim=768)
+        desc_str = str(res.get("description", ""))
+        if _is_infant_or_child_reason(desc_str):
+            return ts_val, [], desc_str
         boxes = res.get("boxes") or []
         mapped: list[dict[str, Any]] = []
         full_area = float(max(1, vid_w * vid_h))
+        desc_non_nude = bool(_NON_NUDE_DESC_RE.search(desc_str))
         for b in boxes:
             bx = b["box"]
             fx0 = round(bx[0] + ox, 1)
@@ -2180,11 +2252,14 @@ def post_stage3_targeted_vlm_recovery(
             # Reject giant hallucinated Zoom8B boxes (>18% of frame, e.g. Mulholland Drive 01:57:17-01:57:37 nightgown)
             if area_frac > 0.18:
                 continue
-            # Double-check large (>8% frame) or frame-edge Zoom8B boxes with verify_frame() to block clothed/shoulder FPs
+            # Cross-check Zoom8B NIPPLE_EXPOSED boxes and any large/edge/clothed-description boxes with verify_frame()
+            # to block tank-top, dress, shoulder, and cleavage hallucinations!
             touches_edge = (fx0 <= 12.0) or (fx1 >= float(vid_w) - 12.0)
-            if (area_frac > 0.08 or touches_edge) and ox == 0 and oy == 0:
-                ver = vlm.verify_frame(crop_img, [fx0, fy0, fx1, fy1], det_class=str(b.get("norm_class") or "NIPPLE_EXPOSED"))
-                if not ver.strictly_exposed:
+            norm_cls = str(b.get("norm_class") or "NIPPLE_EXPOSED")
+            need_verify = (norm_cls == "NIPPLE_EXPOSED") or area_frac > 0.08 or touches_edge or desc_non_nude
+            if need_verify:
+                ver = vlm.verify_frame(crop_img, [float(bx[0]), float(bx[1]), float(bx[2]), float(bx[3])], det_class=norm_cls)
+                if (not ver.strictly_exposed) or ver.confidence < 0.70 or _is_infant_or_child_reason(ver.reason):
                     continue
             mapped.append(
                 {
@@ -2193,7 +2268,7 @@ def post_stage3_targeted_vlm_recovery(
                     "box": [fx0, fy0, fx1, fy1],
                 }
             )
-        return ts_val, mapped, str(res.get("description", ""))
+        return ts_val, mapped, desc_str
 
     skipped_static = 0
     prev_thumb: np.ndarray | None = None
@@ -2208,8 +2283,8 @@ def post_stage3_targeted_vlm_recovery(
     with ThreadPoolExecutor(max_workers=n_workers) as pool:
         futs = []
         for idx_t, ts in enumerate(sorted(active_ts_set)):
-            # Skip already-masked frames so Zoom8B focuses strictly on recovering unmasked occlusions/edge frames!
-            if _has_mask_near(ts, tol=0.35):
+            # Skip already-masked frames and VLM-vetoed spans so Zoom8B focuses strictly on unmasked occlusions!
+            if _has_mask_near(ts, tol=0.35) or _in_vetoed_span(ts, pad=1.5):
                 continue
             fr = reader.grab(ts)
             if fr is None:
@@ -2867,12 +2942,14 @@ def post_stage3_vlm_prune(
         else:
             segments[-1].append(row)
 
-    # Identify strong VLM-verified nudity intervals (guard ±10s from CLOTHED_NONNUDE over-pruning).
-    # Never include unverified Stage 3 tracks here so fast-passed FPs cannot shield their neighbors!
+    # Identify strong nudity intervals (guard +/-16s from CLOTHED_NONNUDE over-pruning on adjacent strong TPs
+    # like Devil's Advocate 00:58:23 near 00:58:01-07). Includes VLM-verified tracks AND high-confidence
+    # multi-frame Stage 3 tracks (max_conf >= 0.75, >= 8 dets).
     strong_intervals: list[tuple[float, float]] = []
     for seg in segments:
         detectors = {str(r[10]) for r in seg}
-        if any(
+        seg_max_c = max(float(r[4]) for r in seg)
+        is_vlm_strong = any(
             d in detectors
             for d in (
                 "qwen3_vl_ground",
@@ -2882,10 +2959,12 @@ def post_stage3_vlm_prune(
                 "trt640m_buttocks_vlm_verified",
                 "adetailer_cb8x_vlm_verified",
             )
-        ):
+        )
+        is_stage3_strong = (seg_max_c >= 0.75) and (len(seg) >= 8)
+        if is_vlm_strong or is_stage3_strong:
             strong_intervals.append((float(seg[0][2]), float(seg[-1][2])))
 
-    def _near_strong_nudity(s0: float, s1: float, guard_sec: float = 10.0) -> bool:
+    def _near_strong_nudity(s0: float, s1: float, guard_sec: float = 16.0) -> bool:
         return any(s0 <= i1 + guard_sec and s1 >= i0 - guard_sec for i0, i1 in strong_intervals)
 
     # Identify all non-VLM Stage 3 segments to verify with GPU VLM (no blind fast-pass bypass!)

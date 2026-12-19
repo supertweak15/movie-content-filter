@@ -822,6 +822,13 @@ class FullLibraryOrchestrator:
         title = str(row["title"])
         media_type = str(row["media_type"])
         file_path = Path(str(row["file_path"]))
+        backup_path_str = str(row["backup_path"] or "").strip()
+        deployed_path_str = str(row["deployed_path"] or "").strip()
+        is_backup_reprocess = False
+        if (not file_path.is_file()) and backup_path_str and Path(backup_path_str).is_file():
+            file_path = Path(backup_path_str)
+            is_backup_reprocess = True
+        force_fresh = "reprocess" in str(row["reason"] or "").lower()
         cache_db_path = Path(str(row["cache_db_path"]))
         run_prof = bool(row["run_profanity"])
         run_blur = bool(row["run_nudity_blur"])
@@ -867,8 +874,8 @@ class FullLibraryOrchestrator:
             # Start extracting WAV for the NEXT queued Whisper item on CPU while GPU runs this item!
             self._maybe_prefetch_next_wav(job_id)
 
-            # 1. Reuse existing valid SQLite analysis cache if present!
-            reused = self._find_reusable_cache(cache_db_path, source_fp, file_size)
+            # 1. Reuse existing valid SQLite analysis cache if present (skip when explicitly flagged for reprocess!)
+            reused = None if force_fresh else self._find_reusable_cache(cache_db_path, source_fp, file_size)
             if reused is not None:
                 active_cache_db, run_id = reused
                 self.emit_dashboard(
@@ -1158,25 +1165,42 @@ class FullLibraryOrchestrator:
                             prefer_nvenc=False,
                             progress_cb=None,
                         )
-                    deploy_res = deploy_edited_item(
-                        original_path=file_path,
-                        rendered_edited_path=render_out,
-                        expected_source_fingerprint=source_fp,
-                        expected_source_size=file_size,
-                        media_type=media_type,
-                        plex_base_url=self.lib_cfg.plex_base_url,
-                        plex_token=self.plex_token,
-                        plex_rating_key=plex_rkey,
-                        title=title.split(" - ", 1)[-1] if media_type == "tv" and " - " in title else title,
-                        year=year,
-                        movie_root=self.movie_root,
-                        tv_root=self.tv_root,
-                        movie_backup_root=self.movie_backup_root,
-                        tv_backup_root=self.tv_backup_root,
-                        deployment_journal_path=self.deploy_journal_path,
-                        update_plex=self.update_plex,
-                        progress_cb=None,
-                    )
+                    if is_backup_reprocess and deployed_path_str:
+                        import shutil
+                        dep_target = Path(deployed_path_str)
+                        dep_target.parent.mkdir(parents=True, exist_ok=True)
+                        tmp_dep = dep_target.with_name(f".{dep_target.stem}.sv_reproc{dep_target.suffix}")
+                        shutil.copy2(str(render_out), str(tmp_dep))
+                        os.replace(str(tmp_dep), str(dep_target))
+                        try:
+                            render_out.unlink(missing_ok=True)
+                        except Exception:
+                            pass
+                        deploy_res = {
+                            "deployed_library_path": str(dep_target),
+                            "backup_path": str(file_path),
+                            "plex": {"new_title": str(row["plex_new_title"] or "")},
+                        }
+                    else:
+                        deploy_res = deploy_edited_item(
+                            original_path=file_path,
+                            rendered_edited_path=render_out,
+                            expected_source_fingerprint=source_fp,
+                            expected_source_size=file_size,
+                            media_type=media_type,
+                            plex_base_url=self.lib_cfg.plex_base_url,
+                            plex_token=self.plex_token,
+                            plex_rating_key=plex_rkey,
+                            title=title.split(" - ", 1)[-1] if media_type == "tv" and " - " in title else title,
+                            year=year,
+                            movie_root=self.movie_root,
+                            tv_root=self.tv_root,
+                            movie_backup_root=self.movie_backup_root,
+                            tv_backup_root=self.tv_backup_root,
+                            deployment_journal_path=self.deploy_journal_path,
+                            update_plex=self.update_plex,
+                            progress_cb=None,
+                        )
                     elapsed = round(time.perf_counter() - t_job, 2)
                     plex_new_title = str((deploy_res.get("plex") or {}).get("new_title") or "")
                     with self._lock:
