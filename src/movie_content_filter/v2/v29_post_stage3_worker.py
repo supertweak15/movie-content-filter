@@ -217,24 +217,12 @@ def _run_phase2(args: argparse.Namespace) -> int:
                     reader=reader,
                     out_json=qual_dir / "buttocks-vlm-verified.json",
                 )
-                _write_worker_progress(
-                    qual_dir, 2, "VLM Prune FP Tracks (4B)", 35.0, "Pruning false-positive tracks with Qwen3-VL-4B"
-                )
-                prune = post_stage3_vlm_prune(
-                    movie_path=movie_path,
-                    cache_db=db,
-                    run_id=rid,
-                    out_json=qual_dir / "vlm-vetoed-tracks.json",
-                    min_veto_confidence=0.85,
-                    vlm=vlm4,
-                    reader=reader,
-                )
                 rcb_all = p1["rcb"].get("candidates", [])
                 _write_worker_progress(
                     qual_dir,
                     2,
                     "R_CB8x Fast Pre-Screen (4B)",
-                    45.0,
+                    35.0,
                     f"Pre-screening {len(rcb_all)} genitalia candidates with Qwen3-VL-4B",
                 )
                 rcb_escalated, rcb_4b_dropped = post_stage3_prescreen_genitalia_candidates_4b(
@@ -244,9 +232,9 @@ def _run_phase2(args: argparse.Namespace) -> int:
                     reject_min_conf=0.90,
                 )
 
-            # Precision pass (Qwen3-VL-8B --parallel 5, ctx=1280): Buttocks Grounding + R_CB8x Genitalia + Zoom8B
+            # Precision pass (Qwen3-VL-8B --parallel 5, ctx=1280): Buttocks Grounding + R_CB8x + VLM Prune + Zoom8B
             _write_worker_progress(
-                qual_dir, 2, "Loading Qwen3-VL-8B (--parallel 5)", 50.0, f"4B dropped {rcb_4b_dropped}/{len(rcb_all)} R_CB8x FPs; starting 8B VLM"
+                qual_dir, 2, "Loading Qwen3-VL-8B (--parallel 5)", 45.0, f"4B dropped {rcb_4b_dropped}/{len(rcb_all)} R_CB8x FPs; starting 8B VLM"
             )
             with LlamaServerVlmVerifier(
                 model_path=mp8,
@@ -261,7 +249,7 @@ def _run_phase2(args: argparse.Namespace) -> int:
                     qual_dir,
                     2,
                     "Buttocks VLM Grounding (8B)",
-                    55.0,
+                    52.0,
                     f"Grounding {len(confirmed_buttocks_ts)} confirmed buttocks timestamps",
                 )
                 bgnd = post_stage3_buttocks_triggered_vlm_ground(
@@ -277,7 +265,7 @@ def _run_phase2(args: argparse.Namespace) -> int:
                     qual_dir,
                     2,
                     "R_CB8x Genitalia VLM Verify (8B)",
-                    65.0,
+                    60.0,
                     f"Verifying {len(rcb_escalated)} escalated genitalia candidates (of {len(rcb_all)})",
                 )
                 gver = post_stage3_verify_genitalia_candidates(
@@ -288,6 +276,19 @@ def _run_phase2(args: argparse.Namespace) -> int:
                     vlm=vlm8,
                     reader=reader,
                     out_json=qual_dir / "rcb8x-vlm-verified.json",
+                )
+                # Run VLM Prune on 8B (prevents 4B mis-pruning dark close-ups like Mulholland Drive 01:40:58!)
+                _write_worker_progress(
+                    qual_dir, 2, "VLM Prune FP Tracks (8B)", 70.0, "Pruning false-positive tracks with Qwen3-VL-8B"
+                )
+                prune = post_stage3_vlm_prune(
+                    movie_path=movie_path,
+                    cache_db=db,
+                    run_id=rid,
+                    out_json=qual_dir / "vlm-vetoed-tracks.json",
+                    min_veto_confidence=0.85,
+                    vlm=vlm8,
+                    reader=reader,
                 )
                 _write_worker_progress(
                     qual_dir,

@@ -2167,18 +2167,30 @@ def post_stage3_targeted_vlm_recovery(
         res = vlm.ground_frame(crop_img, max_dim=768)
         boxes = res.get("boxes") or []
         mapped: list[dict[str, Any]] = []
+        full_area = float(max(1, vid_w * vid_h))
         for b in boxes:
             bx = b["box"]
+            fx0 = round(bx[0] + ox, 1)
+            fy0 = round(bx[1] + oy, 1)
+            fx1 = round(bx[2] + ox, 1)
+            fy1 = round(bx[3] + oy, 1)
+            bw = max(0.0, fx1 - fx0)
+            bh = max(0.0, fy1 - fy0)
+            area_frac = (bw * bh) / full_area
+            # Reject giant hallucinated Zoom8B boxes (>18% of frame, e.g. Mulholland Drive 01:57:17-01:57:37 nightgown)
+            if area_frac > 0.18:
+                continue
+            # Double-check large (>8% frame) or frame-edge Zoom8B boxes with verify_frame() to block clothed/shoulder FPs
+            touches_edge = (fx0 <= 12.0) or (fx1 >= float(vid_w) - 12.0)
+            if (area_frac > 0.08 or touches_edge) and ox == 0 and oy == 0:
+                ver = vlm.verify_frame(crop_img, [fx0, fy0, fx1, fy1], det_class=str(b.get("norm_class") or "NIPPLE_EXPOSED"))
+                if not ver.strictly_exposed:
+                    continue
             mapped.append(
                 {
                     "label": b["label"],
                     "norm_class": b["norm_class"],
-                    "box": [
-                        round(bx[0] + ox, 1),
-                        round(bx[1] + oy, 1),
-                        round(bx[2] + ox, 1),
-                        round(bx[3] + oy, 1),
-                    ],
+                    "box": [fx0, fy0, fx1, fy1],
                 }
             )
         return ts_val, mapped, str(res.get("description", ""))
@@ -2972,11 +2984,12 @@ def post_stage3_vlm_prune(
 
             for cand, dec in p_results:
                 if dec.vetoed and cand.get("near_strong") and dec.reason == "VLM_CLOTHED_NONNUDE_VETO":
-                    # Still veto weak isolated clothed blips (e.g. suit lapel across a camera cut) at >=0.98 VLM certainty
+                    # Still veto weak clothed/face FPs (e.g. forehead/cheek/suit lapel within ±10s of nudity)
+                    # when Qwen3-VL-8B is >=0.95 certain on every sampled frame and Stage 3 max_conf < 0.50!
                     high_cert_clothed = bool(dec.frame_verdicts) and all(
-                        v.is_clothed_or_non_nude and not v.is_exposed and v.confidence >= 0.98 for v in dec.frame_verdicts
+                        v.is_clothed_or_non_nude and not v.is_exposed and v.confidence >= 0.95 for v in dec.frame_verdicts
                     )
-                    if not (cand["max_conf"] < 0.45 and cand["det_count"] <= 3 and high_cert_clothed):
+                    if not (cand["max_conf"] < 0.50 and high_cert_clothed):
                         # Guard dark intimate close-ups inside active nudity scenes from clothed over-pruning
                         continue
                 if dec.vetoed:
