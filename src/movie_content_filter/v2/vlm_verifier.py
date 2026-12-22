@@ -46,8 +46,10 @@ DEFAULT_ADET_GENITALIA_TRT_PATH = PROJECT_ROOT / "models" / "trt" / "CockAndBall
 _GROUNDING_SYSTEM_PROMPT = (
     "You are a film-censoring anatomy detector. First briefly describe what is visible in the image "
     "in one short phrase, then return JSON with exact bounding boxes [x1, y1, x2, y2] in 0-1000 "
-    "normalized coordinates ONLY for clearly visible bare uncovered ADULT human female breasts/nipples, "
-    "adult male genitalia, or adult female genitalia. Ignore clothed bodies, cleavage in dresses or tops, "
+    "normalized coordinates ONLY for clearly visible bare uncovered ADULT human female breasts/nipples "
+    "(including bare breasts with only tiny nipple pasties/tassels), adult male genitalia, or adult female genitalia. "
+    "STRICTLY IGNORE clothed bodies, bikinis, bikini tops, bikini bottoms, swimsuits, swimwear, bathing suits, "
+    "two-pieces, one-pieces, bras, sports bras, underwear, cleavage in dresses or tops where the nipple/areola is covered, "
     "sleeveless tops, tank tops, bare shoulders, wall paintings or posters, faces, mouths, hands, shirts, "
     "blazers, jackets, suits, shirtless male chests, and all babies, infants, toddlers, and children. "
     'Each box "label" MUST be exactly one single string from: "breast", "male_genitalia", or '
@@ -82,11 +84,11 @@ _SYSTEM_PROMPT = (
     "The image has two panels side by side: LEFT is the full scene with a RED box; "
     "RIGHT is a zoomed crop of the RED box with a GREEN outline. "
     "Classify ONLY what is actually visible inside the RED/GREEN box into ONE of these exact categories:\n"
-    '- "exposed_female_breast": bare uncovered ADULT human female breast or female nipple is visible\n'
-    '- "exposed_genitalia": bare uncovered ADULT human genitalia or anus is visible\n'
-    '- "exposed_female_buttocks": completely bare, uncovered ADULT human female buttocks with NO underwear, bikini, shorts, or pants (strictly EXCLUDE babies, infants, toddlers, and children)\n'
+    '- "exposed_female_breast": bare uncovered ADULT human female breast or female nipple is visible (bare breasts with only tiny nipple pasties/tassels count; breasts covered by a bikini top, swimsuit, bra, or dress cleavage do NOT)\n'
+    '- "exposed_genitalia": bare uncovered ADULT human genitalia or anus is visible (groin covered by a bikini bottom, swimsuit, underwear, or shorts does NOT)\n'
+    '- "exposed_female_buttocks": completely bare, uncovered ADULT human female buttocks with NO underwear, bikini, swimsuit, shorts, or pants (strictly EXCLUDE babies, infants, toddlers, and children)\n'
     '- "shirtless_male": a shirtless man showing a bare male chest/pectorals (no female nudity)\n'
-    '- "clothed_or_non_nude": clothed person (shirt, bra, bikini, dress, pants, underwear), baby/infant/toddler/child, face, hands, arms, belly, background, or object with no bare adult nudity\n'
+    '- "clothed_or_non_nude": clothed person (shirt, bra, sports bra, bikini, bikini top/bottom, swimsuit, swimwear, bathing suit, deep-neckline dress/cleavage with covered nipples, pants, underwear), baby/infant/toddler/child, face, hands, arms, belly, background, or object with no bare adult nudity\n'
     '- "uncertain": too dark, blurry, or ambiguous to be sure\n'
     "Respond ONLY with compact JSON: "
     '{"category": "...", "confidence": 0.0_to_1.0, "reason": "short_phrase"}'
@@ -103,12 +105,20 @@ _INFANT_CHILD_RE = re.compile(
     re.IGNORECASE,
 )
 _NON_NUDE_DESC_RE = re.compile(
-    r"\b(?:tank\s+top|dress|dresses|shirt|blouse|bra|bikini|top\s+with|bare\s+shoulders?|upper\s+chest|cleavage|neckline|jacket|suit|sweater|sleeveless|clothed)\b",
+    r"\b(?:tank\s+top|dress|dresses|shirt|blouse|bra|sports\s+bra|bikini|bikini\s+top|bikini\s+bottom|swimsuit|swimwear|bathing\s+suit|two-piece|one-piece|top\s+with|bare\s+shoulders?|upper\s+chest|cleavage|deep\s+neckline|neckline|jacket|suit|sweater|sleeveless|clothed)\b",
     re.IGNORECASE,
 )
 _CLOTHED_CONTRADICTION_RE = re.compile(
-    r"\b(?:wearing\s+(?:a\s+|dark\s+|black\s+|white\s+|blue\s+|pink\s+|red\s+|brown\s+|grey\s+|gray\s+)?(?:pants|jeans|shorts|skirt|dress|leggings|underwear|bikini|trousers|garment)"
-    r"|covered\s+(?:only\s+)?by\s+(?:a\s+)?(?:garment|fabric|clothing|pants|shorts|skirt|dress|underwear|bikini))\b",
+    r"\b(?:wearing\s+(?:a\s+|dark\s+|black\s+|white\s+|blue\s+|pink\s+|red\s+|brown\s+|grey\s+|gray\s+|teal\s+|purple\s+|yellow\s+|green\s+|floral\s+|striped\s+)?(?:pants|jeans|shorts|skirt|dress|leggings|underwear|bikini|bikini\s+top|bikini\s+bottom|swimsuit|swimwear|bathing\s+suit|two-piece|one-piece|bra|sports\s+bra|trousers|garment)"
+    r"|covered\s+(?:only\s+)?by\s+(?:a\s+)?(?:garment|fabric|clothing|pants|shorts|skirt|dress|underwear|bikini|bikini\s+top|bikini\s+bottom|swimsuit|swimwear|bathing\s+suit|bra))\b",
+    re.IGNORECASE,
+)
+_SWIMWEAR_CONTRADICTION_RE = re.compile(
+    r"\b(?:bikini(?:\s+top|\s+bottom)?|swimsuit|swimwear|bathing\s+suit|two-piece|one-piece|sports\s+bra)\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_EXPOSED_OVERRIDE_RE = re.compile(
+    r"\b(?:bare\s+(?:breast|breasts|nipple|nipples|chest|buttocks|genitalia|vulva|penis)|uncovered\s+(?:breast|breasts|nipple|nipples|buttocks|genitalia)|exposed\s+(?:breast|breasts|nipple|nipples|buttocks|genitalia|vulva|penis)|topless|pasties|tassels|sheer|see-through|transparent|nipple\s+visible|pulled\s+down|slipped)\b",
     re.IGNORECASE,
 )
 _DARK_INDISTINCT_RE = re.compile(
@@ -264,6 +274,19 @@ def parse_vlm_json_response(text: str, elapsed_ms: float = 0.0) -> VlmFrameVerdi
             exposed_butt = False
             clothed = True
             is_uncertain = False
+        elif (
+            (exposed_fb or exposed_gen or exposed_butt)
+            and (not is_uncertain)
+            and _SWIMWEAR_CONTRADICTION_RE.search(reason_str)
+            and (not _EXPLICIT_EXPOSED_OVERRIDE_RE.search(reason_str))
+        ):
+            # Zero-TP-loss swimwear contradiction guard: if VLM's own reason describes a bikini/swimsuit
+            # without mentioning bare/uncovered nipples, toplessness, sheer fabric, or pasties/tassels,
+            # classify it as clothed_or_non_nude.
+            exposed_fb = False
+            exposed_gen = False
+            exposed_butt = False
+            clothed = True
         return VlmFrameVerdict(
             exposed_female_breast=exposed_fb,
             exposed_genitalia=exposed_gen,

@@ -453,5 +453,40 @@ def test_post_stage3_verify_and_blur_buttocks_uses_sam_nvof_masks(tmp_path: Path
     assert f_indices == list(range(40, 90))
 
 
+def test_swimwear_contradiction_guard_rejects_bikinis_preserves_topless_and_pasties() -> None:
+    """Swimwear contradiction guard rejects clothed bikinis/swimsuits while preserving
+    topless-in-bikini-bottoms and bare breasts with pasties/tassels (zero TP loss)."""
+    from movie_content_filter.v2.vlm_verifier import parse_vlm_json_response
+
+    # Clothed bikini FP -> flipped to clothed_or_non_nude
+    v_bikini = parse_vlm_json_response(
+        '{"category": "exposed_female_breast", "confidence": 0.90, "reason": "woman wearing a teal bikini top at pool"}'
+    )
+    assert v_bikini.is_clothed_or_non_nude is True
+    assert v_bikini.is_exposed is False
+
+    # Swimsuit bottom FP -> flipped to clothed_or_non_nude
+    v_swim = parse_vlm_json_response(
+        '{"category": "exposed_genitalia", "confidence": 0.88, "reason": "woman in pink swimsuit bottom"}'
+    )
+    assert v_swim.is_clothed_or_non_nude is True
+    assert v_swim.is_exposed is False
+
+    # Topless woman wearing bikini bottoms -> MUST STAY EXPOSED (zero TP loss!)
+    v_topless = parse_vlm_json_response(
+        '{"category": "exposed_female_breast", "confidence": 0.95, "reason": "topless woman wearing bikini bottoms with bare breasts"}'
+    )
+    assert v_topless.exposed_female_breast is True
+    assert v_topless.is_clothed_or_non_nude is False
+
+    # Bare breasts with tassels/pasties (Wolf 00:39:00) -> MUST STAY EXPOSED!
+    v_tassels = parse_vlm_json_response(
+        '{"category": "exposed_female_breast", "confidence": 0.92, "reason": "bare breasts with nipple tassels and bikini bottoms"}'
+    )
+    assert v_tassels.exposed_female_breast is True
+    assert v_tassels.is_clothed_or_non_nude is False
+
+
+
 
 
