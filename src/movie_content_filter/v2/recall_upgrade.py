@@ -271,6 +271,20 @@ def run_tiled_pass(
             zoom_static_follow: dict[int, list[int]] = {}
             for fi in dark_raw_idxs:
                 fr_raw = frames[fi]
+                z_thumb = cv2.resize(
+                    cv2.cvtColor(fr_raw, cv2.COLOR_BGR2GRAY), (64, 36), interpolation=cv2.INTER_AREA
+                ).astype(np.float32)
+                z_motion = float(np.mean(np.abs(z_thumb - prev_zoom_thumb))) if prev_zoom_thumb is not None else 99.0
+                is_static_dup = (
+                    prev_zoom_thumb is not None
+                    and (fi - prev_zoom_fi) <= (raw_stride * 2)
+                    and z_motion < 1.8
+                )
+                if is_static_dup:
+                    zoom_static_follow.setdefault(prev_zoom_fi, []).append(fi)
+                    continue
+                prev_zoom_thumb = z_thumb
+                prev_zoom_fi = fi
                 for x1, y1, crop in make_640m_tiles(fr_raw):
                     ch, cw = crop.shape[:2]
                     raw_crops.append(crop)
@@ -278,32 +292,15 @@ def run_tiled_pass(
                 if dark_raw_lumas[fi] < float(dark_raw_zoom_luma_max):
                     # Skip redundant 12-tile zoom pass when >=2 strong hits (>=0.55, motion <12.0) OR
                     # a strong hit (>=0.55) on a slow/static frame (<5.0), preserving fast-motion recall (00:58:01).
-                    z_thumb = cv2.resize(
-                        cv2.cvtColor(fr_raw, cv2.COLOR_BGR2GRAY), (64, 36), interpolation=cv2.INTER_AREA
-                    ).astype(np.float32)
-                    z_motion = float(np.mean(np.abs(z_thumb - prev_zoom_thumb))) if prev_zoom_thumb is not None else 99.0
                     z_ff_dets = [d for d in enhanced_per_frame.get(fi, ()) if d.spatial_candidate]
                     existing_strong_cnt = sum(1 for d in z_ff_dets if float(d.confidence) >= 0.55)
                     max_z_conf = max((float(d.confidence) for d in z_ff_dets), default=0.0)
                     skip_zoom = (existing_strong_cnt >= 2 and z_motion < 12.0) or (max_z_conf >= 0.55 and z_motion < 5.0)
-                    if skip_zoom:
-                        prev_zoom_thumb = z_thumb
-                        prev_zoom_fi = fi
-                    else:
-                        is_static_dup = (
-                            prev_zoom_thumb is not None
-                            and (fi - prev_zoom_fi) <= (raw_stride * 2)
-                            and z_motion < 1.8
-                        )
-                        if is_static_dup:
-                            zoom_static_follow.setdefault(prev_zoom_fi, []).append(fi)
-                        else:
-                            prev_zoom_thumb = z_thumb
-                            prev_zoom_fi = fi
-                            for x1, y1, crop in make_zoom_tiles(fr_raw):
-                                ch, cw = crop.shape[:2]
-                                raw_crops.append(crop)
-                                raw_meta.append((fi, x1, y1, cw, ch, "tiled_zoom_raw"))
+                    if not skip_zoom:
+                        for x1, y1, crop in make_zoom_tiles(fr_raw):
+                            ch, cw = crop.shape[:2]
+                            raw_crops.append(crop)
+                            raw_meta.append((fi, x1, y1, cw, ch, "tiled_zoom_raw"))
             dark_raw_seeds: list[tuple[int, list[int]]] = []
             for b0 in range(0, len(raw_crops), batch_size):
                 b_crops = raw_crops[b0 : b0 + batch_size]
@@ -352,7 +349,7 @@ def run_tiled_pass(
                         )
                         if _ERAX_NORM[sc] == "NIPPLE_EXPOSED" and float(cf) >= 0.20:
                             dark_raw_seeds.append((fi, fbox))
-                        if vname == "tiled_zoom_raw" and fi in zoom_static_follow:
+                        if vname in ("tiled_zoom_raw", "tiled_raw") and fi in zoom_static_follow:
                             for dup_fi in zoom_static_follow[fi]:
                                 enhanced_per_frame.setdefault(dup_fi, []).append(
                                     VariantDetection(
@@ -464,7 +461,12 @@ def run_tiled_pass(
                 tile_640m_meta.append((fi, x1, y1))
 
     if verifier_640m is not None:
-        extra_dark_idxs = [fi for fi in sorted(idxs_640m) if fi not in enh_by_fi and _frame_luma(fi) < 85.0]
+        static_skipped_fis = {dup_fi for dups in tiled_static_follow.values() for dup_fi in dups}
+        extra_dark_idxs = [
+            fi
+            for fi in sorted(idxs_640m)
+            if fi not in enh_by_fi and fi not in static_skipped_fis and _frame_luma(fi) < 85.0
+        ]
         if extra_dark_idxs:
             with ThreadPoolExecutor(max_workers=8) as pool:
                 extra_enh = list(pool.map(lambda i: enhance_dark_bgr(frames[i]), extra_dark_idxs))

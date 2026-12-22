@@ -80,12 +80,20 @@ _GAMMA_55_LUT = np.clip(
 ).astype(np.uint8)
 
 
+import threading
+
+_CLAHE_LOCAL = threading.local()
+
+
 def enhance_dark_bgr(frame_bgr: np.ndarray) -> np.ndarray:
     """Apply gamma 0.55 + CLAHE brightening for dark/shadowed movie frames."""
     g = cv2.LUT(frame_bgr, _GAMMA_55_LUT)
     lab = cv2.cvtColor(g, cv2.COLOR_BGR2LAB)
     l_ch, a_ch, b_ch = cv2.split(lab)
-    cl = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8))
+    cl = getattr(_CLAHE_LOCAL, "clahe", None)
+    if cl is None:
+        cl = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8))
+        _CLAHE_LOCAL.clahe = cl
     return cv2.cvtColor(cv2.merge((cl.apply(l_ch), a_ch, b_ch)), cv2.COLOR_LAB2BGR)
 
 

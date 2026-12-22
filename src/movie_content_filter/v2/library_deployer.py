@@ -506,39 +506,65 @@ def _render_smart_segment_copy(
             def _open_seg_dec(mode: str) -> tuple[subprocess.Popen[bytes], int, str]:
                 if mode == "nvdec_nv12":
                     dcmd = [
-                        ffmpeg_bin, "-hide_banner", "-loglevel", "error",
+                        ffmpeg_bin, "-hide_banner", "-loglevel", "info",
                         "-hwaccel", "cuda", "-hwaccel_output_format", "cuda",
-                        "-i", str(p_in),
+                        "-copyts", "-i", str(p_in),
                         "-an", "-sn", "-fps_mode", "passthrough",
-                        "-vf", "scale_cuda=format=nv12,hwdownload,format=nv12",
+                        "-vf", "scale_cuda=format=nv12,hwdownload,format=nv12,showinfo",
                         "-f", "rawvideo", "-pix_fmt", "nv12", "pipe:1",
                     ]
-                    return subprocess.Popen(dcmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL), nv12_bytes, "nv12"
-                dcmd = [ffmpeg_bin, "-hide_banner", "-loglevel", "error"]
+                    return subprocess.Popen(dcmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE), nv12_bytes, "nv12"
+                dcmd = [ffmpeg_bin, "-hide_banner", "-loglevel", "info"]
                 if mode == "nvdec_bgr":
                     dcmd += ["-hwaccel", "cuda"]
                 dcmd += [
-                    "-i", str(p_in),
+                    "-copyts", "-i", str(p_in),
                     "-an", "-sn", "-fps_mode", "passthrough",
+                    "-vf", "showinfo",
                     "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1",
                 ]
-                return subprocess.Popen(dcmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL), frame_bytes, "bgr24"
+                return subprocess.Popen(dcmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE), frame_bytes, "bgr24"
+
+            _pts_time_re = re.compile(r"pts_time:\s*([0-9]+(?:\.[0-9]+)?)")
+
+            def _start_pts_drainer(proc: subprocess.Popen[bytes]) -> tuple[queue.Queue[float | None], threading.Thread]:
+                qp: queue.Queue[float | None] = queue.Queue()
+
+                def _drain() -> None:
+                    try:
+                        assert proc.stderr is not None
+                        for raw_line in proc.stderr:
+                            m = _pts_time_re.search(raw_line.decode("utf-8", errors="ignore"))
+                            if m:
+                                qp.put(float(m.group(1)))
+                    finally:
+                        qp.put(None)
+
+                th = threading.Thread(target=_drain, daemon=True)
+                th.start()
+                return qp, th
 
             dec_proc, cur_fb, cur_pix = _open_seg_dec("nvdec_nv12" if (prefer_nvdec and use_nv12_pipe) else ("nvdec_bgr" if prefer_nvdec else "sw_bgr"))
+            q_pts, t_pts = _start_pts_drainer(dec_proc)
             first_raw = dec_proc.stdout.read(cur_fb) if dec_proc.stdout else b""
             if len(first_raw) < cur_fb and cur_pix == "nv12":
                 dec_proc.kill()
                 dec_proc.wait()
+                t_pts.join(timeout=2.0)
                 dec_proc, cur_fb, cur_pix = _open_seg_dec("nvdec_bgr" if prefer_nvdec else "sw_bgr")
+                q_pts, t_pts = _start_pts_drainer(dec_proc)
                 first_raw = dec_proc.stdout.read(cur_fb) if dec_proc.stdout else b""
             if len(first_raw) < cur_fb and prefer_nvdec:
                 dec_proc.kill()
                 dec_proc.wait()
+                t_pts.join(timeout=2.0)
                 dec_proc, cur_fb, cur_pix = _open_seg_dec("sw_bgr")
+                q_pts, t_pts = _start_pts_drainer(dec_proc)
                 first_raw = dec_proc.stdout.read(cur_fb) if dec_proc.stdout else b""
             if len(first_raw) < cur_fb:
                 dec_proc.kill()
                 dec_proc.wait()
+                t_pts.join(timeout=2.0)
                 raise RuntimeError(f"Smart BLUR segment {idx} decoded 0 frames from {p_in.name}")
 
             # Read exact first DTS of p_in (x264 B-frames have DTS ~2 frames earlier than PTS),
@@ -624,14 +650,26 @@ def _render_smart_segment_copy(
             t_wr = threading.Thread(target=_seg_writer, daemon=True)
             t_rd.start()
             t_wr.start()
+            pts_eof = False
+            pts_count = 0
             try:
                 while True:
                     raw = q_in.get()
                     if raw is None:
                         break
+                    dec_pts: float | None = None
+                    if not pts_eof:
+                        dec_pts = q_pts.get()
+                        if dec_pts is None:
+                            pts_eof = True
+                        else:
+                            pts_count += 1
                     if wr_broken[0]:
                         continue
-                    cur_pts_ms = int(round((p_pts[min(seg_f_idx, len(p_pts) - 1)] - ts_offset) * 1000.0))
+                    if dec_pts is not None:
+                        cur_pts_ms = int(round((dec_pts - ts_offset) * 1000.0))
+                    else:
+                        cur_pts_ms = int(round((p_pts[min(seg_f_idx, len(p_pts) - 1)] - ts_offset) * 1000.0))
                     rec, _ = pts_index.lookup(cur_pts_ms, max_delta_ms=half_frame_ms)
                     if rec is not None:
                         if cur_pix == "nv12":
@@ -675,6 +713,7 @@ def _render_smart_segment_copy(
                     except Exception:
                         pass
                 dec_proc.wait()
+                t_pts.join(timeout=5.0)
                 enc_rc = enc_proc.wait()
                 err_fh.close()
                 err_txt = err_log.read_text(encoding="utf-8", errors="replace") if err_log.is_file() else ""
@@ -683,10 +722,10 @@ def _render_smart_segment_copy(
                     torch.cuda.empty_cache()
             if enc_rc != 0:
                 raise RuntimeError(f"Smart BLUR segment {idx} encode failed (rc={enc_rc}): {err_txt[-400:]}")
-            if seg_f_idx != len(p_pts):
+            if pts_count != seg_f_idx:
                 raise RuntimeError(
-                    f"Smart BLUR segment {idx} PTS count mismatch: decoded {seg_f_idx} frames vs {len(p_pts)} packet PTS "
-                    f"(prevents silent B-frame mask shift; falling back to full NVENC)"
+                    f"Smart BLUR segment {idx} showinfo PTS count mismatch: decoded {seg_f_idx} frames vs {pts_count} showinfo PTS "
+                    f"(prevents silent mask shift; falling back to full NVENC)"
                 )
             # Remove replaced original BLUR .ts part immediately to save disk space
             p_in.unlink(missing_ok=True)
