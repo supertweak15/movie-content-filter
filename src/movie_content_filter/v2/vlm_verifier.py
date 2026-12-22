@@ -1825,22 +1825,25 @@ def post_stage3_combined_buttocks_and_rcb8x_scan(
     def _flush_rcb_tiles() -> None:
         if not r_tile_frames or r_model is None:
             return
-        results = r_model.predict(
-            r_tile_frames, imgsz=rcb_imgsz, conf=active_rcb_tile_conf, verbose=False, device=0, **r_fp16_kw
-        )
-        for (ts_val, src_ox), res in zip(r_tile_meta, results):
-            if res.boxes is not None and len(res.boxes) > 0:
-                r_ts = round(ts_val, 2)
-                for b in res.boxes:
-                    hit_conf = round(float(b.conf.item()), 3)
-                    x1, y1, x2, y2 = b.xyxy[0].tolist()
-                    hit_box = [
-                        round(max(0.0, min(float(vid_w), float(x1) + src_ox)), 1),
-                        round(max(0.0, min(float(vid_h), float(y1))), 1),
-                        round(max(0.0, min(float(vid_w), float(x2) + src_ox)), 1),
-                        round(max(0.0, min(float(vid_h), float(y2))), 1),
-                    ]
-                    r_raw_hits.append({"timestamp_sec": r_ts, "conf": hit_conf, "box": hit_box})
+        for bi in range(0, len(r_tile_frames), max(1, r_batch_size)):
+            chunk_f = r_tile_frames[bi : bi + max(1, r_batch_size)]
+            chunk_m = r_tile_meta[bi : bi + max(1, r_batch_size)]
+            results = r_model.predict(
+                chunk_f, imgsz=rcb_imgsz, conf=active_rcb_tile_conf, verbose=False, device=0, **r_fp16_kw
+            )
+            for (ts_val, src_ox), res in zip(chunk_m, results):
+                if res.boxes is not None and len(res.boxes) > 0:
+                    r_ts = round(ts_val, 2)
+                    for b in res.boxes:
+                        hit_conf = round(float(b.conf.item()), 3)
+                        x1, y1, x2, y2 = b.xyxy[0].tolist()
+                        hit_box = [
+                            round(max(0.0, min(float(vid_w), float(x1) + src_ox)), 1),
+                            round(max(0.0, min(float(vid_h), float(y1))), 1),
+                            round(max(0.0, min(float(vid_w), float(x2) + src_ox)), 1),
+                            round(max(0.0, min(float(vid_h), float(y2))), 1),
+                        ]
+                        r_raw_hits.append({"timestamp_sec": r_ts, "conf": hit_conf, "box": hit_box})
         r_tile_frames.clear()
         r_tile_meta.clear()
 
