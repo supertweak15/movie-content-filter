@@ -112,7 +112,11 @@ _CLOTHED_CONTRADICTION_RE = re.compile(
     re.IGNORECASE,
 )
 _DARK_INDISTINCT_RE = re.compile(
-    r"\b(?:dark(?:,\s*|\s+)(?:indistinct|shadowy?|blurry|empty|unclear|unidentifiable)|shadowy\s+(?:area|figure|background))\b",
+    r"\b(?:dark(?:,\s*|\s+)(?:indistinct|shadowy?|blurry|empty|unclear|unidentifiable|non-descript)"
+    r"|shadowy\s+(?:area|figure|background)"
+    r"|blurry(?:,\s*|\s+)indistinct"
+    r"|indistinct\s+(?:area|shape|object|region)"
+    r"|non-descript\s+area)\b",
     re.IGNORECASE,
 )
 
