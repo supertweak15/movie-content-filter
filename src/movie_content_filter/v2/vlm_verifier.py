@@ -2176,10 +2176,11 @@ def _sam_nvof_buttocks_masks_for_event(
         nvof.close()
 
     # Reinforce hard scene-cut detection so NVOF never bleeds across shot cuts (e.g. mad >= 18.0)
+    # Note: nvof.compute_sequence returns len(flow_frames) - 1 transition cut flags (transition i -> i+1).
     cuts_merged = list(cuts)
-    for i in range(1, len(flow_frames)):
+    for i in range(len(cuts_merged)):
         if not cuts_merged[i]:
-            mad = float(np.mean(np.abs(flow_frames[i].astype(np.float32) - flow_frames[i - 1].astype(np.float32))))
+            mad = float(np.mean(np.abs(flow_frames[i + 1].astype(np.float32) - flow_frames[i].astype(np.float32))))
             if mad >= 18.0:
                 cuts_merged[i] = True
 
