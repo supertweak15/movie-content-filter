@@ -1377,22 +1377,38 @@ def post_stage3_verify_genitalia_candidates(
             next_tid += 1
             sx = float(mask_w) / max(1.0, float(vid_w))
             sy = float(mask_h) / max(1.0, float(vid_h))
+            chosen_ts = float(chosen_h["timestamp_sec"])
             for h in hits:
                 ts = float(h["timestamp_sec"])
+                # Never paint distant unverified hits from another scene (e.g. >3.0s away from confirmed hit)
+                if abs(ts - chosen_ts) > 3.0:
+                    continue
                 f_idx = int(round(ts * fps))
-                bx = h["box"]
+                bx = [float(v) for v in h["box"]]
                 con.execute(
                     "INSERT INTO nudity_detections "
                     "(run_id, frame_index, timestamp_sec, detector, class_name, confidence, x0, y0, x1, y1, track_id, is_keyframe) "
                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)",
                     (run_id, f_idx, ts, "adetailer_cb8x_vlm_verified", norm_cls, float(h["conf"]), bx[0], bx[1], bx[2], bx[3], tid),
                 )
-                # Union R_CB8x box and VLM genitalia grounding boxes (+18% padding) for full coverage
-                boxes_to_mask = [bx] + [b["box"] for b in admitted_boxes]
-                ux1 = min(float(mb[0]) for mb in boxes_to_mask)
-                uy1 = min(float(mb[1]) for mb in boxes_to_mask)
-                ux2 = max(float(mb[2]) for mb in boxes_to_mask)
-                uy2 = max(float(mb[3]) for mb in boxes_to_mask)
+                # Union ONLY overlapping VLM-grounded boxes with bx (never span a giant rectangle across
+                # two separate people on opposite sides of the screen!). If none overlap bx, use the
+                # tight VLM-grounded box(es) directly.
+                pad_x = 0.35 * max(32.0, bx[2] - bx[0])
+                pad_y = 0.35 * max(32.0, bx[3] - bx[1])
+                ov_vlm = [
+                    [float(v) for v in b["box"]]
+                    for b in admitted_boxes
+                    if (
+                        min(bx[2] + pad_x, float(b["box"][2])) > max(bx[0] - pad_x, float(b["box"][0]))
+                        and min(bx[3] + pad_y, float(b["box"][3])) > max(bx[1] - pad_y, float(b["box"][1]))
+                    )
+                ]
+                boxes_to_mask = ([bx] + ov_vlm) if ov_vlm else [[float(v) for v in admitted_boxes[0]["box"]]]
+                ux1 = min(mb[0] for mb in boxes_to_mask)
+                uy1 = min(mb[1] for mb in boxes_to_mask)
+                ux2 = max(mb[2] for mb in boxes_to_mask)
+                uy2 = max(mb[3] for mb in boxes_to_mask)
 
                 def _box_to_mask(b_xyxy: Sequence[float]) -> np.ndarray:
                     m_out = np.zeros((mask_h, mask_w), dtype=np.bool_)
@@ -1870,13 +1886,14 @@ def post_stage3_combined_buttocks_and_rcb8x_scan(
                     for b in res.boxes:
                         hit_conf = round(float(b.conf.item()), 3)
                         x1, y1, x2, y2 = b.xyxy[0].tolist()
-                        hit_box = [
-                            round(max(0.0, min(float(vid_w), float(x1) + src_ox)), 1),
-                            round(max(0.0, min(float(vid_h), float(y1))), 1),
-                            round(max(0.0, min(float(vid_w), float(x2) + src_ox)), 1),
-                            round(max(0.0, min(float(vid_h), float(y2))), 1),
-                        ]
-                        r_raw_hits.append({"timestamp_sec": r_ts, "conf": hit_conf, "box": hit_box})
+                        hx1 = round(max(0.0, min(float(vid_w), float(x1) + src_ox)), 1)
+                        hy1 = round(max(0.0, min(float(vid_h), float(y1))), 1)
+                        hx2 = round(max(0.0, min(float(vid_w), float(x2) + src_ox)), 1)
+                        hy2 = round(max(0.0, min(float(vid_h), float(y2))), 1)
+                        # Reject giant spurious close-up boxes (>15% of frame) on wide tiled shots
+                        if ((hx2 - hx1) * (hy2 - hy1)) / float(max(1, vid_w * vid_h)) > 0.15:
+                            continue
+                        r_raw_hits.append({"timestamp_sec": r_ts, "conf": hit_conf, "box": [hx1, hy1, hx2, hy2]})
         r_tile_frames.clear()
         r_tile_meta.clear()
 
