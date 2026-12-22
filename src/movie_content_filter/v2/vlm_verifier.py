@@ -2142,7 +2142,15 @@ def _sam_nvof_buttocks_masks_for_event(
         return {}
 
     # Collect ALL buttocks boxes per local frame index (handles multi-person scenes like 12 Years a Slave 00:28:47)
-    boxes_by_local: dict[int, list[tuple[float, list[int]]]] = {}
+    # When full-frame detections exist in the event, drop partial boxes sliced on internal square-tile seams
+    # (x0 ~= vid_w - vid_h or x1 ~= vid_h) so SAM segments the full anatomy contour, not a half-sliced edge.
+    def _is_tile_seam_sliced(bx_val: list[int]) -> bool:
+        if vid_w <= vid_h:
+            return False
+        return abs(bx_val[0] - (vid_w - vid_h)) <= 8 or abs(bx_val[2] - vid_h) <= 8
+
+    raw_by_local: dict[int, list[tuple[float, list[int]]]] = {}
+    has_non_seam = False
     for h in ev_hits:
         li = int(round(float(h["timestamp_sec"]) * fps)) - fi_win_start
         if 0 <= li < len(frames):
@@ -2154,7 +2162,14 @@ def _sam_nvof_buttocks_masks_for_event(
                 max(1, min(vid_h, bx[3])),
             ]
             cf = float(h["conf"])
-            boxes_by_local.setdefault(li, []).append((cf, bx))
+            if not _is_tile_seam_sliced(bx):
+                has_non_seam = True
+            raw_by_local.setdefault(li, []).append((cf, bx))
+    boxes_by_local: dict[int, list[tuple[float, list[int]]]] = {}
+    for li, b_list in raw_by_local.items():
+        filtered = [it for it in b_list if not _is_tile_seam_sliced(it[1])] if has_non_seam else b_list
+        if filtered:
+            boxes_by_local[li] = filtered
     if not boxes_by_local:
         return {}
 
@@ -2180,8 +2195,8 @@ def _sam_nvof_buttocks_masks_for_event(
                     res = sam_model.predict(frames[li], bboxes=[bx], verbose=False, device=0)
                     if res and res[0].masks is not None and len(res[0].masks.data) > 0:
                         m = (res[0].masks.data[0].detach().cpu().numpy() > 0.5)
-                        if m.shape != (vid_h, vid_w):
-                            m = cv2.resize(m.astype(np.uint8), (vid_w, vid_h), interpolation=cv2.INTER_NEAREST) > 0
+                        if m.shape != (mask_h, mask_w):
+                            m = cv2.resize(m.astype(np.uint8), (mask_w, mask_h), interpolation=cv2.INTER_NEAREST) > 0
                         if np.any(m):
                             union_m = m if union_m is None else (union_m | m)
                 if union_m is not None and np.any(union_m):
@@ -2226,14 +2241,16 @@ def _sam_nvof_buttocks_masks_for_event(
 
     max_dist = max(1, int(round(post_sec * fps)))
     try:
+        # Both keyframe masks and NVOF flow are in (mask_h, mask_w) coordinates -> consistent scale
+        # (fixes centroid-jump cutoff during camera tilts AND is 25x faster than warping full-res!)
         prop_masks = propagate_track_masks(
             keyframes,
             len(frames),
             forward,
             backward,
             cuts_merged,
-            vid_h,
-            vid_w,
+            mask_h,
+            mask_w,
             max_distance=max_dist,
             propagation_scale=scale,
         )
