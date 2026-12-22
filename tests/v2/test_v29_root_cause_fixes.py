@@ -73,6 +73,34 @@ def test_clothed_contradiction_regex_blocks_4b_pants_but_keeps_real_bare_buttock
     assert not _CLOTHED_CONTRADICTION_RE.search("completely bare female buttocks, no underwear")
 
 
+def test_shirtless_male_veto_never_vetoes_male_genitalia() -> None:
+    import numpy as np
+    from movie_content_filter.v2.vlm_verifier import LlamaServerVlmVerifier, VlmFrameVerdict
+
+    vlm = LlamaServerVlmVerifier()
+    vlm.verify_frame = lambda *a, **kw: VlmFrameVerdict(  # type: ignore[method-assign]
+        exposed_female_breast=False,
+        exposed_genitalia=False,
+        is_shirtless_male=True,
+        is_clothed_or_non_nude=False,
+        confidence=0.98,
+        reason="bare male torso visible in both panels",
+    )
+    dummy = np.zeros((64, 64, 3), dtype=np.uint8)
+    dec_gen = vlm.verify_track(
+        [(dummy, [0, 0, 32, 32], 0.65), (dummy, [0, 0, 32, 32], 0.60)],
+        det_class="MALE_GENITALIA_EXPOSED",
+    )
+    assert dec_gen.vetoed is False
+    dec_nip = vlm.verify_track(
+        [(dummy, [0, 0, 32, 32], 0.65), (dummy, [0, 0, 32, 32], 0.60)],
+        det_class="NIPPLE_EXPOSED",
+    )
+    assert dec_nip.vetoed is True
+    assert dec_nip.reason == "VLM_SHIRTLESS_MALE_VETO"
+
+
+
 def _make_prune_db(tmp_path, rows: list[tuple]) -> tuple:
     import sqlite3
 

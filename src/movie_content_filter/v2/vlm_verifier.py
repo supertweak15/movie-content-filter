@@ -111,6 +111,10 @@ _CLOTHED_CONTRADICTION_RE = re.compile(
     r"|covered\s+(?:only\s+)?by\s+(?:a\s+)?(?:garment|fabric|clothing|pants|shorts|skirt|dress|underwear|bikini))\b",
     re.IGNORECASE,
 )
+_DARK_INDISTINCT_RE = re.compile(
+    r"\b(?:dark(?:,\s*|\s+)(?:indistinct|shadowy?|blurry|empty|unclear|unidentifiable)|shadowy\s+(?:area|figure|background))\b",
+    re.IGNORECASE,
+)
 
 
 def _is_infant_or_child_reason(text: str) -> bool:
@@ -559,9 +563,20 @@ class LlamaServerVlmVerifier:
                 elapsed_ms=total_ms,
             )
 
-        veto_votes = sum(1 for v in verdicts if v.supports_veto(min_veto_confidence))
+        # VLM_SHIRTLESS_MALE_VETO is ONLY valid for NIPPLE_EXPOSED (male chest misclassified as female breast);
+        # never let "bare male torso" veto MALE_GENITALIA_EXPOSED / FEMALE_GENITALIA_EXPOSED / ANUS_EXPOSED!
+        allow_male_veto = str(det_class or "").upper() == "NIPPLE_EXPOSED"
+
+        def _counts_as_veto(v: VlmFrameVerdict, req_c: float) -> bool:
+            if not v.supports_veto(req_c):
+                return False
+            if v.is_shirtless_male and not allow_male_veto:
+                return False
+            return True
+
+        veto_votes = sum(1 for v in verdicts if _counts_as_veto(v, min_veto_confidence))
         if veto_votes == len(verdicts) and veto_votes > 0:
-            male_votes = sum(1 for v in verdicts if v.is_shirtless_male)
+            male_votes = sum(1 for v in verdicts if v.is_shirtless_male and allow_male_veto)
             reason = "VLM_SHIRTLESS_MALE_VETO" if male_votes > 0 else "VLM_CLOTHED_NONNUDE_VETO"
             return VlmTrackDecision(
                 vetoed=True,
@@ -576,9 +591,9 @@ class LlamaServerVlmVerifier:
             len(verdicts) == 3
             and not any(v.strictly_exposed or v.error for v in verdicts)
             and sum(1 for v in verdicts if v.is_uncertain) == 1
-            and sum(1 for v in verdicts if v.supports_veto(tiebreak_min_conf)) >= 2
+            and sum(1 for v in verdicts if _counts_as_veto(v, tiebreak_min_conf)) >= 2
         ):
-            male_votes = sum(1 for v in verdicts if v.is_shirtless_male and v.supports_veto(tiebreak_min_conf))
+            male_votes = sum(1 for v in verdicts if v.is_shirtless_male and allow_male_veto and _counts_as_veto(v, tiebreak_min_conf))
             reason = "VLM_SHIRTLESS_MALE_VETO" if male_votes > 0 else "VLM_CLOTHED_NONNUDE_VETO"
             return VlmTrackDecision(
                 vetoed=True,
@@ -3193,6 +3208,12 @@ def post_stage3_vlm_prune(
         # strong_intervals so real nudity guards adjacent dark close-ups (e.g. Devil's Advocate 00:58:23)
         # while clothed or uncertain-only FPs (e.g. Mulholland Drive 00:44:51, 21 Jump Street #3) NEVER
         # shield adjacent FPs!
+        from .clip_verifier import enhance_dark_bgr
+
+        def _maybe_brighten_prune(fr_bgr: np.ndarray) -> np.ndarray:
+            lm = float(np.mean(fr_bgr[::8, ::8]))
+            return enhance_dark_bgr(fr_bgr) if (3.0 <= lm < 65.0) else fr_bgr
+
         all_results: list[tuple[dict[str, Any], VlmTrackDecision]] = []
         for p_start in range(0, len(candidates), 16):
             p_items: list[
@@ -3207,13 +3228,13 @@ def post_stage3_vlm_prune(
                 for pk in cand["picks"]:
                     fr = reader.grab(float(pk[2]))
                     if fr is not None:
-                        samples.append((fr, [float(pk[5]), float(pk[6]), float(pk[7]), float(pk[8])], float(pk[4])))
+                        samples.append((_maybe_brighten_prune(fr), [float(pk[5]), float(pk[6]), float(pk[7]), float(pk[8])], float(pk[4])))
                 tb_sample: tuple[np.ndarray, list[float], float] | None = None
                 mpk = cand.get("midpoint_pick")
                 if mpk is not None and len(samples) == 2:
                     fr_mid = reader.grab(float(mpk[0]))
                     if fr_mid is not None:
-                        tb_sample = (fr_mid, list(mpk[1]), float(mpk[2]))
+                        tb_sample = (_maybe_brighten_prune(fr_mid), list(mpk[1]), float(mpk[2]))
                 if samples:
                     p_items.append((cand, samples, tb_sample))
             if not p_items:
@@ -3234,6 +3255,15 @@ def post_stage3_vlm_prune(
             return any(s0 <= i1 + guard_sec and s1 >= i0 - guard_sec for i0, i1 in strong_intervals)
 
         for cand, dec in all_results:
+            # Fail-open guard: never let "dark, indistinct/shadowy/empty" veto a strong Stage 3 track (>=0.72, >=15 dets)
+            if (
+                dec.vetoed
+                and dec.reason == "VLM_CLOTHED_NONNUDE_VETO"
+                and cand["max_conf"] >= 0.72
+                and cand["det_count"] >= 15
+                and any(_DARK_INDISTINCT_RE.search(str(v.reason or "")) for v in dec.frame_verdicts)
+            ):
+                continue
             near_strong = _near_strong_nudity(cand["start_sec"], cand["end_sec"])
             if dec.vetoed and near_strong and dec.reason == "VLM_CLOTHED_NONNUDE_VETO":
                 # Still veto weak clothed/face FPs (e.g. forehead/cheek/suit lapel within ±16s of nudity)
