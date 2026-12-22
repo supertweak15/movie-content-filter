@@ -1,14 +1,19 @@
-# SafeVision Project State (v2.9 Production)
+# SafeVision Project State (v2.9 Production — Batch PAUSED)
 
-**Updated:** 2026-12-18 | **Prod:** `release/portable-v2.3` (pushed to GitHub) | **Tests:** `tests/v2` `65/65` passing
+**Updated:** 2026-12-22 | **Prod:** `release/portable-v2.3` | **Tests:** `tests/v2` `76/76` passing
 
-## 1. Policy & Hardware Constraints
-- **Priority:** `87/87` baseline TPs (`tp-fp-baseline.json`), `31/31` *Eyes Wide Shut* TPs, `SAFEVISION_SAM_BF16=1`, `SAFEVISION_AUTO_UPDATE_MODELS=0`, keep **EraX V1.0**. Precision > raw speed. **Never save outputs/reports to `C:` — always save under `E:\movie-content-filter\reports\`.**
-- **Weights (v2.9 Prod):** `Whisper large-v3-turbo` (`3.8×` faster: `73s` vs `280s`), Native RTX 5070 FP16 TRT `b16` engines (`erax_nsfw_yolo11m_fp16_s512_b16.engine`, `yolo26s-nsfw_v2_fp16_s640_b16.engine` — Stage 3 peak `5.8–6.8 GiB`, zero WDDM paging), `nudenet_640m_fp16_s640_b32.engine`, `R_CockAndBallYolo8x_v1_fp16_s1280_b4.engine`, Hybrid `Qwen3-VL-4B` (`--parallel 6` for Buttocks Verify & Prune) + `Qwen3-VL-8B` (`--parallel 4` for Grounding, `R_CB8x` & `Zoom8B`).
-- **2-Process VRAM Isolation + Live Dashboard Relay:** `full_library_runner.py` launches `v29_post_stage3_worker.py` via `Popen` and relays live `status.json` + `v29_worker_progress.json` every 2.5s to `dashboard-telemetry.json`.
-- **Live Batch Status:** **ACTIVE** — `Run-SafeVision2-FullLibrary.ps1 -SkipKometa` resumed cleanly from `Bronson` (`American Pie 2`, `Basic Instinct`, `Blue Valentine` deployed).
+## 1. Mandatory Policy & Hardware Constraints
+- **MANDATORY LEDGER GATE (EVERY CODE CHANGE):** After **ANY** code/config edit, **ALWAYS** verify against `E:\movie-content-filter\reports\v2-full-library\tp-fp-baseline.json` (`95 TP + 11 PARTIAL = 106` protected positives + `31/31` *Eyes Wide Shut* TPs) and confirm zero confirmed TPs are removed or vetoed.
+- **Hardware & Model Rules:** `SAFEVISION_SAM_BF16=1`, `SAFEVISION_AUTO_UPDATE_MODELS=0`, keep **EraX V1.0**, 2-process VRAM isolation (`v29_post_stage3_worker.py`). Precision > raw speed. **Never save outputs/reports to `C:` — always save under `E:\movie-content-filter\reports\`.**
+- **Weights (v2.9):** `Whisper large-v3-turbo`, RTX 5070 FP16 TRT `b16` engines (`erax_nsfw_yolo11m_fp16_s512_b16.engine`, `yolo26s-nsfw_v2_fp16_s640_b16.engine`), `nudenet_640m_fp16_s640_b32.engine`, `R_CockAndBallYolo8x_v1_fp16_s1280_b4.engine`, Hybrid `Qwen3-VL-4B` (`R_CB8x` pre-screen) + `Qwen3-VL-8B` (Buttocks Verify, Grounding, `R_CB8x`, 2-pass VLM Prune, `Zoom8B`).
+- **Live Batch Status:** **PAUSED** (`full_library_runner.py` stopped). Queue (`safevision-v2-full-library-queue.sqlite`): `61 COMPLETE`, `972 QUEUED` (includes requeued *A Clockwork Orange* & *12 Years a Slave* at `priority=1` + `1` interrupted *Do the Right Thing*), `2 FAILED` (*The Last Duel* dup, *Anna* hash), `1,418 ALREADY_DEPLOYED` (untouched), `20 BLOCKED`, `2,030 SKIPPED`.
 
-## 2. v2.9 Wave 3+4 Speed & Accuracy Verified (*Basic Instinct* 2h 08m HEVC)
-- **Stage 1+2 (`1.7 min`, down from `4.7 min`):** Overlapped `Whisper large-v3-turbo` (`73.5s`) + 2 FPS Discovery (`100.4s`).
-- **Stage 3 (`12.2 min`, down from `~36 min`):** `b16` TRT engines, 12 FPS EraX + 12 FPS YOLO26, `TILED_STRIDE=12` (skip already-detected `>=0.45` frames, 1 FPS bright frames, skip bright zero-hit chunks), SAM `±65%` box clamp, Layer-1 `same_torso_male_pec` guard.
-- **Single-Pass NVDEC `Buttocks + R_CB8x` + Hybrid Phase 2:** NV12 pipe (`2×` less bandwidth) + GPU BT.709 NV12→BGR (`0.15ms/f`), `Qwen3-VL-4B` (`--parallel 6`) fast pre-screen on `R_CB8x` (`reject >=0.90`, escalates exposed/uncertain to `8B`) + `Buttocks Verify` + `VLM Prune`, and `8B` (`--parallel 4`) for Grounding, escalated `R_CB8x`, and `Zoom8B`.
+## 2. Landed Fixes (`76/76` tests)
+1. **Buttocks Contour SAM 2.1 + NVOF & Close-up Screen-Rescue Guard (`fp_filter.py`, `vlm_verifier.py`):** Blocks OpenCLIP TV-screen rescue when `640m` sees `BUTTOCKS_EXPOSED >= 0.35` without `FEMALE_BREAST_EXPOSED` (eliminates *Wolf* `00:02:21–27` full-face smear); confirmed buttocks tracks now segment tightly with SAM 2.1 + NVOF propagation (`post_sec=6.5s`, hard-cut gated, `kernel=401, dilation=18, feather=12`).
+2. **Ledger TP Protection (`vlm_verifier.py`):** Brightens dark prune frames (`3.0 <= luma < 65.0`), dark/indistinct fail-open guard on strong Stage 3 tracks (`>=0.72, >=15` dets), and `VLM_SHIRTLESS_MALE_VETO` restricted strictly to `NIPPLE_EXPOSED`.
+3. **True decoded-PTS `SMART_SEGMENT_COPY_NVENC` (`library_deployer.py`):** `-copyts` + `showinfo` per-frame decoded PTS (`~4.8×` faster Stage 4, `0` B-frame drift).
+4. **Cut-aware holds, VLM Prune precision & Bright-crowd recall (`full_movie_qualifier.py`, `vlm_verifier.py`, `recall_upgrade.py`, `clip_verifier.py`):** Hard-cut stops on holds, `strictly_exposed`-only `strong_intervals` + 3rd-frame midpoint tie-breaker, bright-crowd recall, static-dup carry-forward, thread-local CLAHE.
+
+## 3. Feedback Logs & Ledger (`E:\movie-content-filter\reports\`)
+- `tp-fp-baseline.json` (`635` records: `106` protected positives including *Wolf of Wall Street*, `507` FP, `22` optional).
+- `the-devils-advocate-v29-feedback.md`, `12-years-a-slave-v29-feedback.md`, `21-jump-street-v29-feedback.md`, `wolf-of-wall-street-v29-feedback.md`.

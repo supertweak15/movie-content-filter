@@ -333,4 +333,125 @@ def test_verify_track_midpoint_tiebreaker_on_clothed_plus_uncertain_split() -> N
     assert len(dec4.frame_verdicts) == 3
 
 
+def test_clip_screen_recovery_blocks_closeup_buttocks_without_exposed_breast() -> None:
+    """OpenCLIP TV-screen rescue must not fire on close-up buttocks when 640m sees BUTTOCKS_EXPOSED
+    without FEMALE_BREAST_EXPOSED (prevents Wolf of Wall Street 00:02:21-27 giant full-face smears)."""
+    from dataclasses import dataclass, field
+    import numpy as np
+    from movie_content_filter.v2.fp_filter import FPFilterConfig, recover_degraded_screen_detections
+
+    @dataclass
+    class _FakeScore:
+        full_pos_prob: float = 0.99
+        crop_pos_prob: float = 0.99
+        tv_box: list[int] = field(default_factory=lambda: [30, 20, 130, 80])
+
+    class _FakeClip:
+        def verify_degraded_screen_nudity(self, frame):
+            return _FakeScore()
+
+    # Dark frame with illuminated center
+    frames = [np.zeros((100, 160, 3), dtype=np.uint8) for _ in range(10)]
+    for fr in frames:
+        fr[20:80, 30:130] = 180
+
+    cfg = FPFilterConfig(
+        enable_clip_screen_recovery=True,
+        clip_screen_min_confirmed_frames=1,
+        clip_screen_sample_stride=1,
+    )
+    # 640m sees BUTTOCKS_EXPOSED >= 0.35 and NO FEMALE_BREAST_EXPOSED -> must be blocked
+    dets_buttocks, _, _ = recover_degraded_screen_detections(
+        frames=frames,
+        erax_context_frames={i: 0.5 for i in range(10)},
+        existing_detections=[],
+        yolo26_context_by_frame={},
+        clip_verifier=_FakeClip(),
+        cfg=cfg,
+        verifier_640m_fn=lambda fn: [("BUTTOCKS_EXPOSED", 0.72, [20, 30, 140, 95])],
+    )
+    assert dets_buttocks == []
+
+    # 640m sees BOTH BUTTOCKS_EXPOSED and FEMALE_BREAST_EXPOSED >= 0.35 -> still allowed
+    dets_both, _, _ = recover_degraded_screen_detections(
+        frames=frames,
+        erax_context_frames={i: 0.5 for i in range(10)},
+        existing_detections=[],
+        yolo26_context_by_frame={},
+        clip_verifier=_FakeClip(),
+        cfg=cfg,
+        verifier_640m_fn=lambda fn: [
+            ("BUTTOCKS_EXPOSED", 0.72, [20, 30, 140, 95]),
+            ("FEMALE_BREAST_EXPOSED", 0.55, [40, 20, 80, 50]),
+        ],
+    )
+    assert len(dets_both) > 0
+
+
+def test_post_stage3_verify_and_blur_buttocks_uses_sam_nvof_masks(tmp_path: Path, monkeypatch) -> None:
+    """When _sam_nvof_buttocks_masks_for_event returns tight SAM+NVOF masks, post_stage3_verify_and_blur_buttocks
+    writes those exact propagated masks instead of static rectangles."""
+    import sqlite3
+    import numpy as np
+    from movie_content_filter.v2 import vlm_verifier as vv
+    from movie_content_filter.v2.vlm_verifier import VlmFrameVerdict, post_stage3_verify_and_blur_buttocks
+
+    db = tmp_path / "cache.sqlite"
+    con = sqlite3.connect(str(db))
+    con.executescript(
+        """
+        CREATE TABLE movies (source_fingerprint TEXT PRIMARY KEY, duration_seconds REAL, fps_num INT, fps_den INT, width INT, height INT);
+        CREATE TABLE analysis_runs (run_id TEXT PRIMARY KEY, source_fingerprint TEXT);
+        CREATE TABLE nudity_detections (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT, frame_index INT, timestamp_sec REAL,
+            detector TEXT, class_name TEXT, confidence REAL, x0 REAL, y0 REAL, x1 REAL, y1 REAL, track_id INT, is_keyframe INT
+        );
+        CREATE TABLE frame_masks (
+            run_id TEXT, frame_index INT, pts_ms INT, timestamp_sec REAL, mask_width INT, mask_height INT,
+            mask_encoding TEXT, mask_zlib_bits BLOB, union_x0 INT, union_y0 INT, union_x1 INT, union_y1 INT,
+            blur_kernel INT, safety_dilation INT, feather INT, track_ids_csv TEXT, PRIMARY KEY (run_id, frame_index)
+        );
+        INSERT INTO movies VALUES ('fp1', 60.0, 24, 1, 1920, 800);
+        INSERT INTO analysis_runs VALUES ('r1', 'fp1');
+        """
+    )
+    con.commit()
+    con.close()
+
+    class _FakeVlm:
+        parallel = 1
+        def is_available(self): return True
+        def verify_frame(self, *a, **kw):
+            return VlmFrameVerdict(True, False, False, False, 0.95, reason="bare female buttocks", exposed_female_buttocks=True)
+
+    class _FakeReader:
+        def grab(self, ts):
+            return np.zeros((100, 160, 3), dtype=np.uint8)
+
+    fake_mask = np.zeros((160, 384), dtype=np.bool_)
+    fake_mask[100:155, 100:280] = True
+    monkeypatch.setattr(
+        vv,
+        "_sam_nvof_buttocks_masks_for_event",
+        lambda **kw: {fi: fake_mask for fi in range(40, 90)},
+    )
+
+    res = post_stage3_verify_and_blur_buttocks(
+        movie_path=tmp_path / "dummy.mp4",
+        cache_db=db,
+        run_id="r1",
+        buttocks_hits=[{"timestamp_sec": 2.0, "conf": 0.70, "box": [300.0, 350.0, 1500.0, 790.0]}],
+        vlm=_FakeVlm(),
+        reader=_FakeReader(),
+        use_sam_nvof=True,
+    )
+    assert res["confirmed"] == 1
+    assert res["frames_added"] == 50
+    con = sqlite3.connect(str(db))
+    f_indices = [r[0] for r in con.execute("SELECT frame_index FROM frame_masks ORDER BY frame_index").fetchall()]
+    con.close()
+    assert f_indices == list(range(40, 90))
+
+
+
 

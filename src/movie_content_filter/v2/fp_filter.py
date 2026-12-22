@@ -715,6 +715,12 @@ def recover_degraded_screen_detections(
             has_male_face = any(c == "FACE_MALE" and s >= 0.45 for c, s, _ in dets_640)
             if has_male_face and not has_exposed:
                 return False
+            # v2.9.2: Block giant OpenCLIP TV-screen rescue over close-up buttocks (e.g. Wolf 00:02:21-27)
+            # when 640m sees BUTTOCKS_EXPOSED without exposed breasts; buttocks are segmented tightly by
+            # SAM 2.1 + NVOF in post_stage3_verify_and_blur_buttocks instead of smearing over faces.
+            has_buttocks = any(c == "BUTTOCKS_EXPOSED" and s >= 0.35 for c, s, _ in dets_640)
+            if has_buttocks and not has_exposed:
+                return False
         # Also confirm via chest semantic verifier that the illuminated region is not clothed/male
         if hasattr(clip_verifier, "verify_chest_region"):
             fh, fw = frames[fn].shape[:2]

@@ -2024,6 +2024,170 @@ def _cut_aware_hold_bounds(
     return fi_start, fi_end
 
 
+def _sam_nvof_buttocks_masks_for_event(
+    *,
+    movie_path: Path,
+    ev_hits: Sequence[dict[str, Any]],
+    fps: float,
+    duration_sec: float,
+    vid_w: int,
+    vid_h: int,
+    mask_w: int,
+    mask_h: int,
+    pre_sec: float = 1.5,
+    post_sec: float = 6.5,
+    sam_model: Any | None = None,
+) -> dict[int, np.ndarray]:
+    """Segment confirmed buttocks keyframes with SAM 2.1 and propagate via NVOF across continuous shots.
+
+    Returns a mapping of global ``frame_index -> bool mask (mask_h, mask_w)`` that hugs the buttocks
+    contour through slow camera tilts (e.g. Wolf of Wall Street 00:02:21-00:02:30) without smearing
+    onto faces, and stops cleanly at hard scene cuts. Returns ``{}`` on any unavailable dependency
+    so callers can seamlessly fall back to cut-aware rectangles.
+    """
+    if not ev_hits or not movie_path.exists():
+        return {}
+    try:
+        import torch
+        if not torch.cuda.is_available():
+            return {}
+        from .full_movie_qualifier import (
+            HardwareNvofEngine,
+            Keyframe,
+            SAM_MODEL,
+            propagate_track_masks,
+        )
+    except Exception:
+        return {}
+
+    t_first = min(float(h["timestamp_sec"]) for h in ev_hits)
+    t_last = max(float(h["timestamp_sec"]) for h in ev_hits)
+    fi_win_start = max(0, int(round((t_first - pre_sec) * fps)))
+    fi_win_end = min(max(0, int(round(duration_sec * fps)) - 1), int(round((t_last + post_sec) * fps)))
+    win_len = fi_win_end - fi_win_start + 1
+    if win_len <= 1 or win_len > 900:
+        return {}
+
+    # Decode the local window sequentially via OpenCV
+    cap = cv2.VideoCapture(str(movie_path))
+    if not cap.isOpened():
+        return {}
+    try:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, float(fi_win_start))
+        frames: list[np.ndarray] = []
+        for _ in range(win_len):
+            ok, fr = cap.read()
+            if not ok or fr is None:
+                break
+            frames.append(fr)
+    finally:
+        cap.release()
+    if len(frames) < 2:
+        return {}
+
+    # Map each hit to its best (highest-conf) detection per local frame index
+    best_by_local: dict[int, tuple[float, list[int]]] = {}
+    for h in ev_hits:
+        li = int(round(float(h["timestamp_sec"]) * fps)) - fi_win_start
+        if 0 <= li < len(frames):
+            bx = [int(round(v)) for v in h["box"]]
+            bx = [
+                max(0, min(vid_w - 1, bx[0])),
+                max(0, min(vid_h - 1, bx[1])),
+                max(1, min(vid_w, bx[2])),
+                max(1, min(vid_h, bx[3])),
+            ]
+            cf = float(h["conf"])
+            if li not in best_by_local or cf > best_by_local[li][0]:
+                best_by_local[li] = (cf, bx)
+    if not best_by_local:
+        return {}
+
+    own_sam = sam_model is None
+    if own_sam:
+        try:
+            from ultralytics import SAM
+            sam_model = SAM(str(SAM_MODEL))
+        except Exception:
+            return {}
+
+    keyframes: list[Any] = []
+    try:
+        with torch.inference_mode(), torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+            for li in sorted(best_by_local.keys()):
+                cf, bx = best_by_local[li]
+                res = sam_model.predict(frames[li], bboxes=[bx], verbose=False, device=0)
+                if res and res[0].masks is not None and len(res[0].masks.data) > 0:
+                    m = (res[0].masks.data[0].detach().cpu().numpy() > 0.5)
+                    if m.shape != (vid_h, vid_w):
+                        m = cv2.resize(m.astype(np.uint8), (vid_w, vid_h), interpolation=cv2.INTER_NEAREST) > 0
+                    if np.any(m):
+                        keyframes.append(
+                            Keyframe(
+                                local_index=li,
+                                confidence=cf,
+                                box=bx,
+                                mask=m,
+                                class_name="BUTTOCKS_EXPOSED",
+                            )
+                        )
+    except Exception:
+        return {}
+    finally:
+        if own_sam and sam_model is not None:
+            del sam_model
+            torch.cuda.empty_cache()
+
+    if not keyframes:
+        return {}
+
+    # Compute NVOF optical flow at mask_w x mask_h and augment cuts with fast thumbnail MAD check
+    scale = float(mask_w) / max(1.0, float(vid_w))
+    flow_frames = [cv2.resize(fr, (mask_w, mask_h), interpolation=cv2.INTER_AREA) for fr in frames]
+    nvof = HardwareNvofEngine(mask_w, mask_h)
+    try:
+        forward, backward, cuts, _flow_s = nvof.compute_sequence(flow_frames)
+    except Exception:
+        return {}
+    finally:
+        nvof.close()
+
+    # Reinforce hard scene-cut detection so NVOF never bleeds across shot cuts (e.g. mad >= 18.0)
+    cuts_merged = list(cuts)
+    for i in range(1, len(flow_frames)):
+        if not cuts_merged[i]:
+            mad = float(np.mean(np.abs(flow_frames[i].astype(np.float32) - flow_frames[i - 1].astype(np.float32))))
+            if mad >= 18.0:
+                cuts_merged[i] = True
+
+    max_dist = max(1, int(round(post_sec * fps)))
+    try:
+        prop_masks = propagate_track_masks(
+            keyframes,
+            len(frames),
+            forward,
+            backward,
+            cuts_merged,
+            vid_h,
+            vid_w,
+            max_distance=max_dist,
+            propagation_scale=scale,
+        )
+    except Exception:
+        return {}
+
+    out: dict[int, np.ndarray] = {}
+    for li, pm in enumerate(prop_masks):
+        if pm is not None and np.any(pm):
+            if pm.shape != (mask_h, mask_w):
+                pm_small = cv2.resize(pm.astype(np.uint8), (mask_w, mask_h), interpolation=cv2.INTER_NEAREST) > 0
+            else:
+                pm_small = pm > 0
+            if np.any(pm_small):
+                out[fi_win_start + li] = pm_small
+    return out
+
+
 def post_stage3_verify_and_blur_buttocks(
     *,
     movie_path: Path,
@@ -2034,6 +2198,7 @@ def post_stage3_verify_and_blur_buttocks(
     reader: _ReusedAvFrameReader,
     hold_half_sec: float = 0.55,
     min_admit_confidence: float = 0.80,
+    use_sam_nvof: bool = True,
     out_json: Path | None = None,
 ) -> dict[str, Any]:
     """VLM-gated bare unclothed female buttocks blurring (strictly rejects clothed/bikini/male FPs)."""
@@ -2160,58 +2325,85 @@ def post_stage3_verify_and_blur_buttocks(
                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)",
                     (run_id, f_idx, ts, "trt640m_buttocks_vlm_verified", "BUTTOCKS_EXPOSED", float(h["conf"]), bx[0], bx[1], bx[2], bx[3], tid),
                 )
-                new_mask = np.zeros((mask_h, mask_w), dtype=np.bool_)
-                x1, y1, x2, y2 = bx
-                bw, bh = max(1.0, x2 - x1), max(1.0, y2 - y1)
-                # Cap oversized buttocks boxes (>38% of frame, e.g. Wolf 00:02:21-26) to avoid full-face smears
-                if (bw * bh) / float(max(1, vid_w * vid_h)) > 0.38:
-                    scale_cap = (0.38 * float(vid_w * vid_h) / max(1.0, bw * bh)) ** 0.5
-                    cx, cy = 0.5 * (x1 + x2), 0.5 * (y1 + y2)
-                    bw *= scale_cap
-                    bh *= scale_cap
-                    x1, x2 = cx - 0.5 * bw, cx + 0.5 * bw
-                    y1, y2 = cy - 0.5 * bh, cy + 0.5 * bh
-                ex1 = max(0, int(round((x1 - 0.15 * bw) * sx)))
-                ey1 = max(0, int(round((y1 - 0.15 * bh) * sy)))
-                ex2 = min(mask_w, max(ex1 + 2, int(round((x2 + 0.15 * bw) * sx))))
-                ey2 = min(mask_h, max(ey1 + 2, int(round((y2 + 0.15 * bh) * sy))))
-                new_mask[ey1:ey2, ex1:ex2] = True
 
-                fi_start, fi_end = _cut_aware_hold_bounds(reader, ts, hold_half_sec, fps, duration_sec)
-                for fi in range(fi_start, fi_end + 1):
-                    fts = fi / fps
-                    pts_ms = int(round(fts * 1000.0))
-                    existing = con.execute(
-                        "SELECT mask_width, mask_height, mask_zlib_bits, track_ids_csv "
-                        "FROM frame_masks WHERE run_id=? AND frame_index=?",
-                        (run_id, fi),
-                    ).fetchone()
-                    if existing is not None:
-                        ew, eh, eblob, etids = int(existing[0]), int(existing[1]), existing[2], str(existing[3] or "")
-                        raw_bits = np.unpackbits(np.frombuffer(zlib.decompress(eblob), dtype=np.uint8))[: ew * eh]
-                        cur_m = raw_bits.reshape((eh, ew)).astype(np.bool_)
-                        add_m = (
-                            cv2.resize(new_mask.astype(np.uint8), (ew, eh), interpolation=cv2.INTER_NEAREST).astype(np.bool_)
-                            if (eh, ew) != (mask_h, mask_w)
-                            else new_mask
-                        )
-                        blob, mw, mh, bbox = encode_mask_zlib_bits(cur_m | add_m)
-                        tids_out = f"{etids},{tid}" if etids else str(tid)
-                        con.execute(
-                            "UPDATE frame_masks SET mask_zlib_bits=?, union_x0=?, union_y0=?, union_x1=?, union_y1=?, track_ids_csv=? "
-                            "WHERE run_id=? AND frame_index=?",
-                            (blob, bbox[0], bbox[1], bbox[2], bbox[3], tids_out, run_id, fi),
-                        )
-                    else:
-                        blob, mw, mh, bbox = encode_mask_zlib_bits(new_mask)
-                        con.execute(
-                            "INSERT OR REPLACE INTO frame_masks "
-                            "(run_id, frame_index, pts_ms, timestamp_sec, mask_width, mask_height, mask_encoding, "
-                            "mask_zlib_bits, union_x0, union_y0, union_x1, union_y1, blur_kernel, safety_dilation, feather, track_ids_csv) "
-                            "VALUES (?, ?, ?, ?, ?, ?, 'zlib_packbits_v1', ?, ?, ?, ?, ?, 401, 18, 12, ?)",
-                            (run_id, fi, pts_ms, fts, mw, mh, blob, bbox[0], bbox[1], bbox[2], bbox[3], str(tid)),
-                        )
-                        frames_added += 1
+            sam_masks = (
+                _sam_nvof_buttocks_masks_for_event(
+                    movie_path=movie_path,
+                    ev_hits=ev_hits,
+                    fps=fps,
+                    duration_sec=duration_sec,
+                    vid_w=vid_w,
+                    vid_h=vid_h,
+                    mask_w=mask_w,
+                    mask_h=mask_h,
+                )
+                if use_sam_nvof
+                else {}
+            )
+
+            def _write_frame_mask(fi_val: int, mask_bool: np.ndarray) -> None:
+                nonlocal frames_added
+                fts = fi_val / fps
+                pts_ms = int(round(fts * 1000.0))
+                existing = con.execute(
+                    "SELECT mask_width, mask_height, mask_zlib_bits, track_ids_csv "
+                    "FROM frame_masks WHERE run_id=? AND frame_index=?",
+                    (run_id, fi_val),
+                ).fetchone()
+                if existing is not None:
+                    ew, eh, eblob, etids = int(existing[0]), int(existing[1]), existing[2], str(existing[3] or "")
+                    raw_bits = np.unpackbits(np.frombuffer(zlib.decompress(eblob), dtype=np.uint8))[: ew * eh]
+                    cur_m = raw_bits.reshape((eh, ew)).astype(np.bool_)
+                    add_m = (
+                        cv2.resize(mask_bool.astype(np.uint8), (ew, eh), interpolation=cv2.INTER_NEAREST).astype(np.bool_)
+                        if (eh, ew) != mask_bool.shape
+                        else mask_bool
+                    )
+                    blob, mw, mh, bbox = encode_mask_zlib_bits(cur_m | add_m)
+                    tids_out = f"{etids},{tid}" if etids else str(tid)
+                    con.execute(
+                        "UPDATE frame_masks SET mask_zlib_bits=?, union_x0=?, union_y0=?, union_x1=?, union_y1=?, track_ids_csv=? "
+                        "WHERE run_id=? AND frame_index=?",
+                        (blob, bbox[0], bbox[1], bbox[2], bbox[3], tids_out, run_id, fi_val),
+                    )
+                else:
+                    blob, mw, mh, bbox = encode_mask_zlib_bits(mask_bool)
+                    con.execute(
+                        "INSERT OR REPLACE INTO frame_masks "
+                        "(run_id, frame_index, pts_ms, timestamp_sec, mask_width, mask_height, mask_encoding, "
+                        "mask_zlib_bits, union_x0, union_y0, union_x1, union_y1, blur_kernel, safety_dilation, feather, track_ids_csv) "
+                        "VALUES (?, ?, ?, ?, ?, ?, 'zlib_packbits_v1', ?, ?, ?, ?, ?, 401, 18, 12, ?)",
+                        (run_id, fi_val, pts_ms, fts, mw, mh, blob, bbox[0], bbox[1], bbox[2], bbox[3], str(tid)),
+                    )
+                    frames_added += 1
+
+            if sam_masks:
+                for fi_sam, m_sam in sorted(sam_masks.items()):
+                    _write_frame_mask(fi_sam, m_sam)
+            else:
+                for h in ev_hits:
+                    ts = float(h["timestamp_sec"])
+                    bx = h["box"]
+                    new_mask = np.zeros((mask_h, mask_w), dtype=np.bool_)
+                    x1, y1, x2, y2 = bx
+                    bw, bh = max(1.0, x2 - x1), max(1.0, y2 - y1)
+                    # Cap oversized buttocks boxes (>38% of frame, e.g. Wolf 00:02:21-26) to avoid full-face smears
+                    if (bw * bh) / float(max(1, vid_w * vid_h)) > 0.38:
+                        scale_cap = (0.38 * float(vid_w * vid_h) / max(1.0, bw * bh)) ** 0.5
+                        cx, cy = 0.5 * (x1 + x2), 0.5 * (y1 + y2)
+                        bw *= scale_cap
+                        bh *= scale_cap
+                        x1, x2 = cx - 0.5 * bw, cx + 0.5 * bw
+                        y1, y2 = cy - 0.5 * bh, cy + 0.5 * bh
+                    ex1 = max(0, int(round((x1 - 0.15 * bw) * sx)))
+                    ey1 = max(0, int(round((y1 - 0.15 * bh) * sy)))
+                    ex2 = min(mask_w, max(ex1 + 2, int(round((x2 + 0.15 * bw) * sx))))
+                    ey2 = min(mask_h, max(ey1 + 2, int(round((y2 + 0.15 * bh) * sy))))
+                    new_mask[ey1:ey2, ex1:ex2] = True
+
+                    fi_start, fi_end = _cut_aware_hold_bounds(reader, ts, hold_half_sec, fps, duration_sec)
+                    for fi in range(fi_start, fi_end + 1):
+                        _write_frame_mask(fi, new_mask)
 
     con.commit()
     con.close()
