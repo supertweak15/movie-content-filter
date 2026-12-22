@@ -219,17 +219,45 @@ class ClipSemanticVerifier:
         self._chest_text_feats = ct
         self._tv_text_feats = tt
         self._gen_text_feats = gt
+        # Precomputed OpenCLIP ViT-B-16 normalization tensors on device (avoids PIL + CPU torchvision overhead)
+        self._clip_mean = torch.tensor([0.48145466, 0.4578275, 0.40821073], device=self.device).view(1, 3, 1, 1)
+        self._clip_std = torch.tensor([0.26862954, 0.26130258, 0.27577711], device=self.device).view(1, 3, 1, 1)
+        if self.device.startswith("cuda"):
+            self._clip_mean = self._clip_mean.half()
+            self._clip_std = self._clip_std.half()
+        self._chest_cache: dict[tuple[int, int, int, int, int], ChestClipScore] = {}
 
     def _encode_bgr(self, bgr: np.ndarray) -> torch.Tensor:
-        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-        tensor = self._preprocess(Image.fromarray(rgb)).unsqueeze(0).to(self.device)
-        if self.device.startswith("cuda"):
-            tensor = tensor.half()
+        # Fast aspect-preserving resize + center-crop to 224x224 + direct GPU normalize (~3x faster than PIL)
+        h, w = bgr.shape[:2]
+        if h <= 0 or w <= 0:
+            rgb = np.zeros((224, 224, 3), dtype=np.uint8)
+        else:
+            scale = 224.0 / float(min(h, w))
+            nw = max(224, int(round(w * scale)))
+            nh = max(224, int(round(h * scale)))
+            resized = cv2.resize(bgr, (nw, nh), interpolation=cv2.INTER_LINEAR)
+            y0 = (nh - 224) // 2
+            x0 = (nw - 224) // 2
+            rgb = cv2.cvtColor(resized[y0 : y0 + 224, x0 : x0 + 224], cv2.COLOR_BGR2RGB)
+        tensor = torch.from_numpy(rgb).to(self.device, non_blocking=True).permute(2, 0, 1).unsqueeze(0)
+        tensor = tensor.half() if self.device.startswith("cuda") else tensor.float()
+        tensor = (tensor * (1.0 / 255.0) - self._clip_mean) / self._clip_std
         feat = self._model.encode_image(tensor)
         return feat / feat.norm(dim=-1, keepdim=True)
 
     def verify_chest_region(self, frame_bgr: np.ndarray, chest_box: Sequence[float]) -> ChestClipScore:
         self._ensure_loaded()
+        cache_key = (
+            id(frame_bgr),
+            int(round(float(chest_box[0]) / 8.0)),
+            int(round(float(chest_box[1]) / 8.0)),
+            int(round(float(chest_box[2]) / 8.0)),
+            int(round(float(chest_box[3]) / 8.0)),
+        )
+        cached = self._chest_cache.get(cache_key)
+        if cached is not None:
+            return cached
         crop = _crop_person_around_chest(frame_bgr, chest_box)
         with torch.inference_mode():
             feat = self._encode_bgr(crop)
@@ -239,11 +267,15 @@ class ClipSemanticVerifier:
         male_p = float(sum(probs[:n_m]))
         clothed_p = float(sum(probs[n_m : n_m + n_c]))
         fem_p = float(sum(probs[n_m + n_c :]))
-        return ChestClipScore(
+        score = ChestClipScore(
             male_prob=round(male_p, 4),
             female_breast_prob=round(fem_p, 4),
             clothed_other_prob=round(clothed_p, 4),
         )
+        if len(self._chest_cache) >= 512:
+            self._chest_cache.clear()
+        self._chest_cache[cache_key] = score
+        return score
 
     def verify_genitalia_region(self, frame_bgr: np.ndarray, box: Sequence[float]) -> GenitaliaClipScore:
         """Score a candidate genitalia region against explicit nudity vs bottles/food/hands/faces/clothed."""

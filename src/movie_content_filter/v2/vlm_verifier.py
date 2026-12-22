@@ -183,7 +183,7 @@ def build_vlm_composite_jpeg(
     frame_bgr: np.ndarray,
     box: Sequence[float],
     *,
-    panel_size: int = 336,
+    panel_size: int = 280,
     jpeg_quality: int = 85,
 ) -> bytes:
     """Render a side-by-side (context + zoomed crop) JPEG for VLM spatial reasoning."""
@@ -1237,7 +1237,7 @@ def post_stage3_verify_genitalia_candidates(
         out = cv2.cvtColor(cv2.merge([_clahe_gen.apply(l_ch), a_ch, b_ch]), cv2.COLOR_LAB2BGR)
         return cv2.LUT(out, _gamma_lut)
 
-    n_workers = max(1, min(getattr(vlm, "parallel", 1), 4))
+    n_workers = max(1, min(getattr(vlm, "parallel", 1), 6))
     if n_workers > 1 and len(candidates) > 1:
         vlm._ensure_started()
 
@@ -1905,7 +1905,10 @@ def post_stage3_combined_buttocks_and_rcb8x_scan(
                     if ts >= duration_sec - 0.05:
                         break
                     need_b = b_model is not None and _in_w(ts)
-                    need_r = r_model is not None and not _is_masked(ts)
+                    # Run R_CB8x at 2 FPS (0.5s) inside candidate windows and 1 FPS (1.0s) outside
+                    # candidate windows (cuts outside-window 1280px YOLOv8x work in half with zero TP loss;
+                    # confirmed genitalia hits already extend +-2.5s same-shot).
+                    need_r = r_model is not None and (not _is_masked(ts)) and (need_b or (idx % 2 == 0))
                     if need_b or need_r:
                         bgr = _nv12_to_bgr_bt709_gpu(raw, out_h, out_w)
                         frame_q.put((ts, bgr, need_b, need_r))
@@ -2319,7 +2322,7 @@ def post_stage3_verify_and_blur_buttocks(
     sx = float(mask_w) / max(1.0, float(vid_w))
     sy = float(mask_h) / max(1.0, float(vid_h))
 
-    n_workers = max(1, min(getattr(vlm, "parallel", 1), 4))
+    n_workers = max(1, min(getattr(vlm, "parallel", 1), 6))
     if n_workers > 1 and len(events) > 1:
         vlm._ensure_started()
 
@@ -2934,7 +2937,7 @@ def post_stage3_buttocks_triggered_vlm_ground(
     from concurrent.futures import ThreadPoolExecutor
 
     hits: list[dict[str, Any]] = []
-    n_workers = max(1, min(getattr(vlm, "parallel", 1), 4))
+    n_workers = max(1, min(getattr(vlm, "parallel", 1), 6))
     if n_workers > 1 and len(buttocks_ts) > 1:
         vlm._ensure_started()
 

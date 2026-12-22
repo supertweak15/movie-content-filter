@@ -176,10 +176,16 @@ def run_tiled_pass(
         ctx_cnt = len(y26_context_by_frame.get(fi, ()))
         ff_dets = [d for d in enhanced_per_frame.get(fi, ()) if d.spatial_candidate]
         is_crowd_or_multi = (ctx_cnt >= 6) or (len(ff_dets) >= 2)
-        if (pos % 2 == 1) and _frame_luma(fi) >= 85.0 and not is_crowd_or_multi:
-            if prev_t_fi >= 0:
-                tiled_static_follow.setdefault(prev_t_fi, []).append(fi)
-            continue
+        fluma = _frame_luma(fi)
+        if fluma >= 85.0 and not is_crowd_or_multi:
+            # Bright single/duo dialogue frames with zero full-frame hits subsample to 0.5 FPS (pos%4),
+            # while bright frames with hits or multi-person context subsample to 1 FPS (pos%2);
+            # skipped frames carry forward via tiled_static_follow.
+            skip_bright = (pos % 4 != 0) if (not ff_dets and ctx_cnt <= 2) else (pos % 2 == 1)
+            if skip_bright:
+                if prev_t_fi >= 0:
+                    tiled_static_follow.setdefault(prev_t_fi, []).append(fi)
+                continue
         th = cv2.resize(cv2.cvtColor(frames[fi], cv2.COLOR_BGR2GRAY), (64, 36), interpolation=cv2.INTER_AREA).astype(np.float32)
         frame_motion = float(np.mean(np.abs(th - prev_t_thumb))) if prev_t_thumb is not None else 99.0
         # Skip redundant 6-tile pass when >=2 strong hits (>=0.55) with low/moderate motion (<12.0)

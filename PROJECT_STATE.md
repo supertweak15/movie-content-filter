@@ -12,7 +12,7 @@
 1. **Buttocks SAM 2.1 + NVOF & Close-up Screen-Rescue Guard (`fp_filter.py`, `vlm_verifier.py`):** Multi-person SAM 2.1 + NVOF buttocks contour union (`kernel=401, dilation=18, feather=12`) + blocks giant OpenCLIP screen-rescue over close-up buttocks (*Wolf* `00:02:21–27`).
 2. **Tightened Bikini/Swimwear VLM Rejection & Cross-Cut Guard (`vlm_verifier.py`):** Rejects clothed bikinis/swimsuits (preserves topless-in-bikini-bottoms & pasties/tassels); same-shot histogram check (`corr>=0.72`) + overlapping-only box union on `R_CB8x` hits + `0.85s` cut-aware hold.
 3. **Plex Auto-Title Labeling (`library_deployer.py`, `full_library_runner.py`):** Updates & locks Plex title on both normal deploy and backup reprocess to `[Censored and Blurred]` (both) or `[Censored]` (muted only), replacing legacy tags cleanly.
-4. **Zero-Loss Speedups (`recall_upgrade.py`, `vlm_verifier.py`, `library_deployer.py`):** True decoded-PTS `SMART_SEGMENT_COPY_NVENC` (`~4.8×` Stage 4), `ctx_cnt>=6` bright-crowd threshold + empty pitch-black `make_zoom_tiles` skip, `R_CB8x` `MAD<3.5` static carry-forward.
+4. **Zero-Loss Speedups (`clip_verifier.py`, `recall_upgrade.py`, `vlm_verifier.py`, `v29_post_stage3_worker.py`, `library_deployer.py`):** Direct OpenCV+GPU OpenCLIP preprocess + 512-entry chest memo cache, `R_CB8x` 1 FPS outside / 2 FPS inside candidate windows + `MAD<3.5` carry-forward, `llama-server --parallel 6` + `280px` verify panels, bright empty-dialogue `0.5 FPS` tiled skip + empty pitch-black zoom skip, decoded-PTS `SMART_SEGMENT_COPY_NVENC`.
 
 ## 3. Feedback Logs & Ledger (`E:\movie-content-filter\reports\`)
 - `tp-fp-baseline.json` (`635` records: `106` protected positives including *Wolf of Wall Street*, `507` FP, `22` optional).

@@ -228,7 +228,7 @@ def _run_phase2(args: argparse.Namespace) -> int:
                 n_gpu_layers=99,
                 offload_mmproj=True,
                 ctx_size=1280,
-                parallel=5,
+                parallel=6,
             ) as vlm8:
                 _write_worker_progress(
                     qual_dir,
