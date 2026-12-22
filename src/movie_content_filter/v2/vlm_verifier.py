@@ -1378,11 +1378,25 @@ def post_stage3_verify_genitalia_candidates(
             sx = float(mask_w) / max(1.0, float(vid_w))
             sy = float(mask_h) / max(1.0, float(vid_h))
             chosen_ts = float(chosen_h["timestamp_sec"])
+            chosen_fr = reader.grab(chosen_ts)
+            chosen_hist = None
+            if chosen_fr is not None:
+                hsv_c = cv2.cvtColor(cv2.resize(chosen_fr, (160, 90)), cv2.COLOR_BGR2HSV)
+                chosen_hist = cv2.calcHist([hsv_c], [0, 1], None, [16, 16], [0, 180, 0, 256])
+                cv2.normalize(chosen_hist, chosen_hist)
             for h in hits:
                 ts = float(h["timestamp_sec"])
-                # Never paint distant unverified hits from another scene (e.g. >3.0s away from confirmed hit)
-                if abs(ts - chosen_ts) > 3.0:
+                # Never paint unverified hits from another scene (must be <=2.5s AND same shot!)
+                if abs(ts - chosen_ts) > 2.5:
                     continue
+                if chosen_hist is not None and abs(ts - chosen_ts) > 0.05:
+                    h_fr = reader.grab(ts)
+                    if h_fr is not None:
+                        hsv_h = cv2.cvtColor(cv2.resize(h_fr, (160, 90)), cv2.COLOR_BGR2HSV)
+                        h_hist = cv2.calcHist([hsv_h], [0, 1], None, [16, 16], [0, 180, 0, 256])
+                        cv2.normalize(h_hist, h_hist)
+                        if float(cv2.compareHist(chosen_hist, h_hist, cv2.HISTCMP_CORREL)) < 0.72:
+                            continue
                 f_idx = int(round(ts * fps))
                 bx = [float(v) for v in h["box"]]
                 con.execute(
@@ -1844,7 +1858,7 @@ def post_stage3_combined_buttocks_and_rcb8x_scan(
     r_tile_meta: list[tuple[float, float]] = []
     r_static_follow: dict[float, list[float]] = {}
     r_scanned = 0
-    active_rcb_tile_conf = min(float(rcb_conf), 0.30)
+    active_rcb_tile_conf = min(float(rcb_conf), 0.50)
 
     def _flush_b32() -> None:
         if not b_canvases or b_model is None:
@@ -3008,16 +3022,15 @@ def post_stage3_buttocks_triggered_vlm_ground(
         res_full = vlm.ground_frame(fr_v)
         boxes_all = list(res_full.get("boxes") or [])
         desc_full = str(res_full.get("description") or "")
-        # On wide multi-person nudity frames (e.g. 2.4:1 courtyard crowd shots), run 3-column
-        # body-band zoomed grounding (y=25%..100%, 3 overlapping horizontal thirds) so small
-        # side-profile breasts/genitalia on left/center/right subjects are grounded at ~2.6x zoom.
+        # On wide multi-person nudity frames (e.g. 2.4:1 courtyard crowd shots), run 2-half
+        # body-band zoomed grounding (y=25%..100%, left/right halves) on 1.0s cadence so small
+        # side-profile breasts/genitalia are caught without 4x VLM slowdown.
         fh_v, fw_v = fr_v.shape[:2]
-        if (fw_v / max(1.0, float(fh_v))) >= 1.6 and _multi_person_re.search(desc_full):
+        if (fw_v / max(1.0, float(fh_v))) >= 1.6 and _multi_person_re.search(desc_full) and (int(round(ts_v * 2)) % 2 == 0):
             oy_band = int(round(fh_v * 0.25))
             col_spans = (
-                (0, int(round(fw_v * 0.38))),
-                (int(round(fw_v * 0.31)), int(round(fw_v * 0.69))),
-                (int(round(fw_v * 0.56)), int(round(fw_v * 0.94))),
+                (0, int(round(fw_v * 0.55))),
+                (int(round(fw_v * 0.45)), fw_v),
             )
             for ox_crop, ex_crop in col_spans:
                 crop_img = fr_v[oy_band:fh_v, ox_crop:ex_crop]
