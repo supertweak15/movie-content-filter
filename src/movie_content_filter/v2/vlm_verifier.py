@@ -1791,8 +1791,11 @@ def post_stage3_combined_buttocks_and_rcb8x_scan(
     r_raw_hits: list[dict[str, Any]] = []
     r_batch_frames: list[np.ndarray] = []
     r_batch_ts: list[float] = []
+    r_tile_frames: list[np.ndarray] = []
+    r_tile_meta: list[tuple[float, float]] = []
     r_static_follow: dict[float, list[float]] = {}
     r_scanned = 0
+    active_rcb_tile_conf = min(float(rcb_conf), 0.30)
 
     def _flush_b32() -> None:
         if not b_canvases or b_model is None:
@@ -1818,6 +1821,28 @@ def post_stage3_combined_buttocks_and_rcb8x_scan(
                     )
         b_canvases.clear()
         b_meta.clear()
+
+    def _flush_rcb_tiles() -> None:
+        if not r_tile_frames or r_model is None:
+            return
+        results = r_model.predict(
+            r_tile_frames, imgsz=rcb_imgsz, conf=active_rcb_tile_conf, verbose=False, device=0, **r_fp16_kw
+        )
+        for (ts_val, src_ox), res in zip(r_tile_meta, results):
+            if res.boxes is not None and len(res.boxes) > 0:
+                r_ts = round(ts_val, 2)
+                for b in res.boxes:
+                    hit_conf = round(float(b.conf.item()), 3)
+                    x1, y1, x2, y2 = b.xyxy[0].tolist()
+                    hit_box = [
+                        round(max(0.0, min(float(vid_w), float(x1) + src_ox)), 1),
+                        round(max(0.0, min(float(vid_h), float(y1))), 1),
+                        round(max(0.0, min(float(vid_w), float(x2) + src_ox)), 1),
+                        round(max(0.0, min(float(vid_h), float(y2))), 1),
+                    ]
+                    r_raw_hits.append({"timestamp_sec": r_ts, "conf": hit_conf, "box": hit_box})
+        r_tile_frames.clear()
+        r_tile_meta.clear()
 
     def _flush_rcb() -> None:
         if not r_batch_frames or r_model is None:
@@ -1943,6 +1968,20 @@ def post_stage3_combined_buttocks_and_rcb8x_scan(
                         b_meta.append((ts, 0.0, 0.0, tile_scale, 0.0, 0.0))
                         b_canvases.append(cv2.resize(fr[:, vid_w - vid_h :], (640, 640), interpolation=cv2.INTER_AREA))
                         b_meta.append((ts, float(vid_w - vid_h), 0.0, tile_scale, 0.0, 0.0))
+                        # Also scan tiled R_CB8x inside active nudity windows even when another person
+                        # in the frame is already masked (catches distant/side-profile male genitalia
+                        # on multi-person scenes like 12 Years a Slave 00:28:47 & Wolf 01:02:07).
+                        if r_model is not None:
+                            r_tile_frames.append(fr[:, :vid_h])
+                            r_tile_meta.append((ts, 0.0))
+                            r_tile_frames.append(fr[:, vid_w - vid_h :])
+                            r_tile_meta.append((ts, float(vid_w - vid_h)))
+                            if vid_w >= int(round(vid_h * 1.8)):
+                                mid_ox = (vid_w - vid_h) // 2
+                                r_tile_frames.append(fr[:, mid_ox : mid_ox + vid_h])
+                                r_tile_meta.append((ts, float(mid_ox)))
+                            if len(r_tile_frames) >= r_batch_size:
+                                _flush_rcb_tiles()
                     if len(b_canvases) >= 30:
                         _flush_b32()
             if need_r:
@@ -1957,6 +1996,7 @@ def post_stage3_combined_buttocks_and_rcb8x_scan(
                     if len(r_batch_frames) >= r_batch_size:
                         _flush_rcb()
         _flush_b32()
+        _flush_rcb_tiles()
         _flush_rcb()
     finally:
         stop_ev.set()
@@ -2773,8 +2813,8 @@ def post_stage3_targeted_vlm_recovery(
                 ey2 = min(mask_h, max(ey1 + 2, int(round((y2 + 0.20 * bh) * sy))))
                 new_mask[ey1:ey2, ex1:ex2] = True
 
-            fi_start = int(round(max(0.0, ts - hold_half_sec) * fps))
-            fi_end = int(round(min(duration_sec, ts + hold_half_sec) * fps))
+            eff_hold = max(float(hold_half_sec), 0.85)
+            fi_start, fi_end = _cut_aware_hold_bounds(reader, ts, eff_hold, fps, duration_sec)
             for fi in range(fi_start, fi_end + 1):
                 fts = fi / fps
                 pts_ms = int(round(fts * 1000.0))
@@ -2908,9 +2948,36 @@ def post_stage3_buttocks_triggered_vlm_ground(
     if n_workers > 1 and len(buttocks_ts) > 1:
         vlm._ensure_started()
 
+    _multi_person_re = re.compile(r"\b(?:individuals|people|women|men|figures|group|several)\b", re.IGNORECASE)
+
     def _eval_bgnd(item: tuple[float, np.ndarray]) -> tuple[float, dict[str, Any]]:
         ts_v, fr_v = item
-        return ts_v, vlm.ground_frame(fr_v)
+        res_full = vlm.ground_frame(fr_v)
+        boxes_all = list(res_full.get("boxes") or [])
+        desc_full = str(res_full.get("description") or "")
+        # On wide multi-person nudity frames (e.g. 2.4:1 courtyard crowd shots), also run
+        # 2-half zoomed grounding so small/side-profile anatomy on left/right subjects is not missed.
+        fh_v, fw_v = fr_v.shape[:2]
+        if (fw_v / max(1.0, float(fh_v))) >= 1.6 and _multi_person_re.search(desc_full):
+            left_w = int(round(fw_v * 0.55))
+            right_ox = int(round(fw_v * 0.45))
+            for ox_crop, crop_img in ((0, fr_v[:, :left_w]), (right_ox, fr_v[:, right_ox:])):
+                sub = vlm.ground_frame(crop_img)
+                for sb in (sub.get("boxes") or []):
+                    sbx = sb.get("box")
+                    if sbx and len(sbx) == 4:
+                        boxes_all.append(
+                            {
+                                "norm_class": sb["norm_class"],
+                                "box": [
+                                    max(0.0, min(float(fw_v), float(sbx[0]) + ox_crop)),
+                                    max(0.0, min(float(fh_v), float(sbx[1]))),
+                                    max(0.0, min(float(fw_v), float(sbx[2]) + ox_crop)),
+                                    max(0.0, min(float(fh_v), float(sbx[3]))),
+                                ],
+                            }
+                        )
+        return ts_v, {"boxes": boxes_all, "description": desc_full}
 
     for b_start in range(0, len(buttocks_ts), 16):
         g_items: list[tuple[float, np.ndarray]] = []
@@ -2960,8 +3027,8 @@ def post_stage3_buttocks_triggered_vlm_ground(
                 ey2 = min(mask_h, max(ey1 + 2, int(round((y2 + 0.12 * bh) * sy))))
                 new_mask[ey1:ey2, ex1:ex2] = True
 
-            fi_start = int(round(max(0.0, ts - hold_half_sec) * fps))
-            fi_end = int(round(min(duration_sec, ts + hold_half_sec) * fps))
+            eff_hold = max(float(hold_half_sec), 0.85)
+            fi_start, fi_end = _cut_aware_hold_bounds(reader, ts, eff_hold, fps, duration_sec)
             for fi in range(fi_start, fi_end + 1):
                 fts = fi / fps
                 pts_ms = int(round(fts * 1000.0))
