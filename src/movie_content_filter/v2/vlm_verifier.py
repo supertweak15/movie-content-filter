@@ -1265,39 +1265,6 @@ def post_stage3_verify_genitalia_candidates(
                 )
             ]
             g_desc = str(g.get("description") or "")
-            # Zoomed local crop fallback: if full-frame grounding missed a small/side-profile
-            # genitalia detection (e.g. 12 Years a Slave 00:28:47 far-left standing man), crop
-            # ~3.5x around the R_CB8x candidate box and re-run ground_genitalia_frame.
-            if not g_boxes:
-                fh_g, fw_g = fr_enh.shape[:2]
-                cx_g = 0.5 * (rx1 + rx2)
-                cy_g = 0.5 * (ry1 + ry2)
-                zw = max(440.0, (rx2 - rx1) * 3.5)
-                zh = max(480.0, (ry2 - ry1) * 3.5)
-                zx1 = max(0, int(round(cx_g - 0.5 * zw)))
-                zy1 = max(0, int(round(cy_g - 0.5 * zh)))
-                zx2 = min(fw_g, int(round(cx_g + 0.5 * zw)))
-                zy2 = min(fh_g, int(round(cy_g + 0.5 * zh)))
-                if (zx2 - zx1) >= 64 and (zy2 - zy1) >= 64:
-                    gz = vlm.ground_genitalia_frame(fr_enh[zy1:zy2, zx1:zx2], max_dim=768)
-                    z_mapped = []
-                    for zb in (gz.get("boxes") or []):
-                        zbx = zb.get("box")
-                        if zbx and len(zbx) == 4:
-                            mb = [
-                                max(0.0, min(float(fw_g), float(zbx[0]) + zx1)),
-                                max(0.0, min(float(fh_g), float(zbx[1]) + zy1)),
-                                max(0.0, min(float(fw_g), float(zbx[2]) + zx1)),
-                                max(0.0, min(float(fh_g), float(zbx[3]) + zy1)),
-                            ]
-                            if (
-                                min(rx2 + r_pad_x, mb[2]) > max(rx1 - r_pad_x, mb[0])
-                                and min(ry2 + r_pad_y, mb[3]) > max(ry1 - r_pad_y, mb[1])
-                            ):
-                                z_mapped.append({"label": zb.get("label", "male_genitalia"), "norm_class": zb["norm_class"], "box": mb})
-                    if z_mapped:
-                        g_boxes = z_mapped
-                        g_desc = str(gz.get("description") or g_desc)
             last_desc = g_desc
             checked_samples.append(
                 {
@@ -1854,11 +1821,8 @@ def post_stage3_combined_buttocks_and_rcb8x_scan(
     r_raw_hits: list[dict[str, Any]] = []
     r_batch_frames: list[np.ndarray] = []
     r_batch_ts: list[float] = []
-    r_tile_frames: list[np.ndarray] = []
-    r_tile_meta: list[tuple[float, float]] = []
     r_static_follow: dict[float, list[float]] = {}
     r_scanned = 0
-    active_rcb_tile_conf = min(float(rcb_conf), 0.50)
 
     def _flush_b32() -> None:
         if not b_canvases or b_model is None:
@@ -1884,32 +1848,6 @@ def post_stage3_combined_buttocks_and_rcb8x_scan(
                     )
         b_canvases.clear()
         b_meta.clear()
-
-    def _flush_rcb_tiles() -> None:
-        if not r_tile_frames or r_model is None:
-            return
-        for bi in range(0, len(r_tile_frames), max(1, r_batch_size)):
-            chunk_f = r_tile_frames[bi : bi + max(1, r_batch_size)]
-            chunk_m = r_tile_meta[bi : bi + max(1, r_batch_size)]
-            results = r_model.predict(
-                chunk_f, imgsz=rcb_imgsz, conf=active_rcb_tile_conf, verbose=False, device=0, **r_fp16_kw
-            )
-            for (ts_val, src_ox), res in zip(chunk_m, results):
-                if res.boxes is not None and len(res.boxes) > 0:
-                    r_ts = round(ts_val, 2)
-                    for b in res.boxes:
-                        hit_conf = round(float(b.conf.item()), 3)
-                        x1, y1, x2, y2 = b.xyxy[0].tolist()
-                        hx1 = round(max(0.0, min(float(vid_w), float(x1) + src_ox)), 1)
-                        hy1 = round(max(0.0, min(float(vid_h), float(y1))), 1)
-                        hx2 = round(max(0.0, min(float(vid_w), float(x2) + src_ox)), 1)
-                        hy2 = round(max(0.0, min(float(vid_h), float(y2))), 1)
-                        # Reject giant spurious close-up boxes (>15% of frame) on wide tiled shots
-                        if ((hx2 - hx1) * (hy2 - hy1)) / float(max(1, vid_w * vid_h)) > 0.15:
-                            continue
-                        r_raw_hits.append({"timestamp_sec": r_ts, "conf": hit_conf, "box": [hx1, hy1, hx2, hy2]})
-        r_tile_frames.clear()
-        r_tile_meta.clear()
 
     def _flush_rcb() -> None:
         if not r_batch_frames or r_model is None:
@@ -2035,24 +1973,10 @@ def post_stage3_combined_buttocks_and_rcb8x_scan(
                         b_meta.append((ts, 0.0, 0.0, tile_scale, 0.0, 0.0))
                         b_canvases.append(cv2.resize(fr[:, vid_w - vid_h :], (640, 640), interpolation=cv2.INTER_AREA))
                         b_meta.append((ts, float(vid_w - vid_h), 0.0, tile_scale, 0.0, 0.0))
-                        # Also scan tiled R_CB8x inside active nudity windows even when another person
-                        # in the frame is already masked (catches distant/side-profile male genitalia
-                        # on multi-person scenes like 12 Years a Slave 00:28:47 & Wolf 01:02:07).
-                        if r_model is not None:
-                            r_tile_frames.append(fr[:, :vid_h])
-                            r_tile_meta.append((ts, 0.0))
-                            r_tile_frames.append(fr[:, vid_w - vid_h :])
-                            r_tile_meta.append((ts, float(vid_w - vid_h)))
-                            if vid_w >= int(round(vid_h * 1.8)):
-                                mid_ox = (vid_w - vid_h) // 2
-                                r_tile_frames.append(fr[:, mid_ox : mid_ox + vid_h])
-                                r_tile_meta.append((ts, float(mid_ox)))
-                            if len(r_tile_frames) >= r_batch_size:
-                                _flush_rcb_tiles()
                     if len(b_canvases) >= 30:
                         _flush_b32()
             if need_r:
-                if r_prev_thumb is not None and (ts - r_prev_ts) <= 2.0 and float(np.mean(np.abs(thumb - r_prev_thumb))) < 2.0:
+                if r_prev_thumb is not None and (ts - r_prev_ts) <= 2.5 and float(np.mean(np.abs(thumb - r_prev_thumb))) < 3.5:
                     r_static_follow.setdefault(round(r_prev_ts, 2), []).append(round(ts, 2))
                 else:
                     r_prev_thumb = thumb
@@ -2063,7 +1987,6 @@ def post_stage3_combined_buttocks_and_rcb8x_scan(
                     if len(r_batch_frames) >= r_batch_size:
                         _flush_rcb()
         _flush_b32()
-        _flush_rcb_tiles()
         _flush_rcb()
     finally:
         stop_ev.set()
@@ -3015,43 +2938,9 @@ def post_stage3_buttocks_triggered_vlm_ground(
     if n_workers > 1 and len(buttocks_ts) > 1:
         vlm._ensure_started()
 
-    _multi_person_re = re.compile(r"\b(?:individuals|people|women|men|figures|group|several)\b", re.IGNORECASE)
-
     def _eval_bgnd(item: tuple[float, np.ndarray]) -> tuple[float, dict[str, Any]]:
         ts_v, fr_v = item
-        res_full = vlm.ground_frame(fr_v)
-        boxes_all = list(res_full.get("boxes") or [])
-        desc_full = str(res_full.get("description") or "")
-        # On wide multi-person nudity frames (e.g. 2.4:1 courtyard crowd shots), run 2-half
-        # body-band zoomed grounding (y=25%..100%, left/right halves) on 1.0s cadence so small
-        # side-profile breasts/genitalia are caught without 4x VLM slowdown.
-        fh_v, fw_v = fr_v.shape[:2]
-        if (fw_v / max(1.0, float(fh_v))) >= 1.6 and _multi_person_re.search(desc_full) and (int(round(ts_v * 2)) % 2 == 0):
-            oy_band = int(round(fh_v * 0.25))
-            col_spans = (
-                (0, int(round(fw_v * 0.55))),
-                (int(round(fw_v * 0.45)), fw_v),
-            )
-            for ox_crop, ex_crop in col_spans:
-                crop_img = fr_v[oy_band:fh_v, ox_crop:ex_crop]
-                if crop_img.shape[0] < 64 or crop_img.shape[1] < 64:
-                    continue
-                sub = vlm.ground_frame(crop_img)
-                for sb in (sub.get("boxes") or []):
-                    sbx = sb.get("box")
-                    if sbx and len(sbx) == 4:
-                        boxes_all.append(
-                            {
-                                "norm_class": sb["norm_class"],
-                                "box": [
-                                    max(0.0, min(float(fw_v), float(sbx[0]) + ox_crop)),
-                                    max(0.0, min(float(fh_v), float(sbx[1]) + oy_band)),
-                                    max(0.0, min(float(fw_v), float(sbx[2]) + ox_crop)),
-                                    max(0.0, min(float(fh_v), float(sbx[3]) + oy_band)),
-                                ],
-                            }
-                        )
-        return ts_v, {"boxes": boxes_all, "description": desc_full}
+        return ts_v, vlm.ground_frame(fr_v)
 
     for b_start in range(0, len(buttocks_ts), 16):
         g_items: list[tuple[float, np.ndarray]] = []

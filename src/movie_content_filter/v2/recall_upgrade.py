@@ -175,7 +175,7 @@ def run_tiled_pass(
     for pos, fi in enumerate(idxs):
         ctx_cnt = len(y26_context_by_frame.get(fi, ()))
         ff_dets = [d for d in enhanced_per_frame.get(fi, ()) if d.spatial_candidate]
-        is_crowd_or_multi = (ctx_cnt >= 4) or (len(ff_dets) >= 2)
+        is_crowd_or_multi = (ctx_cnt >= 6) or (len(ff_dets) >= 2)
         if (pos % 2 == 1) and _frame_luma(fi) >= 85.0 and not is_crowd_or_multi:
             if prev_t_fi >= 0:
                 tiled_static_follow.setdefault(prev_t_fi, []).append(fi)
@@ -293,9 +293,14 @@ def run_tiled_pass(
                     # Skip redundant 12-tile zoom pass when >=2 strong hits (>=0.55, motion <12.0) OR
                     # a strong hit (>=0.55) on a slow/static frame (<5.0), preserving fast-motion recall (00:58:01).
                     z_ff_dets = [d for d in enhanced_per_frame.get(fi, ()) if d.spatial_candidate]
+                    z_ctx_cnt = len(y26_context_by_frame.get(fi, ()))
                     existing_strong_cnt = sum(1 for d in z_ff_dets if float(d.confidence) >= 0.55)
                     max_z_conf = max((float(d.confidence) for d in z_ff_dets), default=0.0)
-                    skip_zoom = (existing_strong_cnt >= 2 and z_motion < 12.0) or (max_z_conf >= 0.55 and z_motion < 5.0)
+                    skip_zoom = (
+                        (existing_strong_cnt >= 2 and z_motion < 12.0)
+                        or (max_z_conf >= 0.55 and z_motion < 5.0)
+                        or (dark_raw_lumas[fi] < 12.0 and z_ctx_cnt == 0 and not z_ff_dets)
+                    )
                     if not skip_zoom:
                         for x1, y1, crop in make_zoom_tiles(fr_raw):
                             ch, cw = crop.shape[:2]

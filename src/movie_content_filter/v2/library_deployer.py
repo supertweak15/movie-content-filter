@@ -1330,15 +1330,33 @@ def format_plex_edited_title(
     media_type: str,
     title: str,
     year: str = "",
+    has_profanity_muting: bool = True,
+    has_nudity_blur: bool = True,
 ) -> str:
-    """Format exact authorized Plex display title without duplicating year or tag."""
-    base = re.sub(r"\s*\[SafeVision Edited\]\s*$", "", str(title or "").strip(), flags=re.IGNORECASE).strip()
+    """Format exact authorized Plex display title without duplicating year or tag.
+
+    - Both muted & blurred: ``[Censored and Blurred]``
+    - Muted only: ``[Censored]``
+    - Blurred only: ``[Blurred]``
+    """
+    base = re.sub(
+        r"\s*\[(?:SafeVision Edited|Censored and Blurred|Censored|Blurred)\]\s*$",
+        "",
+        str(title or "").strip(),
+        flags=re.IGNORECASE,
+    ).strip()
+    if has_profanity_muting and has_nudity_blur:
+        tag = "[Censored and Blurred]"
+    elif has_nudity_blur and not has_profanity_muting:
+        tag = "[Blurred]"
+    else:
+        tag = "[Censored]"
     if str(media_type).lower() == "tv":
-        return f"{base} [SafeVision Edited]"
+        return f"{base} {tag}"
     yr = str(year or "").strip()
     if yr and not re.search(rf"\({re.escape(yr)}\)\s*$", base):
-        return f"{base} ({yr}) [SafeVision Edited]"
-    return f"{base} [SafeVision Edited]"
+        return f"{base} ({yr}) {tag}"
+    return f"{base} {tag}"
 
 
 def check_plex_active_playback(
@@ -1374,9 +1392,11 @@ def update_and_verify_plex_edited_metadata(
     plex_rating_key: str | None,
     fallback_title: str,
     fallback_year: str = "",
+    has_profanity_muting: bool = True,
+    has_nudity_blur: bool = True,
     timeout_sec: float = 15.0,
 ) -> dict[str, Any]:
-    """Steps 12-13: Refresh Plex folder, update title to [SafeVision Edited] (locked), preserve metadata, verify."""
+    """Steps 12-13: Refresh Plex folder, update title to [Censored and Blurred] / [Censored] (locked), verify."""
     base = plex_base_url.rstrip("/")
     headers = {"X-Plex-Token": plex_token, "Accept": "application/xml"}
 
@@ -1466,7 +1486,18 @@ def update_and_verify_plex_edited_metadata(
 
     cur_title = video_node.attrib.get("title") or fallback_title
     cur_year = video_node.attrib.get("year") or fallback_year
-    new_title = format_plex_edited_title(media_type=media_type, title=cur_title, year=cur_year)
+    new_title = format_plex_edited_title(
+        media_type=media_type,
+        title=cur_title,
+        year=cur_year,
+        has_profanity_muting=has_profanity_muting,
+        has_nudity_blur=has_nudity_blur,
+    )
+    expected_tag = (
+        "[Censored and Blurred]"
+        if (has_profanity_muting and has_nudity_blur)
+        else ("[Blurred]" if has_nudity_blur else "[Censored]")
+    )
     existing_labels = [el.attrib.get("tag", "") for el in video_node.findall("./Label") if el.attrib.get("tag")]
 
     # 3. Update title + lock title + preserve existing labels + add 'SafeVision Edited' label
@@ -1499,8 +1530,8 @@ def update_and_verify_plex_edited_metadata(
     parts = [p.attrib.get("file", "") for p in v_after.findall(".//Part")]
     norm_dep = os.path.normcase(str(deployed_file_path))
     file_recognized = any(os.path.normcase(pf) == norm_dep for pf in parts)
-    if "[SafeVision Edited]" not in verified_title:
-        raise ValidationFailedError(f"Plex title update verification failed: got '{verified_title}'")
+    if expected_tag not in verified_title:
+        raise ValidationFailedError(f"Plex title update verification failed: expected '{expected_tag}', got '{verified_title}'")
     if not file_recognized:
         raise ValidationFailedError(f"Plex part paths {parts} do not include deployed file {deployed_file_path}")
 
@@ -1532,6 +1563,8 @@ def deploy_edited_item(
     tv_backup_root: Path = DEFAULT_TV_BACKUP_ROOT,
     deployment_journal_path: str | Path | None = None,
     update_plex: bool = True,
+    has_profanity_muting: bool = True,
+    has_nudity_blur: bool = True,
     progress_cb: Callable[[str, float, str], None] | None = None,
 ) -> dict[str, Any]:
     """Execute strict 14-step per-item deployment with SHA-256 backup verification & atomic rollback."""
@@ -1663,6 +1696,8 @@ def deploy_edited_item(
             plex_rating_key=plex_rating_key,
             fallback_title=title,
             fallback_year=year,
+            has_profanity_muting=has_profanity_muting,
+            has_nudity_blur=has_nudity_blur,
         )
 
     # Step 14: Record durable deployment completion

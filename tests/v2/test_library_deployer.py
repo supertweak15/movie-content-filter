@@ -18,11 +18,13 @@ from movie_content_filter.v2.library_deployer import (
 
 
 def test_format_plex_edited_title_movies_and_tv() -> None:
-    assert format_plex_edited_title(media_type="movie", title="Mulholland Drive", year="2001") == "Mulholland Drive (2001) [SafeVision Edited]"
-    assert format_plex_edited_title(media_type="movie", title="American Pie 2 (2001)", year="2001") == "American Pie 2 (2001) [SafeVision Edited]"
-    assert format_plex_edited_title(media_type="movie", title="American Pie 2 (2001) [SafeVision Edited]", year="2001") == "American Pie 2 (2001) [SafeVision Edited]"
-    assert format_plex_edited_title(media_type="tv", title="Pilot", year="2008") == "Pilot [SafeVision Edited]"
-    assert format_plex_edited_title(media_type="tv", title="Pilot [SafeVision Edited]", year="2008") == "Pilot [SafeVision Edited]"
+    assert format_plex_edited_title(media_type="movie", title="Mulholland Drive", year="2001") == "Mulholland Drive (2001) [Censored and Blurred]"
+    assert format_plex_edited_title(media_type="movie", title="American Pie 2 (2001)", year="2001", has_profanity_muting=True, has_nudity_blur=False) == "American Pie 2 (2001) [Censored]"
+    assert format_plex_edited_title(media_type="movie", title="American Pie 2 (2001) [SafeVision Edited]", year="2001", has_profanity_muting=True, has_nudity_blur=True) == "American Pie 2 (2001) [Censored and Blurred]"
+    assert format_plex_edited_title(media_type="movie", title="American Pie 2 (2001) [Censored]", year="2001", has_profanity_muting=True, has_nudity_blur=True) == "American Pie 2 (2001) [Censored and Blurred]"
+    assert format_plex_edited_title(media_type="movie", title="Silent Film", year="1920", has_profanity_muting=False, has_nudity_blur=True) == "Silent Film (1920) [Blurred]"
+    assert format_plex_edited_title(media_type="tv", title="Pilot", year="2008") == "Pilot [Censored and Blurred]"
+    assert format_plex_edited_title(media_type="tv", title="Pilot [SafeVision Edited]", year="2008", has_profanity_muting=True, has_nudity_blur=False) == "Pilot [Censored]"
 
 
 def test_deploy_preserves_original_backup_never_overwrites_and_replaces_atomically(tmp_path: Path) -> None:

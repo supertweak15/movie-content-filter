@@ -59,6 +59,7 @@ from .library_deployer import (
     check_plex_active_playback,
     deploy_edited_item,
     render_full_edited_media,
+    update_and_verify_plex_edited_metadata,
 )
 from .media_library import LibraryConfig, MediaCatalog, MovieItem, TVEpisodeItem
 
@@ -1165,6 +1166,19 @@ class FullLibraryOrchestrator:
                             prefer_nvenc=False,
                             progress_cb=None,
                         )
+                    # Determine exact Plex title tag: [Censored and Blurred] if both, [Censored] if only muted
+                    has_prof_muting = int(render_res.get("profanity_events", 0) or 0) > 0
+                    has_nud_blur = int(render_res.get("blurred_frames", 0) or 0) > 0
+                    if not (has_prof_muting and has_nud_blur):
+                        try:
+                            _c_chk = sqlite3.connect(str(active_cache_db), timeout=10)
+                            if not has_prof_muting:
+                                has_prof_muting = int(_c_chk.execute("SELECT COUNT(*) FROM profanity_events WHERE run_id=?", (run_id,)).fetchone()[0]) > 0
+                            if not has_nud_blur:
+                                has_nud_blur = int(_c_chk.execute("SELECT COUNT(*) FROM frame_masks WHERE run_id=?", (run_id,)).fetchone()[0]) > 0
+                            _c_chk.close()
+                        except Exception:
+                            pass
                     if is_backup_reprocess and deployed_path_str:
                         import shutil
                         dep_target = Path(deployed_path_str)
@@ -1176,10 +1190,26 @@ class FullLibraryOrchestrator:
                             render_out.unlink(missing_ok=True)
                         except Exception:
                             pass
+                        plex_reproc: dict[str, Any] = {"new_title": str(row["plex_new_title"] or "")}
+                        if self.update_plex and self.lib_cfg.plex_base_url and self.plex_token:
+                            try:
+                                plex_reproc = update_and_verify_plex_edited_metadata(
+                                    plex_base_url=self.lib_cfg.plex_base_url,
+                                    plex_token=self.plex_token,
+                                    media_type=media_type,
+                                    deployed_file_path=dep_target,
+                                    plex_rating_key=plex_rkey,
+                                    fallback_title=title.split(" - ", 1)[-1] if media_type == "tv" and " - " in title else title,
+                                    fallback_year=year,
+                                    has_profanity_muting=has_prof_muting,
+                                    has_nudity_blur=has_nud_blur,
+                                )
+                            except Exception as _plex_exc:
+                                self._log(f"WARN Plex title update on reprocess failed for {title}: {_plex_exc}")
                         deploy_res = {
                             "deployed_library_path": str(dep_target),
                             "backup_path": str(file_path),
-                            "plex": {"new_title": str(row["plex_new_title"] or "")},
+                            "plex": plex_reproc,
                         }
                     else:
                         deploy_res = deploy_edited_item(
@@ -1199,6 +1229,8 @@ class FullLibraryOrchestrator:
                             tv_backup_root=self.tv_backup_root,
                             deployment_journal_path=self.deploy_journal_path,
                             update_plex=self.update_plex,
+                            has_profanity_muting=has_prof_muting,
+                            has_nudity_blur=has_nud_blur,
                             progress_cb=None,
                         )
                     elapsed = round(time.perf_counter() - t_job, 2)

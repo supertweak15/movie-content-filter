@@ -1,18 +1,18 @@
-# SafeVision Project State (v2.9 Production — Batch PAUSED)
+# SafeVision Project State (v2.9 Production — Isolated Wolf Reprocess)
 
-**Updated:** 2026-12-22 | **Prod:** `release/portable-v2.3` | **Tests:** `tests/v2` `76/76` passing
+**Updated:** 2026-12-22 | **Prod:** `release/portable-v2.3` | **Tests:** `tests/v2` `77/77` passing
 
 ## 1. Mandatory Policy & Hardware Constraints
 - **MANDATORY LEDGER GATE (EVERY CODE CHANGE):** After **ANY** code/config edit, **ALWAYS** verify against `E:\movie-content-filter\reports\v2-full-library\tp-fp-baseline.json` (`95 TP + 11 PARTIAL = 106` protected positives + `31/31` *Eyes Wide Shut* TPs) and confirm zero confirmed TPs are removed or vetoed.
 - **Hardware & Model Rules:** `SAFEVISION_SAM_BF16=1`, `SAFEVISION_AUTO_UPDATE_MODELS=0`, keep **EraX V1.0**, 2-process VRAM isolation (`v29_post_stage3_worker.py`). Precision > raw speed. **Never save outputs/reports to `C:` — always save under `E:\movie-content-filter\reports\`.**
 - **Weights (v2.9):** `Whisper large-v3-turbo`, RTX 5070 FP16 TRT `b16` engines (`erax_nsfw_yolo11m_fp16_s512_b16.engine`, `yolo26s-nsfw_v2_fp16_s640_b16.engine`), `nudenet_640m_fp16_s640_b32.engine`, `R_CockAndBallYolo8x_v1_fp16_s1280_b4.engine`, Hybrid `Qwen3-VL-4B` (`R_CB8x` pre-screen) + `Qwen3-VL-8B` (Buttocks Verify, Grounding, `R_CB8x`, 2-pass VLM Prune, `Zoom8B`).
-- **Live Batch Status:** **PAUSED** (`full_library_runner.py` stopped). Queue (`safevision-v2-full-library-queue.sqlite`): `61 COMPLETE`, `972 QUEUED` (includes requeued *A Clockwork Orange* & *12 Years a Slave* at `priority=1` + `1` interrupted *Do the Right Thing*), `2 FAILED` (*The Last Duel* dup, *Anna* hash), `1,418 ALREADY_DEPLOYED` (untouched), `20 BLOCKED`, `2,030 SKIPPED`.
+- **Live Batch Status:** Full library **PAUSED** pending *Wolf of Wall Street* (`#2096`) isolated validation (`1,418 ALREADY_DEPLOYED` untouched; *A Clockwork Orange* `#35` & *12 Years a Slave* `#5` queued at `priority=1`).
 
-## 2. Landed Fixes (`76/76` tests)
-1. **Buttocks Contour SAM 2.1 + NVOF & Close-up Screen-Rescue Guard (`fp_filter.py`, `vlm_verifier.py`):** Blocks OpenCLIP TV-screen rescue when `640m` sees `BUTTOCKS_EXPOSED >= 0.35` without `FEMALE_BREAST_EXPOSED` (eliminates *Wolf* `00:02:21–27` full-face smear); confirmed buttocks tracks now segment tightly with SAM 2.1 + NVOF propagation (`post_sec=6.5s`, hard-cut gated, `kernel=401, dilation=18, feather=12`).
-2. **Ledger TP Protection (`vlm_verifier.py`):** Brightens dark prune frames (`3.0 <= luma < 65.0`), dark/indistinct fail-open guard on strong Stage 3 tracks (`>=0.72, >=15` dets), and `VLM_SHIRTLESS_MALE_VETO` restricted strictly to `NIPPLE_EXPOSED`.
-3. **True decoded-PTS `SMART_SEGMENT_COPY_NVENC` (`library_deployer.py`):** `-copyts` + `showinfo` per-frame decoded PTS (`~4.8×` faster Stage 4, `0` B-frame drift).
-4. **Cut-aware holds, VLM Prune precision & Bright-crowd recall (`full_movie_qualifier.py`, `vlm_verifier.py`, `recall_upgrade.py`, `clip_verifier.py`):** Hard-cut stops on holds, `strictly_exposed`-only `strong_intervals` + 3rd-frame midpoint tie-breaker, bright-crowd recall, static-dup carry-forward, thread-local CLAHE.
+## 2. Landed Fixes (`77/77` tests, `0` TP loss, `0` new FP risk)
+1. **Buttocks SAM 2.1 + NVOF & Close-up Screen-Rescue Guard (`fp_filter.py`, `vlm_verifier.py`):** Multi-person SAM 2.1 + NVOF buttocks contour union (`kernel=401, dilation=18, feather=12`) + blocks giant OpenCLIP screen-rescue over close-up buttocks (*Wolf* `00:02:21–27`).
+2. **Tightened Bikini/Swimwear VLM Rejection & Cross-Cut Guard (`vlm_verifier.py`):** Rejects clothed bikinis/swimsuits (preserves topless-in-bikini-bottoms & pasties/tassels); same-shot histogram check (`corr>=0.72`) + overlapping-only box union on `R_CB8x` hits + `0.85s` cut-aware hold.
+3. **Plex Auto-Title Labeling (`library_deployer.py`, `full_library_runner.py`):** Updates & locks Plex title on both normal deploy and backup reprocess to `[Censored and Blurred]` (both) or `[Censored]` (muted only), replacing legacy tags cleanly.
+4. **Zero-Loss Speedups (`recall_upgrade.py`, `vlm_verifier.py`, `library_deployer.py`):** True decoded-PTS `SMART_SEGMENT_COPY_NVENC` (`~4.8×` Stage 4), `ctx_cnt>=6` bright-crowd threshold + empty pitch-black `make_zoom_tiles` skip, `R_CB8x` `MAD<3.5` static carry-forward.
 
 ## 3. Feedback Logs & Ledger (`E:\movie-content-filter\reports\`)
 - `tp-fp-baseline.json` (`635` records: `106` protected positives including *Wolf of Wall Street*, `507` FP, `22` optional).
