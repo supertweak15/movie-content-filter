@@ -1265,6 +1265,39 @@ def post_stage3_verify_genitalia_candidates(
                 )
             ]
             g_desc = str(g.get("description") or "")
+            # Zoomed local crop fallback: if full-frame grounding missed a small/side-profile
+            # genitalia detection (e.g. 12 Years a Slave 00:28:47 far-left standing man), crop
+            # ~3.5x around the R_CB8x candidate box and re-run ground_genitalia_frame.
+            if not g_boxes:
+                fh_g, fw_g = fr_enh.shape[:2]
+                cx_g = 0.5 * (rx1 + rx2)
+                cy_g = 0.5 * (ry1 + ry2)
+                zw = max(440.0, (rx2 - rx1) * 3.5)
+                zh = max(480.0, (ry2 - ry1) * 3.5)
+                zx1 = max(0, int(round(cx_g - 0.5 * zw)))
+                zy1 = max(0, int(round(cy_g - 0.5 * zh)))
+                zx2 = min(fw_g, int(round(cx_g + 0.5 * zw)))
+                zy2 = min(fh_g, int(round(cy_g + 0.5 * zh)))
+                if (zx2 - zx1) >= 64 and (zy2 - zy1) >= 64:
+                    gz = vlm.ground_genitalia_frame(fr_enh[zy1:zy2, zx1:zx2], max_dim=768)
+                    z_mapped = []
+                    for zb in (gz.get("boxes") or []):
+                        zbx = zb.get("box")
+                        if zbx and len(zbx) == 4:
+                            mb = [
+                                max(0.0, min(float(fw_g), float(zbx[0]) + zx1)),
+                                max(0.0, min(float(fh_g), float(zbx[1]) + zy1)),
+                                max(0.0, min(float(fw_g), float(zbx[2]) + zx1)),
+                                max(0.0, min(float(fh_g), float(zbx[3]) + zy1)),
+                            ]
+                            if (
+                                min(rx2 + r_pad_x, mb[2]) > max(rx1 - r_pad_x, mb[0])
+                                and min(ry2 + r_pad_y, mb[3]) > max(ry1 - r_pad_y, mb[1])
+                            ):
+                                z_mapped.append({"label": zb.get("label", "male_genitalia"), "norm_class": zb["norm_class"], "box": mb})
+                    if z_mapped:
+                        g_boxes = z_mapped
+                        g_desc = str(gz.get("description") or g_desc)
             last_desc = g_desc
             checked_samples.append(
                 {
@@ -2958,13 +2991,21 @@ def post_stage3_buttocks_triggered_vlm_ground(
         res_full = vlm.ground_frame(fr_v)
         boxes_all = list(res_full.get("boxes") or [])
         desc_full = str(res_full.get("description") or "")
-        # On wide multi-person nudity frames (e.g. 2.4:1 courtyard crowd shots), also run
-        # 2-half zoomed grounding so small/side-profile anatomy on left/right subjects is not missed.
+        # On wide multi-person nudity frames (e.g. 2.4:1 courtyard crowd shots), run 3-column
+        # body-band zoomed grounding (y=25%..100%, 3 overlapping horizontal thirds) so small
+        # side-profile breasts/genitalia on left/center/right subjects are grounded at ~2.6x zoom.
         fh_v, fw_v = fr_v.shape[:2]
         if (fw_v / max(1.0, float(fh_v))) >= 1.6 and _multi_person_re.search(desc_full):
-            left_w = int(round(fw_v * 0.55))
-            right_ox = int(round(fw_v * 0.45))
-            for ox_crop, crop_img in ((0, fr_v[:, :left_w]), (right_ox, fr_v[:, right_ox:])):
+            oy_band = int(round(fh_v * 0.25))
+            col_spans = (
+                (0, int(round(fw_v * 0.38))),
+                (int(round(fw_v * 0.31)), int(round(fw_v * 0.69))),
+                (int(round(fw_v * 0.56)), int(round(fw_v * 0.94))),
+            )
+            for ox_crop, ex_crop in col_spans:
+                crop_img = fr_v[oy_band:fh_v, ox_crop:ex_crop]
+                if crop_img.shape[0] < 64 or crop_img.shape[1] < 64:
+                    continue
                 sub = vlm.ground_frame(crop_img)
                 for sb in (sub.get("boxes") or []):
                     sbx = sb.get("box")
@@ -2974,9 +3015,9 @@ def post_stage3_buttocks_triggered_vlm_ground(
                                 "norm_class": sb["norm_class"],
                                 "box": [
                                     max(0.0, min(float(fw_v), float(sbx[0]) + ox_crop)),
-                                    max(0.0, min(float(fh_v), float(sbx[1]))),
+                                    max(0.0, min(float(fh_v), float(sbx[1]) + oy_band)),
                                     max(0.0, min(float(fw_v), float(sbx[2]) + ox_crop)),
-                                    max(0.0, min(float(fh_v), float(sbx[3]))),
+                                    max(0.0, min(float(fh_v), float(sbx[3]) + oy_band)),
                                 ],
                             }
                         )
