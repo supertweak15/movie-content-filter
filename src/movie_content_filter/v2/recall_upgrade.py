@@ -173,19 +173,23 @@ def run_tiled_pass(
     prev_t_thumb: np.ndarray | None = None
     prev_t_fi: int = -999
     for pos, fi in enumerate(idxs):
-        if (pos % 2 == 1) and _frame_luma(fi) >= 85.0:
+        ctx_cnt = len(y26_context_by_frame.get(fi, ()))
+        ff_dets = [d for d in enhanced_per_frame.get(fi, ()) if d.spatial_candidate]
+        is_crowd_or_multi = (ctx_cnt >= 4) or (len(ff_dets) >= 2)
+        if (pos % 2 == 1) and _frame_luma(fi) >= 85.0 and not is_crowd_or_multi:
             if prev_t_fi >= 0:
                 tiled_static_follow.setdefault(prev_t_fi, []).append(fi)
             continue
         th = cv2.resize(cv2.cvtColor(frames[fi], cv2.COLOR_BGR2GRAY), (64, 36), interpolation=cv2.INTER_AREA).astype(np.float32)
         frame_motion = float(np.mean(np.abs(th - prev_t_thumb))) if prev_t_thumb is not None else 99.0
         # Skip redundant 6-tile pass when >=2 strong hits (>=0.55) with low/moderate motion (<12.0)
-        # OR a very confident hit (>=0.72) on a slow/static frame (<4.5), keeping fast-motion multi-subject
-        # frames (e.g. Devil's Advocate 00:58:01) covered without blowing up dark-movie Stage 3 time.
-        ff_dets = [d for d in enhanced_per_frame.get(fi, ()) if d.spatial_candidate]
+        # OR a very confident hit (>=0.72) on a slow/static frame (<4.5), keeping fast-motion and
+        # bright-crowd multi-person frames (Wolf 00:38:32-44, 02:17:18) covered!
         strong_ff_hits = sum(1 for d in ff_dets if float(d.confidence) >= 0.55)
         max_ff_conf = max((float(d.confidence) for d in ff_dets), default=0.0)
-        if (strong_ff_hits >= 2 and frame_motion < 12.0) or (max_ff_conf >= 0.72 and frame_motion < 4.5):
+        if (not is_crowd_or_multi) and (
+            (strong_ff_hits >= 2 and frame_motion < 12.0) or (max_ff_conf >= 0.72 and frame_motion < 4.5)
+        ):
             prev_t_thumb = th
             prev_t_fi = fi
             continue

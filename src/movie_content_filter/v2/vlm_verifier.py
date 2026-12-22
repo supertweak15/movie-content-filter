@@ -504,6 +504,7 @@ class LlamaServerVlmVerifier:
         *,
         det_class: str = "NIPPLE_EXPOSED",
         min_veto_confidence: float = 0.85,
+        tiebreaker_sample: tuple[np.ndarray, Sequence[float], float] | None = None,
     ) -> VlmTrackDecision:
         """Verify 1-3 keyframes of an ambiguous track. Strictly fail-open (zero-TP-loss bias)."""
         if not samples:
@@ -514,8 +515,30 @@ class LlamaServerVlmVerifier:
             v = self.verify_frame(frame_bgr, box, det_class=det_class, conf=conf)
             verdicts.append(v)
             total_ms += v.elapsed_ms
-            # Any single frame saying exposed -> immediately keep (zero-TP-loss guard)
-            if v.is_exposed or v.error:
+            # Any single frame explicitly confirming nudity (or erroring) -> immediately keep (zero-TP-loss guard).
+            # Note: "uncertain" does NOT short-circuit so we still inspect the 2nd frame (both to detect a
+            # strictly_exposed anchor on frame 2 and to enable the 3rd-frame midpoint tie-breaker on 1x non-nude + 1x uncertain).
+            if v.strictly_exposed or v.error:
+                return VlmTrackDecision(
+                    vetoed=False,
+                    reason="VLM_CONFIRMED_OR_FAILOPEN",
+                    frame_verdicts=tuple(verdicts),
+                    elapsed_ms=total_ms,
+                )
+
+        # 3rd-frame midpoint tie-breaker on (1x non-nude >=0.90) + (1x uncertain) splits with 0 strictly_exposed
+        if (
+            tiebreaker_sample is not None
+            and len(verdicts) == 2
+            and not any(v.strictly_exposed or v.error for v in verdicts)
+            and sum(1 for v in verdicts if v.is_uncertain) == 1
+            and sum(1 for v in verdicts if v.supports_veto(0.90)) == 1
+        ):
+            tb_frame, tb_box, tb_conf = tiebreaker_sample
+            v3 = self.verify_frame(tb_frame, tb_box, det_class=det_class, conf=tb_conf)
+            verdicts.append(v3)
+            total_ms += v3.elapsed_ms
+            if v3.strictly_exposed or v3.error:
                 return VlmTrackDecision(
                     vetoed=False,
                     reason="VLM_CONFIRMED_OR_FAILOPEN",
@@ -546,6 +569,32 @@ class LlamaServerVlmVerifier:
                 frame_verdicts=tuple(verdicts),
                 elapsed_ms=total_ms,
             )
+
+        # 2/3 tie-breaker veto: if 2 of 3 sampled frames are >=0.92 non-nude (with 1 uncertain and 0 strictly_exposed)
+        tiebreak_min_conf = max(0.92, float(min_veto_confidence))
+        if (
+            len(verdicts) == 3
+            and not any(v.strictly_exposed or v.error for v in verdicts)
+            and sum(1 for v in verdicts if v.is_uncertain) == 1
+            and sum(1 for v in verdicts if v.supports_veto(tiebreak_min_conf)) >= 2
+        ):
+            male_votes = sum(1 for v in verdicts if v.is_shirtless_male and v.supports_veto(tiebreak_min_conf))
+            reason = "VLM_SHIRTLESS_MALE_VETO" if male_votes > 0 else "VLM_CLOTHED_NONNUDE_VETO"
+            return VlmTrackDecision(
+                vetoed=True,
+                reason=reason,
+                frame_verdicts=tuple(verdicts),
+                elapsed_ms=total_ms,
+            )
+
+        if any(v.is_uncertain for v in verdicts):
+            return VlmTrackDecision(
+                vetoed=False,
+                reason="VLM_CONFIRMED_OR_FAILOPEN",
+                frame_verdicts=tuple(verdicts),
+                elapsed_ms=total_ms,
+            )
+
         return VlmTrackDecision(
             vetoed=False,
             reason="VLM_BELOW_VETO_CONF",
@@ -1915,6 +1964,47 @@ def post_stage3_combined_buttocks_and_rcb8x_scan(
     return bscan_out, rcb_out
 
 
+def _frames_same_shot(fr_a: np.ndarray | None, fr_b: np.ndarray | None) -> bool:
+    """Return True if two BGR frames belong to the same camera shot (no hard cut)."""
+    if fr_a is None or fr_b is None:
+        return True
+    a = cv2.resize(cv2.cvtColor(fr_a, cv2.COLOR_BGR2GRAY), (64, 36), interpolation=cv2.INTER_AREA).astype(np.float32)
+    b = cv2.resize(cv2.cvtColor(fr_b, cv2.COLOR_BGR2GRAY), (64, 36), interpolation=cv2.INTER_AREA).astype(np.float32)
+    if float(np.mean(np.abs(a - b))) >= 28.0:
+        return False
+    a0, b0 = a - float(np.mean(a)), b - float(np.mean(b))
+    denom = float(np.linalg.norm(a0) * np.linalg.norm(b0))
+    corr = float(np.sum(a0 * b0) / denom) if denom > 1e-3 else 1.0
+    return corr >= 0.55
+
+
+def _cut_aware_hold_bounds(
+    reader: Any,
+    ts: float,
+    hold_half_sec: float,
+    fps: float,
+    duration_sec: float,
+) -> tuple[int, int]:
+    """Compute [fi_start, fi_end] around ts without bleeding hold_half_sec across a hard scene cut."""
+    pre_sec = float(hold_half_sec)
+    post_sec = float(hold_half_sec)
+    ref = reader.grab(ts) if reader is not None else None
+    if ref is not None and hold_half_sec > 0.05:
+        for frac in (0.45, 1.0):
+            dt = hold_half_sec * frac
+            if ts - dt >= 0.0 and not _frames_same_shot(ref, reader.grab(ts - dt)):
+                pre_sec = max(0.0, hold_half_sec * (0.0 if frac < 0.6 else 0.45))
+                break
+        for frac in (0.45, 1.0):
+            dt = hold_half_sec * frac
+            if ts + dt <= duration_sec and not _frames_same_shot(ref, reader.grab(ts + dt)):
+                post_sec = max(0.0, hold_half_sec * (0.0 if frac < 0.6 else 0.45))
+                break
+    fi_start = int(round(max(0.0, ts - pre_sec) * fps))
+    fi_end = int(round(min(duration_sec, ts + post_sec) * fps))
+    return fi_start, fi_end
+
+
 def post_stage3_verify_and_blur_buttocks(
     *,
     movie_path: Path,
@@ -2053,15 +2143,22 @@ def post_stage3_verify_and_blur_buttocks(
                 )
                 new_mask = np.zeros((mask_h, mask_w), dtype=np.bool_)
                 x1, y1, x2, y2 = bx
-                bw, bh = x2 - x1, y2 - y1
+                bw, bh = max(1.0, x2 - x1), max(1.0, y2 - y1)
+                # Cap oversized buttocks boxes (>38% of frame, e.g. Wolf 00:02:21-26) to avoid full-face smears
+                if (bw * bh) / float(max(1, vid_w * vid_h)) > 0.38:
+                    scale_cap = (0.38 * float(vid_w * vid_h) / max(1.0, bw * bh)) ** 0.5
+                    cx, cy = 0.5 * (x1 + x2), 0.5 * (y1 + y2)
+                    bw *= scale_cap
+                    bh *= scale_cap
+                    x1, x2 = cx - 0.5 * bw, cx + 0.5 * bw
+                    y1, y2 = cy - 0.5 * bh, cy + 0.5 * bh
                 ex1 = max(0, int(round((x1 - 0.15 * bw) * sx)))
                 ey1 = max(0, int(round((y1 - 0.15 * bh) * sy)))
                 ex2 = min(mask_w, max(ex1 + 2, int(round((x2 + 0.15 * bw) * sx))))
                 ey2 = min(mask_h, max(ey1 + 2, int(round((y2 + 0.15 * bh) * sy))))
                 new_mask[ey1:ey2, ex1:ex2] = True
 
-                fi_start = int(round(max(0.0, ts - hold_half_sec) * fps))
-                fi_end = int(round(min(duration_sec, ts + hold_half_sec) * fps))
+                fi_start, fi_end = _cut_aware_hold_bounds(reader, ts, hold_half_sec, fps, duration_sec)
                 for fi in range(fi_start, fi_end + 1):
                     fts = fi / fps
                     pts_ms = int(round(fts * 1000.0))
@@ -3010,6 +3107,28 @@ def post_stage3_vlm_prune(
         peak = max(seg, key=lambda r: float(r[4]))
         farthest = max(seg, key=lambda r: abs(float(r[2]) - float(peak[2])))
         picks = [peak] if peak[0] == farthest[0] else [peak, farthest]
+        midpoint_pick: tuple[float, list[float], float] | None = None
+        if len(picks) == 2:
+            mid_t = 0.5 * (float(peak[2]) + float(farthest[2]))
+            other_rows = [r for r in seg if r[0] != peak[0] and r[0] != farthest[0]]
+            if other_rows:
+                mp = min(other_rows, key=lambda r: abs(float(r[2]) - mid_t))
+                midpoint_pick = (
+                    float(mp[2]),
+                    [float(mp[5]), float(mp[6]), float(mp[7]), float(mp[8])],
+                    float(mp[4]),
+                )
+            elif abs(float(peak[2]) - float(farthest[2])) >= 0.05:
+                midpoint_pick = (
+                    mid_t,
+                    [
+                        0.5 * (float(peak[5]) + float(farthest[5])),
+                        0.5 * (float(peak[6]) + float(farthest[6])),
+                        0.5 * (float(peak[7]) + float(farthest[7])),
+                        0.5 * (float(peak[8]) + float(farthest[8])),
+                    ],
+                    0.5 * (float(peak[4]) + float(farthest[4])),
+                )
         candidates.append(
             {
                 "start_sec": float(seg[0][2]),
@@ -3019,6 +3138,7 @@ def post_stage3_vlm_prune(
                 "peak_class": str(peak[3]),
                 "track_ids": sorted({int(r[9]) for r in seg if r[9] is not None}),
                 "picks": picks,
+                "midpoint_pick": midpoint_pick,
                 "is_strong_stage3": is_strong_stage3,
             }
         )
@@ -3053,27 +3173,49 @@ def post_stage3_vlm_prune(
             vlm._ensure_started()
 
         def _eval_prune_cand(
-            item: tuple[dict[str, Any], list[tuple[np.ndarray, list[float], float]]]
+            item: tuple[
+                dict[str, Any],
+                list[tuple[np.ndarray, list[float], float]],
+                tuple[np.ndarray, list[float], float] | None,
+            ]
         ) -> tuple[dict[str, Any], VlmTrackDecision]:
-            c_obj, smps = item
+            c_obj, smps, tb_smp = item
             req_conf = max(min_veto_confidence, 0.92) if c_obj.get("is_strong_stage3") else min_veto_confidence
-            return c_obj, vlm.verify_track(smps, det_class=c_obj["peak_class"], min_veto_confidence=req_conf)
+            return c_obj, vlm.verify_track(
+                smps,
+                det_class=c_obj["peak_class"],
+                min_veto_confidence=req_conf,
+                tiebreaker_sample=tb_smp,
+            )
 
         # Two-pass evaluation: evaluate all candidates first, then add VLM-confirmed strong Stage 3 tracks
-        # (not vetoed, max_conf >= 0.75, >= 8 dets) to strong_intervals so real nudity guards adjacent
-        # dark close-ups (e.g. Devil's Advocate 00:58:23) while clothed FPs (e.g. Mulholland Drive 00:44:51)
-        # can NEVER shield themselves!
+        # (not vetoed, strictly_exposed=True on >=1 sampled frame, max_conf >= 0.75, >= 8 dets) to
+        # strong_intervals so real nudity guards adjacent dark close-ups (e.g. Devil's Advocate 00:58:23)
+        # while clothed or uncertain-only FPs (e.g. Mulholland Drive 00:44:51, 21 Jump Street #3) NEVER
+        # shield adjacent FPs!
         all_results: list[tuple[dict[str, Any], VlmTrackDecision]] = []
         for p_start in range(0, len(candidates), 16):
-            p_items: list[tuple[dict[str, Any], list[tuple[np.ndarray, list[float], float]]]] = []
+            p_items: list[
+                tuple[
+                    dict[str, Any],
+                    list[tuple[np.ndarray, list[float], float]],
+                    tuple[np.ndarray, list[float], float] | None,
+                ]
+            ] = []
             for cand in candidates[p_start : p_start + 16]:
                 samples = []
                 for pk in cand["picks"]:
                     fr = reader.grab(float(pk[2]))
                     if fr is not None:
                         samples.append((fr, [float(pk[5]), float(pk[6]), float(pk[7]), float(pk[8])], float(pk[4])))
+                tb_sample: tuple[np.ndarray, list[float], float] | None = None
+                mpk = cand.get("midpoint_pick")
+                if mpk is not None and len(samples) == 2:
+                    fr_mid = reader.grab(float(mpk[0]))
+                    if fr_mid is not None:
+                        tb_sample = (fr_mid, list(mpk[1]), float(mpk[2]))
                 if samples:
-                    p_items.append((cand, samples))
+                    p_items.append((cand, samples, tb_sample))
             if not p_items:
                 continue
             if n_workers > 1 and len(p_items) > 1:
@@ -3084,7 +3226,8 @@ def post_stage3_vlm_prune(
             all_results.extend(p_results)
 
         for cand, dec in all_results:
-            if (not dec.vetoed) and cand["max_conf"] >= 0.75 and cand["det_count"] >= 8:
+            has_strictly_exposed = any(v.strictly_exposed for v in dec.frame_verdicts)
+            if (not dec.vetoed) and has_strictly_exposed and cand["max_conf"] >= 0.75 and cand["det_count"] >= 8:
                 strong_intervals.append((cand["start_sec"], cand["end_sec"]))
 
         def _near_strong_nudity(s0: float, s1: float, guard_sec: float = 16.0) -> bool:

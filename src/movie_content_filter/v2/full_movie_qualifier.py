@@ -1348,14 +1348,23 @@ def _analyze_chunk_c4_fp_filtered(
     for (tid, track, _, _), prop_masks in zip(track_jobs, all_prop_masks):
         blurred_idxs = [i for i, pm in enumerate(prop_masks) if pm is not None and np.any(pm)]
         if blurred_idxs:
-            # v2.9: 2-frame static head/tail hold prevents 1-2 frame boundary leaks when NVOF stops early on motion blur/cuts
+            # v2.9: Cut-aware 2-frame static head/tail hold prevents 1-2 frame boundary leaks without bleeding across hard cuts
             first_i, last_i = blurred_idxs[0], blurred_idxs[-1]
             first_m, last_m = prop_masks[first_i], prop_masks[last_i]
             for h_off in range(1, _HEAD_TAIL_HOLD_FRAMES + 1):
-                if first_i - h_off >= 0 and prop_masks[first_i - h_off] is None:
-                    prop_masks[first_i - h_off] = first_m
-                if last_i + h_off < n and prop_masks[last_i + h_off] is None:
-                    prop_masks[last_i + h_off] = last_m
+                bi = first_i - h_off
+                cut_b = bi - flow_start
+                if bi >= 0 and (0 <= cut_b < len(cuts) and cuts[cut_b]):
+                    break
+                if bi >= 0 and prop_masks[bi] is None:
+                    prop_masks[bi] = first_m
+            for h_off in range(1, _HEAD_TAIL_HOLD_FRAMES + 1):
+                fi_ext = last_i + h_off
+                cut_f = fi_ext - 1 - flow_start
+                if fi_ext < n and (0 <= cut_f < len(cuts) and cuts[cut_f]):
+                    break
+                if fi_ext < n and prop_masks[fi_ext] is None:
+                    prop_masks[fi_ext] = last_m
             blurred_idxs = [i for i, pm in enumerate(prop_masks) if pm is not None and np.any(pm)]
         propagated_tracks.append((tid, track, prop_masks))
         if blurred_idxs:
