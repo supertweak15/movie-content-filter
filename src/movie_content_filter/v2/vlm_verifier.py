@@ -2108,8 +2108,8 @@ def _sam_nvof_buttocks_masks_for_event(
     if len(frames) < 2:
         return {}
 
-    # Map each hit to its best (highest-conf) detection per local frame index
-    best_by_local: dict[int, tuple[float, list[int]]] = {}
+    # Collect ALL buttocks boxes per local frame index (handles multi-person scenes like 12 Years a Slave 00:28:47)
+    boxes_by_local: dict[int, list[tuple[float, list[int]]]] = {}
     for h in ev_hits:
         li = int(round(float(h["timestamp_sec"]) * fps)) - fi_win_start
         if 0 <= li < len(frames):
@@ -2121,9 +2121,8 @@ def _sam_nvof_buttocks_masks_for_event(
                 max(1, min(vid_h, bx[3])),
             ]
             cf = float(h["conf"])
-            if li not in best_by_local or cf > best_by_local[li][0]:
-                best_by_local[li] = (cf, bx)
-    if not best_by_local:
+            boxes_by_local.setdefault(li, []).append((cf, bx))
+    if not boxes_by_local:
         return {}
 
     own_sam = sam_model is None
@@ -2137,23 +2136,31 @@ def _sam_nvof_buttocks_masks_for_event(
     keyframes: list[Any] = []
     try:
         with torch.inference_mode(), torch.autocast(device_type="cuda", dtype=torch.bfloat16):
-            for li in sorted(best_by_local.keys()):
-                cf, bx = best_by_local[li]
-                res = sam_model.predict(frames[li], bboxes=[bx], verbose=False, device=0)
-                if res and res[0].masks is not None and len(res[0].masks.data) > 0:
-                    m = (res[0].masks.data[0].detach().cpu().numpy() > 0.5)
-                    if m.shape != (vid_h, vid_w):
-                        m = cv2.resize(m.astype(np.uint8), (vid_w, vid_h), interpolation=cv2.INTER_NEAREST) > 0
-                    if np.any(m):
-                        keyframes.append(
-                            Keyframe(
-                                local_index=li,
-                                confidence=cf,
-                                box=bx,
-                                mask=m,
-                                class_name="BUTTOCKS_EXPOSED",
-                            )
+            for li in sorted(boxes_by_local.keys()):
+                frame_boxes = boxes_by_local[li]
+                union_m: np.ndarray | None = None
+                best_cf = 0.0
+                best_bx = frame_boxes[0][1]
+                for cf, bx in frame_boxes:
+                    if cf > best_cf:
+                        best_cf, best_bx = cf, bx
+                    res = sam_model.predict(frames[li], bboxes=[bx], verbose=False, device=0)
+                    if res and res[0].masks is not None and len(res[0].masks.data) > 0:
+                        m = (res[0].masks.data[0].detach().cpu().numpy() > 0.5)
+                        if m.shape != (vid_h, vid_w):
+                            m = cv2.resize(m.astype(np.uint8), (vid_w, vid_h), interpolation=cv2.INTER_NEAREST) > 0
+                        if np.any(m):
+                            union_m = m if union_m is None else (union_m | m)
+                if union_m is not None and np.any(union_m):
+                    keyframes.append(
+                        Keyframe(
+                            local_index=li,
+                            confidence=best_cf,
+                            box=best_bx,
+                            mask=union_m,
+                            class_name="BUTTOCKS_EXPOSED",
                         )
+                    )
     except Exception:
         return {}
     finally:
