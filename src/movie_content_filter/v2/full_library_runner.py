@@ -1319,6 +1319,11 @@ class FullLibraryOrchestrator:
                             )
                         report_text = "\n".join(lines) + "\n"
                         (ts_dir / f"{safe_title}.txt").write_text(report_text, encoding="utf-8")
+                        deployed_p = Path(str(deploy_res["deployed_library_path"]))
+                        if deployed_p.parent.is_dir():
+                            (deployed_p.parent / f"{safe_title} - Blur Timestamps.txt").write_text(
+                                report_text, encoding="utf-8"
+                            )
                     except Exception:
                         pass
                 except BackupConflictError as exc:
