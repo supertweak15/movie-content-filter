@@ -160,10 +160,11 @@ print(json.dumps({"rows": rows}))
     $plexAct = if ($t -and $null -ne $t.plex_active_sessions) { [int]$t.plex_active_sessions } else { 0 }
 
     # Compute visible window for completed movies list based on current console height
+    # Keep total rendered rows strictly <= winHeight - 1 so nothing ever scrolls into scrollback!
     $winHeight = try { [Console]::WindowHeight } catch { 35 }
     $winWidth = try { [math]::Max(74, [Console]::WindowWidth - 1) } catch { 100 }
-    $headerRows = 22
-    $listPageSize = [math]::Max(5, $winHeight - $headerRows)
+    $headerRows = 24
+    $listPageSize = [math]::Max(3, $winHeight - $headerRows)
     $maxScroll = [math]::Max(0, $completedLines.Count - $listPageSize)
     if ($autoFollowTail) {
         $scrollOffset = $maxScroll
@@ -172,12 +173,16 @@ print(json.dumps({"rows": rows}))
         if ($scrollOffset -eq $maxScroll) { $autoFollowTail = $true }
     }
 
-    function Write-Line([string]$Text, [string]$Color = 'White') {
+    function Write-Line([string]$Text, [string]$Color = 'White', [switch]$NoNewline) {
         $padded = if ($Text.Length -ge $winWidth) { $Text.Substring(0, $winWidth) } else { $Text.PadRight($winWidth) }
-        Write-Host $padded -ForegroundColor $Color
+        if ($NoNewline) {
+            Write-Host $padded -ForegroundColor $Color -NoNewline
+        } else {
+            Write-Host $padded -ForegroundColor $Color
+        }
     }
 
-    try { [Console]::SetCursorPosition(0, 0) } catch { Clear-Host }
+    Write-Host "`e[H" -NoNewline
     Write-Line '==========================================================================' 'Cyan'
     Write-Line '   SAFEVISION 2.0 — FULL LIBRARY PROCESSING & DEPLOYMENT DASHBOARD        ' 'Cyan'
     Write-Line '==========================================================================' 'Cyan'
@@ -218,8 +223,8 @@ print(json.dumps({"rows": rows}))
         for ($pad = ($endNum - $scrollOffset); $pad -lt $listPageSize; $pad++) {
             Write-Line '' 'White'
         }
-        Write-Line '==========================================================================' 'Cyan'
+        Write-Line '==========================================================================' 'Cyan' -NoNewline
     } else {
-        Write-Line ' [Up/Down/PgUp/PgDn] Scroll | [P] Pause Refresh | [Q] Quit' 'DarkGray'
+        Write-Line ' [Up/Down/PgUp/PgDn] Scroll | [P] Pause Refresh | [Q] Quit' 'DarkGray' -NoNewline
     }
 }
