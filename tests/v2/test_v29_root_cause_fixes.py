@@ -541,9 +541,9 @@ def test_v29_worker_run_phase2_smoke_catches_name_errors(tmp_path: Path, monkeyp
     monkeypatch.setattr(vv, "_resolve_post_stage3_vlm_paths", lambda prefer_8b=True: (tmp_path / ("8b.gguf" if prefer_8b else "4b.gguf"), tmp_path / ("8b.mmproj" if prefer_8b else "4b.mmproj")))
     for fn in ("8b.gguf", "8b.mmproj", "4b.gguf", "4b.mmproj"):
         (tmp_path / fn).write_bytes(b"x")
-    monkeypatch.setattr(vv, "post_stage3_verify_and_blur_buttocks", lambda **kw: {"confirmed": 0, "events_checked": 0, "confirmed_ts": []})
+    monkeypatch.setattr(vv, "post_stage3_verify_and_blur_buttocks", lambda **kw: {"confirmed": 0, "events_checked": 0, "confirmed_ts": [], "frames_added": 0})
     monkeypatch.setattr(vv, "post_stage3_buttocks_triggered_vlm_ground", lambda **kw: {"vlm_hits": 0, "frames_added": 0})
-    monkeypatch.setattr(vv, "post_stage3_verify_genitalia_candidates", lambda **kw: {"confirmed": 0, "checked": 0})
+    monkeypatch.setattr(vv, "post_stage3_verify_genitalia_candidates", lambda **kw: {"confirmed": 0, "checked": 0, "frames_added": 0})
     monkeypatch.setattr(vv, "post_stage3_vlm_prune", lambda **kw: {"vetoed": 0, "checked": 0, "tracks": []})
     def _fake_trec(**kw):
         captured["extra_seed_timestamps"] = list(kw.get("extra_seed_timestamps") or [])
