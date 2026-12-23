@@ -2173,6 +2173,30 @@ def _sam_nvof_buttocks_masks_for_event(
     if not boxes_by_local:
         return {}
 
+    # Densify sparse 0.5s buttocks keyframes with full-frame NudeNet 640m (every 3 frames across the
+    # active buttocks span + 1.5s tail) so SAM re-anchors tightly through camera tilts (matches test clip!).
+    if len(boxes_by_local) < 12:
+        try:
+            from .fp_filter import NudeNet640mVerifier
+            lo_li = max(0, min(boxes_by_local.keys()) - int(round(0.5 * fps)))
+            hi_li = min(len(frames) - 1, max(boxes_by_local.keys()) + int(round(1.5 * fps)))
+            probe_lis = list(range(lo_li, hi_li + 1, 3))
+            if probe_lis:
+                n640_dense = NudeNet640mVerifier()
+                dense_preds = n640_dense.detect_batch([frames[i] for i in probe_lis], batch_size=32)
+                for pli, pdets in zip(probe_lis, dense_preds):
+                    b_hits_p = [
+                        (float(sc), [max(0, min(vid_w - 1, int(round(bx[0])))), max(0, min(vid_h - 1, int(round(bx[1])))), max(1, min(vid_w, int(round(bx[2])))), max(1, min(vid_h, int(round(bx[3]))))])
+                        for cn, sc, bx in pdets
+                        if cn == "BUTTOCKS_EXPOSED" and float(sc) >= 0.22
+                    ]
+                    if b_hits_p:
+                        boxes_by_local[pli] = b_hits_p
+                del n640_dense
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+
     own_sam = sam_model is None
     if own_sam:
         try:
