@@ -105,7 +105,7 @@ _INFANT_CHILD_RE = re.compile(
     re.IGNORECASE,
 )
 _NON_NUDE_DESC_RE = re.compile(
-    r"\b(?:tank\s+top|dress|dresses|shirt|blouse|bra|sports\s+bra|bikini|bikini\s+top|bikini\s+bottom|swimsuit|swimwear|bathing\s+suit|two-piece|one-piece|top\s+with|bare\s+shoulders?|upper\s+chest|cleavage|deep\s+neckline|neckline|jacket|suit|sweater|sleeveless|clothed)\b",
+    r"\b(?:tank\s+top|low-cut\s+top|cropped\s+top|crop\s+top|halter\s+top|tube\s+top|dress|dresses|shirt|blouse|bra|sports\s+bra|bikini|bikini\s+top|bikini\s+bottom|swimsuit|swimwear|bathing\s+suit|two-piece|one-piece|top\s+with|bare\s+shoulders?|upper\s+chest|cleavage|deep\s+neckline|neckline|jacket|suit|sweater|sleeveless|clothed)\b",
     re.IGNORECASE,
 )
 _CLOTHED_CONTRADICTION_RE = re.compile(
@@ -1814,6 +1814,10 @@ def post_stage3_combined_buttocks_and_rcb8x_scan(
     buttocks_ts: list[float] = []
     buttocks_ts_seen: set[float] = set()
     buttocks_hits: list[dict[str, Any]] = []
+    macro_breast_ts: list[float] = []
+    macro_breast_ts_seen: set[float] = set()
+    mb_canvases: list[np.ndarray] = []
+    mb_ts: list[float] = []
     b_canvases: list[np.ndarray] = []
     b_meta: list[tuple[float, float, float, float, float, float]] = []
     b_scanned = 0
@@ -1848,6 +1852,18 @@ def post_stage3_combined_buttocks_and_rcb8x_scan(
                     )
         b_canvases.clear()
         b_meta.clear()
+
+    def _flush_mb32() -> None:
+        if not mb_canvases or b_model is None:
+            return
+        results = b_model.predict(mb_canvases, imgsz=640, conf=0.35, classes=[3], verbose=False, device=0)
+        for ts_val, res in zip(mb_ts, results):
+            if res.boxes is not None and len(res.boxes) > 0:
+                if ts_val not in macro_breast_ts_seen:
+                    macro_breast_ts_seen.add(ts_val)
+                    macro_breast_ts.append(ts_val)
+        mb_canvases.clear()
+        mb_ts.clear()
 
     def _flush_rcb() -> None:
         if not r_batch_frames or r_model is None:
@@ -1989,7 +2005,17 @@ def post_stage3_combined_buttocks_and_rcb8x_scan(
                     r_batch_ts.append(ts)
                     if len(r_batch_frames) >= r_batch_size:
                         _flush_rcb()
+                    # Outside-window 1 FPS NudeNet 640m macro-breast safety net (catches full-screen
+                    # macro close-up breasts like Do the Right Thing 01:22:46 where EraX/YOLO26 return [])
+                    if (not need_b) and b_model is not None:
+                        mb_canvas = np.zeros((640, 640, 3), dtype=np.uint8)
+                        mb_canvas[oy : oy + nh, ox : ox + nw] = cv2.resize(fr, (nw, nh), interpolation=cv2.INTER_AREA)
+                        mb_canvases.append(mb_canvas)
+                        mb_ts.append(ts)
+                        if len(mb_canvases) >= 32:
+                            _flush_mb32()
         _flush_b32()
+        _flush_mb32()
         _flush_rcb()
     finally:
         stop_ev.set()
@@ -2025,6 +2051,7 @@ def post_stage3_combined_buttocks_and_rcb8x_scan(
         "scanned": b_scanned,
         "buttocks_ts": buttocks_ts,
         "buttocks_hits": buttocks_hits,
+        "macro_breast_ts": sorted(macro_breast_ts),
         "elapsed_sec": elapsed,
         "decoder": "nvdec_combined" if use_nvdec else "opencv_combined",
     }
@@ -2539,6 +2566,7 @@ def post_stage3_targeted_vlm_recovery(
     genitalia_global_stride_sec: float = 2.0,
     hold_half_sec: float = 0.55,
     vetoed_intervals: Sequence[tuple[float, float]] | None = None,
+    extra_seed_timestamps: Sequence[float] = (),
     out_json: Path | None = None,
 ) -> dict[str, Any]:
     """Targeted Qwen3-VL-4B recovery with zero clothed-woman breast FPs:
@@ -2631,6 +2659,10 @@ def post_stage3_targeted_vlm_recovery(
             grp = [dt]
     if len(grp) >= 3:
         active_intervals.append((max(0.0, grp[0] - 5.5), min(duration_sec - 0.1, grp[-1] + 5.5)))
+    # Include outside-window 640m macro-breast safety-net seeds (e.g. Do the Right Thing 01:22:35-01:23:15)
+    for mts in sorted({round(float(x), 2) for x in (extra_seed_timestamps or ())}):
+        if not _in_vetoed_span(mts):
+            active_intervals.append((max(0.0, mts - 10.0), min(duration_sec - 0.1, mts + 12.0)))
 
     hits: list[dict[str, Any]] = []
 

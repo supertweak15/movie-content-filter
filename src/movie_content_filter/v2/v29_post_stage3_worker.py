@@ -315,6 +315,7 @@ def _run_phase2(args: argparse.Namespace) -> int:
                     genitalia_window_stride_sec=0.0,
                     genitalia_global_stride_sec=0.0,
                     vetoed_intervals=vetoed_spans,
+                    extra_seed_timestamps=bscan.get("macro_breast_ts") or (),
                     out_json=qual_dir / "vlm-targeted-recovery.json",
                 )
         else:
