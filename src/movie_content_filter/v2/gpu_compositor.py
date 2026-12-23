@@ -63,6 +63,39 @@ def _heavy_blur_tensor(image: torch.Tensor, kernel: int) -> torch.Tensor:
     return separable_gaussian(separable_gaussian(up, kernel), max(31, kernel // 2 | 1))
 
 
+def _rectangularize_mask(
+    mask: np.ndarray,
+    *,
+    pad_frac: float = 0.14,
+    min_pad_px: int = 12,
+) -> np.ndarray:
+    """Convert each connected mask component into a slightly enlarged filled rectangle.
+
+    Eliminates recognizable anatomical silhouettes (e.g. SAM buttocks contours) while
+    adding generous margin around each blurred region.
+    """
+    h, w = mask.shape[:2]
+    num_labels, _labels, stats, _centroids = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    if num_labels <= 1:
+        return mask
+    rect_mask = np.zeros_like(mask)
+    for lbl in range(1, num_labels):
+        x = int(stats[lbl, cv2.CC_STAT_LEFT])
+        y = int(stats[lbl, cv2.CC_STAT_TOP])
+        bw = int(stats[lbl, cv2.CC_STAT_WIDTH])
+        bh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
+        if bw <= 0 or bh <= 0:
+            continue
+        px = min(140, max(min_pad_px, int(round(bw * pad_frac))))
+        py = min(140, max(min_pad_px, int(round(bh * pad_frac))))
+        rx1 = max(0, x - px)
+        ry1 = max(0, y - py)
+        rx2 = min(w, x + bw + px)
+        ry2 = min(h, y + bh + py)
+        rect_mask[ry1:ry2, rx1:rx2] = 1
+    return rect_mask
+
+
 def apply_approved_gpu_blur(
     frame: np.ndarray,
     lowres_mask: np.ndarray,
@@ -118,6 +151,8 @@ def apply_approved_gpu_blur(
     mask_roi = (cv2.morphologyEx(roi_raw, cv2.MORPH_CLOSE, _STRUCTURING_ELEMENT_7) > 0).astype(np.uint8)
     if not mask_roi.any():
         return frame
+    if heavy_blur:
+        mask_roi = _rectangularize_mask(mask_roi)
 
     dev = device or (torch.device("cuda:0") if torch.cuda.is_available() else torch.device("cpu"))
     frame_roi = np.ascontiguousarray(frame[y1:y2, x1:x2])
@@ -215,6 +250,8 @@ def apply_approved_gpu_blur_nv12_roi(
     mask_roi = (cv2.morphologyEx(roi_raw, cv2.MORPH_CLOSE, _STRUCTURING_ELEMENT_7) > 0).astype(np.uint8)
     if not mask_roi.any():
         return raw_nv12
+    if heavy_blur:
+        mask_roi = _rectangularize_mask(mask_roi)
 
     # Slice ONLY the even-aligned ROI planes from NV12 -> convert ROI to BGR -> GPU blur -> write back NV12 ROI!
     out_buf = bytearray(raw_nv12)
