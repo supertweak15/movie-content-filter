@@ -14,22 +14,26 @@ from movie_content_filter.v2.library_deployer import (
     deploy_edited_item,
     format_plex_edited_title,
     resolve_backup_destination,
+    resolve_movie_output_destination,
 )
+from movie_content_filter.v2.migrate_edited_movies import migrate_processed_movies
 
 
 def test_format_plex_edited_title_movies_and_tv() -> None:
-    assert format_plex_edited_title(media_type="movie", title="Mulholland Drive", year="2001") == "Mulholland Drive (2001) [Censored and Blurred]"
-    assert format_plex_edited_title(media_type="movie", title="American Pie 2 (2001)", year="2001", has_profanity_muting=True, has_nudity_blur=False) == "American Pie 2 (2001) [Censored]"
-    assert format_plex_edited_title(media_type="movie", title="American Pie 2 (2001) [SafeVision Edited]", year="2001", has_profanity_muting=True, has_nudity_blur=True) == "American Pie 2 (2001) [Censored and Blurred]"
-    assert format_plex_edited_title(media_type="movie", title="American Pie 2 (2001) [Censored]", year="2001", has_profanity_muting=True, has_nudity_blur=True) == "American Pie 2 (2001) [Censored and Blurred]"
-    assert format_plex_edited_title(media_type="movie", title="Silent Film", year="1920", has_profanity_muting=False, has_nudity_blur=True) == "Silent Film (1920) [Blurred]"
-    assert format_plex_edited_title(media_type="tv", title="Pilot", year="2008") == "Pilot [Censored and Blurred]"
-    assert format_plex_edited_title(media_type="tv", title="Pilot [SafeVision Edited]", year="2008", has_profanity_muting=True, has_nudity_blur=False) == "Pilot [Censored]"
+    assert format_plex_edited_title(media_type="movie", title="Mulholland Drive", year="2001") == "Mulholland Drive [censored]"
+    assert format_plex_edited_title(media_type="movie", title="American Pie 2", year="2001", has_profanity_muting=True, has_nudity_blur=False) == "American Pie 2 [muted]"
+    assert format_plex_edited_title(media_type="movie", title="American Pie 2 [muted]", year="2001", has_profanity_muting=True, has_nudity_blur=False) == "American Pie 2 [muted]"
+    assert format_plex_edited_title(media_type="movie", title="American Pie 2 [SafeVision Edited]", year="2001", has_profanity_muting=True, has_nudity_blur=True) == "American Pie 2 [censored]"
+    assert format_plex_edited_title(media_type="movie", title="American Pie 2 [Censored and Blurred] [censored]", year="2001", has_profanity_muting=True, has_nudity_blur=True) == "American Pie 2 [censored]"
+    assert format_plex_edited_title(media_type="movie", title="Silent Film", year="1920", has_profanity_muting=False, has_nudity_blur=True) == "Silent Film [censored]"
+    assert format_plex_edited_title(media_type="tv", title="Pilot", year="2008") == "Pilot [censored]"
+    assert format_plex_edited_title(media_type="tv", title="Pilot [SafeVision Edited]", year="2008", has_profanity_muting=True, has_nudity_blur=False) == "Pilot [muted]"
 
 
 def test_deploy_preserves_original_backup_never_overwrites_and_replaces_atomically(tmp_path: Path) -> None:
     movie_root = tmp_path / "Movies"
-    backup_root = tmp_path / "Unedited Movies"
+    movie_output_root = tmp_path / "Edited Movies"
+    backup_root = tmp_path / "Original unblurred movies"
     tv_root = tmp_path / "TV SHOWS"
     tv_backup = tmp_path / "Unedited TV Shows"
 
@@ -38,6 +42,8 @@ def test_deploy_preserves_original_backup_never_overwrites_and_replaces_atomical
     orig = m_dir / "Test.Movie.2020.mp4"
     orig_bytes = b"ORIGINAL_MOVIE_BYTES_" * 6000
     orig.write_bytes(orig_bytes)
+    (m_dir / "Test.Movie.2020.srt").write_text("1\n00:00:01,000 --> 00:00:02,000\nHello\n", encoding="utf-8")
+    (m_dir / "movie.nfo").write_text("<movie><title>Test Movie</title></movie>", encoding="utf-8")
 
     rendered = tmp_path / "render_tmp" / "Test.Movie.2020.mp4"
     rendered.parent.mkdir(parents=True)
@@ -77,6 +83,7 @@ def test_deploy_preserves_original_backup_never_overwrites_and_replaces_atomical
             title="Test Movie",
             year="2020",
             movie_root=movie_root,
+            movie_output_root=movie_output_root,
             tv_root=tv_root,
             movie_backup_root=backup_root,
             tv_backup_root=tv_backup,
@@ -87,21 +94,32 @@ def test_deploy_preserves_original_backup_never_overwrites_and_replaces_atomical
     expected_backup = resolve_backup_destination(
         orig, media_type="movie", movie_root=movie_root, movie_backup_root=backup_root
     )
-    expected_censored = m_dir / "Test.Movie.2020_censored.mp4"
+    expected_censored = resolve_movie_output_destination(
+        orig, movie_root=movie_root, movie_output_root=movie_output_root
+    )
+    expected_out_dir = movie_output_root / "Test Movie (2020)"
+    assert expected_backup == (backup_root / "Test Movie (2020)" / "Test.Movie.2020.mp4").resolve()
     assert expected_backup.is_file()
     assert compute_sha256_file(expected_backup) == orig_sha
     assert not orig.exists()
+    assert not m_dir.exists()  # emptied source movie folder cleaned up after sidecars moved
+    assert expected_censored == (expected_out_dir / "Test.Movie.2020_censored.mp4").resolve()
     assert expected_censored.is_file()
     assert compute_sha256_file(expected_censored) == edited_sha
     assert not rendered.exists()
-    # ONLY the single validated _censored file remains in the Plex library folder
-    assert [p.name for p in m_dir.iterdir()] == ["Test.Movie.2020_censored.mp4"]
+    assert sorted(p.name for p in expected_out_dir.iterdir()) == [
+        "Test.Movie.2020.srt",
+        "Test.Movie.2020_censored.mp4",
+        "movie.nfo",
+    ]
+    assert rec["sidecars_moved"] == 2
     assert rec["backup_status"] == "CREATED_AND_VERIFIED"
     assert rec["deployed_library_path"] == str(expected_censored.resolve())
     assert journal.is_file()
 
     # Now verify BackupConflictError prevents EVER overwriting a conflicting backup!
     # Re-create a different file at orig path to simulate a backup conflict
+    m_dir.mkdir(parents=True, exist_ok=True)
     orig.write_bytes(b"DIFFERENT_ORIGINAL_BYTES_" * 6000)
     rendered2 = tmp_path / "render_tmp" / "Test.Movie.2020_v2.mp4"
     rendered2.write_bytes(b"ANOTHER_EDIT_" * 6000)
@@ -122,6 +140,7 @@ def test_deploy_preserves_original_backup_never_overwrites_and_replaces_atomical
                 title="Test Movie",
                 year="2020",
                 movie_root=movie_root,
+                movie_output_root=movie_output_root,
                 tv_root=tv_root,
                 movie_backup_root=backup_root,
                 tv_backup_root=tv_backup,
@@ -129,3 +148,224 @@ def test_deploy_preserves_original_backup_never_overwrites_and_replaces_atomical
             )
     # Original backup MUST remain completely untouched!
     assert compute_sha256_file(expected_backup) == orig_sha
+
+
+def test_migrate_processed_movies_dry_run_and_apply(tmp_path: Path) -> None:
+    import json
+    import sqlite3
+
+    movie_root = tmp_path / "Movies"
+    output_root = tmp_path / "Edited Movies"
+    reports_dir = tmp_path / "reports"
+    qdb = tmp_path / "queue.sqlite"
+
+    # 1. COMPLETE movie already ending in _censored + sidecars
+    m1 = movie_root / "Movie A (2020)" / "Movie.A.2020_censored.mkv"
+    m1.parent.mkdir(parents=True)
+    m1.write_bytes(b"movie-a")
+    (m1.parent / "Movie.A.2020.srt").write_text("sub-a", encoding="utf-8")
+
+    # 2. ALREADY_DEPLOYED movie missing _censored suffix + nfo/art sidecars
+    m2 = movie_root / "Movie B (2021)" / "Movie.B.2021.CLEAN.mkv"
+    m2.parent.mkdir(parents=True)
+    m2.write_bytes(b"movie-b")
+    (m2.parent / "poster.jpg").write_bytes(b"jpg-b")
+
+    # 3. ALREADY_DEPLOYED movie missing on disk (skip if missing)
+    m3 = movie_root / "Movie C (2022)" / "Movie.C.2022_censored.mp4"
+
+    # 4. QUEUED .CLEAN movie awaiting BLUR_ONLY (must NOT be moved!)
+    m4 = movie_root / "Movie D (2023)" / "Movie.D.2023.CLEAN.mkv"
+    m4.parent.mkdir(parents=True)
+    m4.write_bytes(b"movie-d-queued")
+
+    # 5. Pre-existing target in output_root/<Folder> (never overwrite!)
+    m5 = movie_root / "Movie E (2024)" / "Movie.E.2024_censored.mp4"
+    m5.parent.mkdir(parents=True)
+    m5.write_bytes(b"movie-e-src")
+    existing_e = output_root / "Movie E (2024)" / "Movie.E.2024_censored.mp4"
+    existing_e.parent.mkdir(parents=True)
+    existing_e.write_bytes(b"movie-e-existing")
+
+    # 6. Previously flat-moved file in output_root with sidecar folder still in movie_root
+    m6_orig_dir = movie_root / "Movie F (2025)"
+    m6_orig_dir.mkdir(parents=True)
+    (m6_orig_dir / "Movie.F.2025.nfo").write_text("<movie/>", encoding="utf-8")
+    m6_flat = output_root / "Movie.F.2025_censored.mkv"
+    m6_flat.write_bytes(b"movie-f-flat")
+
+    con = sqlite3.connect(str(qdb))
+    con.execute(
+        """
+        CREATE TABLE full_library_jobs (
+            job_id INTEGER PRIMARY KEY,
+            media_type TEXT,
+            title TEXT,
+            status TEXT,
+            file_path TEXT,
+            deployed_path TEXT,
+            updated_utc TEXT
+        )
+        """
+    )
+    con.executemany(
+        "INSERT INTO full_library_jobs VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [
+            (1, "movie", "Movie A", "COMPLETE", str(movie_root / "Movie A (2020)" / "Movie.A.2020.mkv"), str(m1), ""),
+            (2, "movie", "Movie B", "ALREADY_DEPLOYED", str(m2), None, ""),
+            (3, "movie", "Movie C", "ALREADY_DEPLOYED", str(m3), None, ""),
+            (4, "movie", "Movie D", "QUEUED", str(m4), None, ""),
+            (5, "movie", "Movie E", "ALREADY_DEPLOYED", str(m5), None, ""),
+            (6, "tv", "Show Ep 1", "ALREADY_DEPLOYED", str(tmp_path / "TV" / "ep1_censored.mkv"), None, ""),
+            (7, "movie", "Movie F", "ALREADY_DEPLOYED", str(m6_orig_dir / "Movie.F.2025.mkv"), str(m6_flat), ""),
+        ],
+    )
+    con.commit()
+    con.close()
+
+    dry_manifest = reports_dir / "dry.json"
+    dry = migrate_processed_movies(
+        movie_root=movie_root,
+        output_root=output_root,
+        queue_db_path=qdb,
+        manifest_path=dry_manifest,
+        reports_dir=reports_dir,
+        dry_run=True,
+    )
+    assert dry_manifest.is_file()
+    assert dry["counts"]["planned_move"] == 3
+    assert dry["counts"]["sidecars_planned"] == 3
+    assert dry["counts"]["renamed_to_censored"] == 1
+    assert dry["counts"]["skipped_missing"] == 1
+    assert dry["counts"]["skipped_exists"] == 1
+    assert dry["db_stats"]["db_already_deployed_total"] == 5
+    assert m1.is_file() and m2.is_file() and m4.is_file() and m6_flat.is_file()
+
+    apply_manifest = reports_dir / "apply.json"
+    res = migrate_processed_movies(
+        movie_root=movie_root,
+        output_root=output_root,
+        queue_db_path=qdb,
+        manifest_path=apply_manifest,
+        reports_dir=reports_dir,
+        dry_run=False,
+    )
+    assert res["counts"]["moved"] == 3
+    assert res["counts"]["folders_moved"] == 3
+    assert res["counts"]["sidecars_moved"] == 3
+    assert res["counts"]["skipped_missing"] == 1
+    assert res["counts"]["skipped_exists"] == 1
+    assert res["counts"]["errors"] == 0
+    assert (output_root / "Movie A (2020)" / "Movie.A.2020_censored.mkv").read_bytes() == b"movie-a"
+    assert (output_root / "Movie A (2020)" / "Movie.A.2020.srt").read_text(encoding="utf-8") == "sub-a"
+    assert (output_root / "Movie B (2021)" / "Movie.B.2021.CLEAN_censored.mkv").read_bytes() == b"movie-b"
+    assert (output_root / "Movie B (2021)" / "poster.jpg").read_bytes() == b"jpg-b"
+    assert (output_root / "Movie F (2025)" / "Movie.F.2025_censored.mkv").read_bytes() == b"movie-f-flat"
+    assert (output_root / "Movie F (2025)" / "Movie.F.2025.nfo").read_text(encoding="utf-8") == "<movie/>"
+    assert not m1.parent.exists() and not m2.parent.exists() and not m6_orig_dir.exists() and not m6_flat.exists()
+    assert m4.is_file()  # QUEUED .CLEAN left untouched
+    assert existing_e.read_bytes() == b"movie-e-existing"  # never overwritten
+
+    # Verify DB deployed_path updated for moved jobs
+    con = sqlite3.connect(str(qdb))
+    dep_rows = dict(con.execute("SELECT job_id, deployed_path FROM full_library_jobs WHERE job_id IN (1, 2, 7)").fetchall())
+    con.close()
+    assert dep_rows[1] == str((output_root / "Movie A (2020)" / "Movie.A.2020_censored.mkv").resolve())
+    assert dep_rows[2] == str((output_root / "Movie B (2021)" / "Movie.B.2021.CLEAN_censored.mkv").resolve())
+    assert dep_rows[7] == str((output_root / "Movie F (2025)" / "Movie.F.2025_censored.mkv").resolve())
+    assert json.loads(apply_manifest.read_text(encoding="utf-8"))["counts"]["moved"] == 3
+
+
+def test_migrate_processed_movies_plex_tagging_pass(tmp_path: Path) -> None:
+    import sqlite3
+
+    movie_root = tmp_path / "Movies"
+    output_root = tmp_path / "Edited Movies"
+    reports_dir = tmp_path / "reports"
+    qdb = tmp_path / "queue.sqlite"
+
+    f_muted = output_root / "Muted Movie (2020)" / "Muted.Movie.2020_censored.mkv"
+    f_muted.parent.mkdir(parents=True)
+    f_muted.write_bytes(b"muted")
+
+    f_censored = output_root / "Censored Movie (2021)" / "Censored.Movie.2021_censored.mkv"
+    f_censored.parent.mkdir(parents=True)
+    f_censored.write_bytes(b"censored")
+
+    con = sqlite3.connect(str(qdb))
+    con.execute(
+        """
+        CREATE TABLE full_library_jobs (
+            job_id INTEGER PRIMARY KEY,
+            media_type TEXT,
+            title TEXT,
+            year TEXT,
+            status TEXT,
+            file_path TEXT,
+            deployed_path TEXT,
+            plex_rating_key TEXT,
+            processing_mode TEXT,
+            run_profanity INTEGER,
+            run_nudity_blur INTEGER,
+            reason TEXT,
+            plex_new_title TEXT,
+            updated_utc TEXT
+        )
+        """
+    )
+    con.executemany(
+        "INSERT INTO full_library_jobs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            (1, "movie", "Muted Movie", "2020", "COMPLETE", str(movie_root / "Muted Movie (2020)" / "Muted.Movie.2020.mkv"), str(f_muted), "101", "PROFANITY_ONLY", 1, 0, "", None, ""),
+            (2, "movie", "Censored Movie", "2021", "COMPLETE", str(movie_root / "Censored Movie (2021)" / "Censored.Movie.2021.mkv"), str(f_censored), "102", "BOTH", 1, 1, "", None, ""),
+        ],
+    )
+    con.commit()
+    con.close()
+
+    dry = migrate_processed_movies(
+        movie_root=movie_root,
+        output_root=output_root,
+        queue_db_path=qdb,
+        manifest_path=reports_dir / "plex-dry.json",
+        reports_dir=reports_dir,
+        dry_run=True,
+        update_plex=True,
+    )
+    assert dry["counts"]["plex_planned"] == 2
+    planned_titles = {it["job_id"]: it["plex_planned_title"] for it in dry["items"]}
+    assert planned_titles == {1: "Muted Movie [muted]", 2: "Censored Movie [censored]"}
+
+    calls: list[tuple[str, bool, bool]] = []
+
+    def _fake_plex(**kwargs):
+        calls.append((kwargs["fallback_title"], kwargs["has_profanity_muting"], kwargs["has_nudity_blur"]))
+        t = format_plex_edited_title(
+            media_type="movie",
+            title=kwargs["fallback_title"],
+            year=kwargs["fallback_year"],
+            has_profanity_muting=kwargs["has_profanity_muting"],
+            has_nudity_blur=kwargs["has_nudity_blur"],
+        )
+        return {"plex_verified": True, "new_title": t}
+
+    with patch("movie_content_filter.v2.migrate_edited_movies.update_and_verify_plex_edited_metadata", side_effect=_fake_plex):
+        res = migrate_processed_movies(
+            movie_root=movie_root,
+            output_root=output_root,
+            queue_db_path=qdb,
+            manifest_path=reports_dir / "plex-apply.json",
+            reports_dir=reports_dir,
+            dry_run=False,
+            update_plex=True,
+            plex_base_url="http://127.0.0.1:32400",
+            plex_token="tok",
+        )
+    assert res["counts"]["plex_updated"] == 2
+    assert res["counts"]["plex_errors"] == 0
+    assert calls == [("Muted Movie", True, False), ("Censored Movie", True, True)]
+
+    con = sqlite3.connect(str(qdb))
+    t_rows = dict(con.execute("SELECT job_id, plex_new_title FROM full_library_jobs").fetchall())
+    con.close()
+    assert t_rows == {1: "Muted Movie [muted]", 2: "Censored Movie [censored]"}

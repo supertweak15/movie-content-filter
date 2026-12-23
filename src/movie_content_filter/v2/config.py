@@ -43,6 +43,7 @@ def load_dotenv_into_environ(env_path: Path | None = None) -> dict[str, str]:
 @dataclass(frozen=True)
 class LibraryPathsConfig:
     movies_dir: Path | None = None
+    movies_output_dir: Path | None = None
     movies_backup_dir: Path | None = None
     tv_dir: Path | None = None
     tv_backup_dir: Path | None = None
@@ -118,6 +119,7 @@ def load_safevision_config(config_path: str | Path | None = None) -> SafeVisionC
             "library_mode": "plex+kometa",
             "paths": {
                 "movies_dir": leg.get("movies_library_root"),
+                "movies_output_dir": leg.get("movies_output_root"),
                 "movies_backup_dir": leg.get("movies_backup_root"),
                 "tv_dir": leg.get("tv_library_root"),
                 "tv_backup_dir": leg.get("tv_backup_root"),
@@ -133,6 +135,7 @@ def load_safevision_config(config_path: str | Path | None = None) -> SafeVisionC
     p_raw = raw.get("paths") or {}
     paths = LibraryPathsConfig(
         movies_dir=_opt_path(p_raw.get("movies_dir")),
+        movies_output_dir=_opt_path(p_raw.get("movies_output_dir")),
         movies_backup_dir=_opt_path(p_raw.get("movies_backup_dir")),
         tv_dir=_opt_path(p_raw.get("tv_dir")),
         tv_backup_dir=_opt_path(p_raw.get("tv_backup_dir")),

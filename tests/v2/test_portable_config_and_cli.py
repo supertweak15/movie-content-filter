@@ -18,6 +18,7 @@ def test_portable_config_loads_folder_mode_and_relative_paths(tmp_path: Path, mo
                 "library_mode": "folder",
                 "paths": {
                     "movies_dir": str(tmp_path / "Movies"),
+                    "movies_output_dir": str(tmp_path / "Edited Movies"),
                     "movies_backup_dir": str(tmp_path / "Backups"),
                     "temp_dir": str(tmp_path / "Temp"),
                 },
@@ -33,6 +34,7 @@ def test_portable_config_loads_folder_mode_and_relative_paths(tmp_path: Path, mo
     cfg = load_safevision_config(cfg_file)
     assert cfg.library_mode == "folder"
     assert cfg.paths.movies_dir == tmp_path / "Movies"
+    assert cfg.paths.movies_output_dir == tmp_path / "Edited Movies"
     assert cfg.paths.movies_backup_dir == tmp_path / "Backups"
     assert cfg.kometa.enabled is False
     assert cfg.plex.pause_for_playback is False
@@ -78,3 +80,36 @@ def test_cli_status_reads_telemetry_json(tmp_path: Path, capsys) -> None:
     out = capsys.readouterr().out
     assert "Test Movie" in out
     assert "42.5%" in out
+
+
+def test_cli_migrate_movies_dry_run(tmp_path: Path, capsys) -> None:
+    m_root = tmp_path / "Movies"
+    o_root = tmp_path / "Edited Movies"
+    r_dir = tmp_path / "reports"
+    f1 = m_root / "Film (2020)" / "Film.2020_censored.mp4"
+    f1.parent.mkdir(parents=True)
+    f1.write_bytes(b"data")
+
+    cfg_file = tmp_path / "safevision.config.json"
+    cfg_file.write_text(
+        json.dumps(
+            {
+                "library_mode": "folder",
+                "paths": {
+                    "movies_dir": str(m_root),
+                    "movies_output_dir": str(o_root),
+                    "reports_dir": str(r_dir),
+                    "cache_dir": str(tmp_path / "cache"),
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    manifest = r_dir / "mig-dry.json"
+    rc = cli.main(["--config", str(cfg_file), "migrate-movies", "--dry-run", "--manifest", str(manifest)])
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["dry_run"] is True
+    assert out["counts"]["planned_move"] == 1
+    assert manifest.is_file()
+    assert f1.is_file()

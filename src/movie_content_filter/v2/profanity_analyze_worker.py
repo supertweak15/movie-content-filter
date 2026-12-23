@@ -13,13 +13,15 @@ import re
 import sys
 import time
 import traceback
+import wave
 from pathlib import Path
 
+import numpy as np
 from faster_whisper import BatchedInferencePipeline, WhisperModel
 
 F_WORD_PATTERN = re.compile(
-    r"^(?:(?:mother|mutha)?(?:f+[u|a|o|e|i|*#@\-]*c*k+|ph+[u|a|e|o|*#@\-]*c*k+|f+c+k+|f+k+|effing))"
-    r"(?:er|ers|ed|ing|ings|in|en|ery|s)?$",
+    r"^(?:(?:mother|mutha|mu|cluster|mind|skull|bum|rat|star|butt|mind|un|over|mind)?(?:f+[u|a|o|e|i|*#@\-]*c*k+|ph+[u|a|e|o|*#@\-]*c*k+|f+c+k+|f+k+|effing))"
+    r"(?:er|ers|ed|ing|ings|in|en|ery|a|as|s|head|heads|face|faces|wad|wads|wit|wits|boy|boys|up|ups|tard|tards|stick|sticks|nut|nuts|off|offs|hole|holes)?$",
     re.I,
 )
 INNOCENT = {
@@ -42,6 +44,93 @@ def is_f_word(text: str) -> bool:
     )
 
 
+_SRT_TS_RE = re.compile(
+    r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{3})"
+)
+_SRT_WORD_RE = re.compile(r"[A-Za-z*#@'\-]+")
+
+
+def _extract_srt_fword_cues(movie_path: Path | None) -> list[tuple[float, float]]:
+    """Return ``(start_sec, end_sec)`` cues containing an f-word from a sidecar English ``.srt``."""
+    if movie_path is None or not movie_path.parent.is_dir():
+        return []
+    srts = sorted(movie_path.parent.glob("*.srt"))
+    if not srts:
+        return []
+    # Prefer sidecar matching movie stem or English tag; fall back to first .srt
+    stem_low = movie_path.stem.lower()
+    chosen = next(
+        (s for s in srts if stem_low in s.stem.lower() or s.stem.lower().endswith((".en", ".eng", "_en", "english"))),
+        srts[0],
+    )
+    try:
+        txt = chosen.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return []
+    cues: list[tuple[float, float]] = []
+    for block in re.split(r"\r?\n\r?\n", txt):
+        m = _SRT_TS_RE.search(block)
+        if not m:
+            continue
+        body = " ".join(block.splitlines()[2:])
+        if any(is_f_word(tok) for tok in _SRT_WORD_RE.findall(body)):
+            s = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3)) + int(m.group(4)) / 1000.0
+            e = int(m.group(5)) * 3600 + int(m.group(6)) * 60 + int(m.group(7)) + int(m.group(8)) / 1000.0
+            cues.append((s, max(s + 0.3, e)))
+    return cues
+
+
+def _collect_segment_hits(seg, *, time_offset: float, max_word_duration: float) -> list[dict]:
+    """Extract f-word hits from a Whisper segment (1/2/3-token merges + segment-text fallback)."""
+    seg_hits: list[dict] = []
+    words = seg.words or []
+    i = 0
+    while i < len(words):
+        word = words[i]
+        matched = is_f_word(word.word)
+        span_end = float(word.end)
+        span_text = word.word.strip()
+        step = 1
+        if not matched and i < len(words) - 1:
+            pfx = re.sub(r"[^a-z]", "", word.word.lower())
+            if pfx in {"f", "fu", "fuc", "mu", "moth", "mother", "mutha", "cluster", "mind", "butt"}:
+                if is_f_word(word.word + words[i + 1].word):
+                    matched = True
+                    span_end = float(words[i + 1].end)
+                    span_text = (word.word + words[i + 1].word).strip()
+                    step = 2
+                elif i < len(words) - 2 and is_f_word(word.word + words[i + 1].word + words[i + 2].word):
+                    matched = True
+                    span_end = float(words[i + 2].end)
+                    span_text = (word.word + words[i + 1].word + words[i + 2].word).strip()
+                    step = 3
+        if matched:
+            st = time_offset + float(word.start)
+            en = min(time_offset + span_end, st + max_word_duration)
+            seg_hits.append(
+                {
+                    "start": round(st, 4),
+                    "end": round(en, 4),
+                    "word": span_text,
+                    "probability": round(float(getattr(word, "probability", 0.0) or 0.0), 4),
+                }
+            )
+        i += step
+    if not seg_hits and getattr(seg, "text", ""):
+        if any(is_f_word(tok) for tok in _SRT_WORD_RE.findall(str(seg.text))):
+            st = time_offset + float(seg.start)
+            en = min(time_offset + float(seg.end), st + max_word_duration)
+            seg_hits.append(
+                {
+                    "start": round(st, 4),
+                    "end": round(en, 4),
+                    "word": "fuck",
+                    "probability": 0.5,
+                }
+            )
+    return seg_hits
+
+
 def _transcribe_wav(
     model: BatchedInferencePipeline,
     *,
@@ -57,6 +146,7 @@ def _transcribe_wav(
     lead_padding: float,
     tail_padding: float,
     max_word_duration: float,
+    movie_path: Path | None = None,
 ) -> dict:
     t0 = time.perf_counter()
 
@@ -97,26 +187,48 @@ def _transcribe_wav(
     hits: list[dict] = []
     for seg in segs:
         seg_end = float(seg.end)
-        pct = 3.0 + 92.0 * min(1.0, max(0.0, seg_end / max(duration, 1.0)))
+        pct = 3.0 + 90.0 * min(1.0, max(0.0, seg_end / max(duration, 1.0)))
         emit("transcribing", pct, seg_end, f"Transcribed {seg_end:.1f}s / {duration:.1f}s ({len(hits)} hits)")
-        words = seg.words or []
-        for i, word in enumerate(words):
-            matched = is_f_word(word.word)
-            if not matched and i < len(words) - 1:
-                pfx = re.sub(r"[^a-z]", "", word.word.lower())
-                if pfx in {"f", "fu", "fuc", "moth", "mother"}:
-                    matched = is_f_word(word.word + words[i + 1].word)
-            if matched:
-                st = float(word.start)
-                en = min(float(word.end), st + max_word_duration)
-                hits.append(
-                    {
-                        "start": round(st, 4),
-                        "end": round(en, 4),
-                        "word": word.word.strip(),
-                        "probability": round(float(getattr(word, "probability", 0.0) or 0.0), 4),
-                    }
-                )
+        hits.extend(_collect_segment_hits(seg, time_offset=0.0, max_word_duration=max_word_duration))
+
+    # Subtitle-guided unbatched (no-VAD) rescue pass for any English .srt f-word cue missed by batched VAD
+    srt_cues = _extract_srt_fword_cues(movie_path)
+    if srt_cues:
+        missed_cues = [
+            (cs, ce)
+            for cs, ce in srt_cues
+            if not any((cs - 3.5) <= h["start"] <= (ce + 3.5) for h in hits)
+        ]
+        if missed_cues:
+            emit("subtitle_rescue", 95.0, duration, f"Rescuing {len(missed_cues)} missed subtitle f-word cues (no-VAD)")
+            try:
+                with wave.open(str(asr_wav), "rb") as wf:
+                    sr = wf.getframerate()
+                    n_frames = wf.getnframes()
+                    raw_model = getattr(model, "model", model)
+                    for cs, ce in missed_cues:
+                        win_s = max(0.0, cs - 2.5)
+                        win_e = min(n_frames / max(1.0, float(sr)), ce + 2.5)
+                        if win_e <= win_s + 0.1:
+                            continue
+                        wf.setpos(int(win_s * sr))
+                        pcm = wf.readframes(int((win_e - win_s) * sr))
+                        audio_f32 = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+                        if audio_f32.size < 1600:
+                            continue
+                        r_segs, _ = raw_model.transcribe(
+                            audio_f32,
+                            language="en",
+                            beam_size=beam_size,
+                            word_timestamps=True,
+                            condition_on_previous_text=False,
+                            initial_prompt="Warning: explicit audio containing swearing: fuck, fuuuuck, fucked, fucking, motherfucker.",
+                            vad_filter=False,
+                        )
+                        for r_seg in r_segs:
+                            hits.extend(_collect_segment_hits(r_seg, time_offset=win_s, max_word_duration=max_word_duration))
+            except Exception:
+                pass
 
     hits.sort(key=lambda x: x["start"])
     deduped: list[dict] = []
@@ -168,6 +280,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="SafeVision 2.0 Analyze-Once profanity worker (metadata only)")
     parser.add_argument("--serve", action="store_true", help="Keep Whisper model hot in VRAM and serve JSON-lines requests")
     parser.add_argument("--asr-wav", default="")
+    parser.add_argument("--movie-path", default="")
     parser.add_argument("--output-json", default="")
     parser.add_argument("--progress", default="")
     parser.add_argument("--duration", type=float, default=0.0)
@@ -210,6 +323,7 @@ def main() -> None:
                     lead_padding=float(req.get("lead_padding", args.lead_padding)),
                     tail_padding=float(req.get("tail_padding", args.tail_padding)),
                     max_word_duration=float(req.get("max_word_duration", args.max_word_duration)),
+                    movie_path=Path(str(req["movie_path"])) if req.get("movie_path") else None,
                 )
                 print(json.dumps(res), flush=True)
             except Exception as exc:
@@ -253,6 +367,7 @@ def main() -> None:
         lead_padding=args.lead_padding,
         tail_padding=args.tail_padding,
         max_word_duration=args.max_word_duration,
+        movie_path=Path(args.movie_path) if args.movie_path else None,
     )
     print(json.dumps({"match_count": res["match_count"], "elapsed_seconds": res["elapsed_seconds"]}))
 

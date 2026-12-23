@@ -15,6 +15,8 @@
       "enabled": true
     }
   ],
+  "movies_output_root": "D:\\Edited Movies",
+  "movies_backup_root": "E:\\Original unblurred movies",
   "cache_root": "E:\\movie-content-filter\\cache\\v2-metadata",
   "unattended_auto_processing_enabled": true,
   "plex_base_url": "http://127.0.0.1:32400"

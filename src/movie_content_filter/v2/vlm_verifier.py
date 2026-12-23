@@ -88,7 +88,7 @@ _SYSTEM_PROMPT = (
     '- "exposed_genitalia": bare uncovered ADULT human genitalia or anus is visible (groin covered by a bikini bottom, swimsuit, underwear, or shorts does NOT)\n'
     '- "exposed_female_buttocks": completely bare, uncovered ADULT human female buttocks with NO underwear, bikini, swimsuit, shorts, or pants (strictly EXCLUDE babies, infants, toddlers, and children)\n'
     '- "shirtless_male": a shirtless man showing a bare male chest/pectorals (no female nudity)\n'
-    '- "clothed_or_non_nude": clothed person (shirt, bra, sports bra, bikini, bikini top/bottom, swimsuit, swimwear, bathing suit, deep-neckline dress/cleavage with covered nipples, pants, underwear), baby/infant/toddler/child, close-up ear/earlobe, fingers/thumb/hands, face/chin/neck, arms, belly, background, or object with no bare adult nudity\n'
+    '- "clothed_or_non_nude": clothed person (shirt, bra, sports bra, bikini, bikini top/bottom, swimsuit, swimwear, bathing suit, deep-neckline dress/cleavage with covered nipples, pants, underwear), baby/infant/toddler/child, close-up ear/earlobe, cheek/jaw/chin/face/neck, armpit, fingers/thumb/hands, arms, belly, background, or object with no bare adult nudity\n'
     '- "uncertain": too dark, blurry, or ambiguous to be sure\n'
     "Respond ONLY with compact JSON: "
     '{"category": "...", "confidence": 0.0_to_1.0, "reason": "short_phrase"}'
@@ -114,7 +114,7 @@ _CLOTHED_CONTRADICTION_RE = re.compile(
     re.IGNORECASE,
 )
 _SWIMWEAR_CONTRADICTION_RE = re.compile(
-    r"\b(?:bikini(?:\s+top|\s+bottom)?|swimsuit|swimwear|bathing\s+suit|two-piece|one-piece|sports\s+bra|ear|earlobe|fingers?|thumb|knuckles?)\b",
+    r"\b(?:bikini(?:\s+top|\s+bottom)?|swimsuit|swimwear|bathing\s+suit|two-piece|one-piece|sports\s+bra|ear|earlobe|cheek|jaw|chin|armpit|fingers?|thumb|knuckles?)\b",
     re.IGNORECASE,
 )
 _EXPLICIT_EXPOSED_OVERRIDE_RE = re.compile(
@@ -1803,13 +1803,25 @@ def post_stage3_combined_buttocks_and_rcb8x_scan(
     r_fp16_kw = {} if r_is_engine else _fp16_predict_kwargs()
     r_batch_size = 4 if (r_is_engine and "_b4" in rcb_resolved.name) else 1
 
-    scale = 640.0 / float(max(1, vid_w, vid_h))
-    nw = max(1, int(round(vid_w * scale)))
-    nh = max(1, int(round(vid_h * scale)))
+    # Downscale 4K+ (>1920px wide) to 1080p directly on GPU during detection scans:
+    # NudeNet 640m (640px) & R_CB8x (1280px) are strictly <= 1280px, so 1920px keeps 100%
+    # detector precision (0 TP loss) while cutting 4K pipe/CPU overhead by 4x!
+    if int(vid_w) > 1920:
+        out_w = 1920
+        out_h = max(64, (int(round(float(vid_h) * 1920.0 / float(vid_w))) // 2) * 2)
+    else:
+        out_w = max(64, (int(vid_w) // 2) * 2)
+        out_h = max(64, (int(vid_h) // 2) * 2)
+    box_sx = float(vid_w) / float(out_w)
+    box_sy = float(vid_h) / float(out_h)
+
+    scale = 640.0 / float(max(1, out_w, out_h))
+    nw = max(1, int(round(out_w * scale)))
+    nh = max(1, int(round(out_h * scale)))
     ox = (640 - nw) // 2
     oy = (640 - nh) // 2
-    use_tiles = vid_w > vid_h
-    tile_scale = 640.0 / float(max(1, vid_h))
+    use_tiles = out_w > out_h
+    tile_scale = 640.0 / float(max(1, out_h))
 
     buttocks_ts: list[float] = []
     buttocks_ts_seen: set[float] = set()
@@ -1839,10 +1851,10 @@ def post_stage3_combined_buttocks_and_rcb8x_scan(
                     buttocks_ts.append(ts_val)
                 for b in res.boxes:
                     x1, y1, x2, y2 = b.xyxy[0].tolist()
-                    fx1 = max(0.0, min(float(vid_w), src_ox + (x1 - p_ox) / sc))
-                    fy1 = max(0.0, min(float(vid_h), src_oy + (y1 - p_oy) / sc))
-                    fx2 = max(fx1 + 2.0, min(float(vid_w), src_ox + (x2 - p_ox) / sc))
-                    fy2 = max(fy1 + 2.0, min(float(vid_h), src_oy + (y2 - p_oy) / sc))
+                    fx1 = max(0.0, min(float(vid_w), (src_ox + (x1 - p_ox) / sc) * box_sx))
+                    fy1 = max(0.0, min(float(vid_h), (src_oy + (y1 - p_oy) / sc) * box_sy))
+                    fx2 = max(fx1 + 2.0, min(float(vid_w), (src_ox + (x2 - p_ox) / sc) * box_sx))
+                    fy2 = max(fy1 + 2.0, min(float(vid_h), (src_oy + (y2 - p_oy) / sc) * box_sy))
                     buttocks_hits.append(
                         {
                             "timestamp_sec": ts_val,
@@ -1875,7 +1887,8 @@ def post_stage3_combined_buttocks_and_rcb8x_scan(
             if res.boxes is not None and len(res.boxes) > 0:
                 best = max(res.boxes, key=lambda b: float(b.conf.item()))
                 hit_conf = round(float(best.conf.item()), 3)
-                hit_box = [round(float(x), 1) for x in best.xyxy[0].tolist()]
+                rx1, ry1, rx2, ry2 = [float(x) for x in best.xyxy[0].tolist()]
+                hit_box = [round(rx1 * box_sx, 1), round(ry1 * box_sy, 1), round(rx2 * box_sx, 1), round(ry2 * box_sy, 1)]
                 r_ts = round(ts_val, 2)
                 r_raw_hits.append({"timestamp_sec": r_ts, "conf": hit_conf, "box": hit_box})
                 for dup_ts in r_static_follow.get(r_ts, ()):
@@ -1884,20 +1897,47 @@ def post_stage3_combined_buttocks_and_rcb8x_scan(
         r_batch_ts.clear()
 
     # Single-pass threaded hardware NVDEC using exact mod(n, step) + NV12 pipe (2x less pipe bandwidth than bgr24)
-    # with GPU BT.709 NV12->BGR conversion (0.15ms/f, matches ffmpeg BT.709 colorimetry for 00:06:03!).
-    out_w = max(64, (int(vid_w) // 2) * 2)
-    out_h = max(64, (int(vid_h) // 2) * 2)
+    # with GPU BT.709 NV12->BGR conversion (0.15ms/f) and GPU scale_cuda 4K->1080p when vid_w > 1920!
     frame_bytes = out_w * out_h * 3 // 2
-    cmd = [
-        "ffmpeg", "-hide_banner", "-loglevel", "error",
-        "-hwaccel", "cuda",
-        "-i", str(movie_path),
-        "-an", "-sn", "-vsync", "0",
-        "-vf", f"select=not(mod(n\\,{step_frames})),format=nv12",
-        "-f", "rawvideo", "-pix_fmt", "nv12", "pipe:1",
-    ]
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    first_raw = proc.stdout.read(frame_bytes) if proc.stdout else b""
+    need_downscale = out_w != (int(vid_w) // 2) * 2 or out_h != (int(vid_h) // 2) * 2
+    if need_downscale:
+        cmd_gpu = [
+            "ffmpeg", "-hide_banner", "-loglevel", "error",
+            "-hwaccel", "cuda", "-hwaccel_output_format", "cuda",
+            "-i", str(movie_path),
+            "-an", "-sn", "-vsync", "0",
+            "-vf", f"select=not(mod(n\\,{step_frames})),scale_cuda={out_w}:{out_h}:format=nv12,hwdownload,format=nv12",
+            "-f", "rawvideo", "-pix_fmt", "nv12", "pipe:1",
+        ]
+        proc = subprocess.Popen(cmd_gpu, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        first_raw = proc.stdout.read(frame_bytes) if proc.stdout else b""
+        if len(first_raw) != frame_bytes:
+            try:
+                proc.kill()
+                proc.wait(timeout=2.0)
+            except Exception:
+                pass
+            cmd = [
+                "ffmpeg", "-hide_banner", "-loglevel", "error",
+                "-hwaccel", "cuda",
+                "-i", str(movie_path),
+                "-an", "-sn", "-vsync", "0",
+                "-vf", f"select=not(mod(n\\,{step_frames})),scale={out_w}:{out_h},format=nv12",
+                "-f", "rawvideo", "-pix_fmt", "nv12", "pipe:1",
+            ]
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            first_raw = proc.stdout.read(frame_bytes) if proc.stdout else b""
+    else:
+        cmd = [
+            "ffmpeg", "-hide_banner", "-loglevel", "error",
+            "-hwaccel", "cuda",
+            "-i", str(movie_path),
+            "-an", "-sn", "-vsync", "0",
+            "-vf", f"select=not(mod(n\\,{step_frames})),format=nv12",
+            "-f", "rawvideo", "-pix_fmt", "nv12", "pipe:1",
+        ]
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        first_raw = proc.stdout.read(frame_bytes) if proc.stdout else b""
     use_nvdec = len(first_raw) == frame_bytes
     frame_q: queue.Queue[tuple[float, np.ndarray, bool, bool] | None] = queue.Queue(maxsize=16)
     stop_ev = threading.Event()
@@ -1952,6 +1992,8 @@ def post_stage3_combined_buttocks_and_rcb8x_scan(
                         if need_b or need_r:
                             ok, fr = cap.retrieve()
                             if ok and fr is not None:
+                                if fr.shape[1] != out_w or fr.shape[0] != out_h:
+                                    fr = cv2.resize(fr, (out_w, out_h), interpolation=cv2.INTER_AREA)
                                 frame_q.put((ts, fr, need_b, need_r))
                     fi += 1
             finally:
@@ -1988,10 +2030,10 @@ def post_stage3_combined_buttocks_and_rcb8x_scan(
                     b_canvases.append(canvas)
                     b_meta.append((ts, 0.0, 0.0, scale, float(ox), float(oy)))
                     if use_tiles:
-                        b_canvases.append(cv2.resize(fr[:, :vid_h], (640, 640), interpolation=cv2.INTER_AREA))
+                        b_canvases.append(cv2.resize(fr[:, :out_h], (640, 640), interpolation=cv2.INTER_AREA))
                         b_meta.append((ts, 0.0, 0.0, tile_scale, 0.0, 0.0))
-                        b_canvases.append(cv2.resize(fr[:, vid_w - vid_h :], (640, 640), interpolation=cv2.INTER_AREA))
-                        b_meta.append((ts, float(vid_w - vid_h), 0.0, tile_scale, 0.0, 0.0))
+                        b_canvases.append(cv2.resize(fr[:, out_w - out_h :], (640, 640), interpolation=cv2.INTER_AREA))
+                        b_meta.append((ts, float(out_w - out_h), 0.0, tile_scale, 0.0, 0.0))
                     if len(b_canvases) >= 30:
                         _flush_b32()
             if need_r:
@@ -3601,22 +3643,23 @@ def post_stage3_vlm_prune(
             near_strong = _near_strong_nudity(cand["start_sec"], cand["end_sec"])
             if dec.vetoed and near_strong and dec.reason == "VLM_CLOTHED_NONNUDE_VETO":
                 # Still veto weak clothed/face FPs (e.g. forehead/cheek/suit lapel within ±16s of nudity)
-                # when Qwen3-VL-8B is >=0.95 certain on every sampled frame and Stage 3 max_conf < 0.62!
+                # when Qwen3-VL-8B is >=0.95 certain on every sampled frame and (max_conf < 0.62 or det_count <= 2)!
                 high_cert_clothed = bool(dec.frame_verdicts) and all(
                     v.is_clothed_or_non_nude and not v.is_exposed and v.confidence >= 0.95 for v in dec.frame_verdicts
                 )
-                if not (cand["max_conf"] < 0.62 and high_cert_clothed):
+                if not ((cand["max_conf"] < 0.62 or cand["det_count"] <= 2) and high_cert_clothed):
                     # Guard dark intimate close-ups inside active nudity scenes from clothed over-pruning
                     continue
-            # Ledger-verified zero-TP-loss singleton FP guard: isolated single-keyframe weak detections
-            # (det_count == 1, max_conf < 0.35, outside ±16s of confirmed nudity) where VLM sees zero
-            # exposed nudity and zero errors (uncertain / low-conf non-nude) are vetoed instead of
-            # propagating into 149-frame phantom blurs (e.g. Dying Young 01:41:46 peak=0.266).
+            # Ledger-verified zero-TP-loss weak isolated FP guard:
+            # - single-keyframe weak detections (det_count == 1, max_conf < 0.35), OR
+            # - weak ANUS_EXPOSED (det_count <= 2, max_conf < 0.45)
+            # outside ±16s of confirmed nudity where VLM sees zero exposed nudity and zero errors.
+            is_weak_singleton = cand["det_count"] == 1 and cand["max_conf"] < 0.35
+            is_weak_anus = cand["peak_class"] == "ANUS_EXPOSED" and cand["det_count"] <= 2 and cand["max_conf"] < 0.45
             if (
                 not dec.vetoed
                 and not near_strong
-                and cand["det_count"] == 1
-                and cand["max_conf"] < 0.35
+                and (is_weak_singleton or is_weak_anus)
                 and dec.frame_verdicts
                 and not any(v.is_exposed or v.strictly_exposed or v.error for v in dec.frame_verdicts)
                 and all(

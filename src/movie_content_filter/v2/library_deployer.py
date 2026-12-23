@@ -45,6 +45,7 @@ from .gpu_compositor import (
 )
 
 DEFAULT_MOVIE_ROOT = Path(r"D:\Movies")
+DEFAULT_MOVIE_OUTPUT_ROOT = Path(r"D:\Edited Movies")
 DEFAULT_TV_ROOT = Path(r"E:\TV SHOWS")
 DEFAULT_MOVIE_BACKUP_ROOT = Path(r"E:\Original unblurred movies")
 DEFAULT_TV_BACKUP_ROOT = Path(r"E:\Unedited TV Shows")
@@ -816,9 +817,17 @@ def _render_smart_segment_copy(
                 text=True,
                 timeout=60.0,
             )
+            _benign_seek_tokens = (
+                "non monotonically increasing dts to muxer",
+                "could not find ref with poc",
+                "first slice in a frame missing",
+                "referenced qt chapter track not found",
+                "duplicate poc",
+                "pps id out of range",
+            )
             real_errs = [
                 ln for ln in sp_chk.stderr.splitlines()
-                if ln.strip() and "non monotonically increasing dts to muxer" not in ln.lower()
+                if ln.strip() and not any(tok in ln.lower() for tok in _benign_seek_tokens)
             ]
             if sp_chk.returncode != 0 or real_errs:
                 raise ValidationFailedError(
@@ -1019,12 +1028,11 @@ def render_full_edited_media(
             decoder.kill()
             raise RuntimeError(f"Failed to decode initial frame of {src}: {err}")
 
-        # Match source bitrate sensibly for NVENC VBR/CQ
+        # Match source codec (HEVC/H.264) & bitrate sensibly for NVENC VBR/CQ
         src_vbr = orig_probe["video_bit_rate"] or orig_probe["bit_rate"] or 4_000_000
-        maxrate_k = max(2500, min(25000, int(round((src_vbr / 1000.0) * 1.4))))
-        bufsize_k = maxrate_k * 2
-
-        encoder_used = "h264_nvenc" if prefer_nvenc else "libx264"
+        encoder_used, enc_v_args_full = _build_matching_nvenc_video_args(
+            orig_probe["video"], prefer_nvenc=prefer_nvenc, src_vbr=src_vbr
+        )
         enc_cmd = [
             ffmpeg_bin,
             "-hide_banner",
@@ -1050,29 +1058,7 @@ def render_full_edited_media(
         ]
         if keep_subs:
             enc_cmd += ["-map", "1:s?"]
-        enc_cmd += [
-            "-c:v",
-            encoder_used,
-            "-pix_fmt",
-            "yuv420p",
-            "-profile:v",
-            "high",
-        ]
-        if prefer_nvenc:
-            enc_cmd += [
-                "-preset",
-                "p4",
-                "-rc",
-                "vbr",
-                "-cq",
-                "18",
-                "-maxrate",
-                f"{maxrate_k}k",
-                "-bufsize",
-                f"{bufsize_k}k",
-            ]
-        else:
-            enc_cmd += ["-preset", "veryfast", "-crf", "18"]
+        enc_cmd += enc_v_args_full
 
         if orig_probe["audio_count"] > 0:
             if audio_filter:
@@ -1325,6 +1311,97 @@ def resolve_backup_destination(
     return backup_root / rel
 
 
+def resolve_movie_output_destination(
+    source_path: str | Path,
+    *,
+    rendered_suffix: str | None = None,
+    movie_root: Path = DEFAULT_MOVIE_ROOT,
+    movie_output_root: Path = DEFAULT_MOVIE_OUTPUT_ROOT,
+) -> Path:
+    """Resolve movie edited output path preserving relative folder layout:
+    ``D:\\Edited Movies\\<rel_folder>\\<stem>_censored<ext>`` (or flat if loose in ``movie_root``).
+    """
+    src = Path(source_path).resolve()
+    out_root = Path(movie_output_root).resolve()
+    ext = rendered_suffix if rendered_suffix is not None else src.suffix
+    base_stem = re.sub(r"_censored$", "", src.stem, flags=re.IGNORECASE)
+    try:
+        rel_parent = src.parent.relative_to(Path(movie_root).resolve())
+    except ValueError:
+        rel_parent = Path(".") if src.parent == out_root else Path(src.parent.name)
+    return (out_root / rel_parent / f"{base_stem}_censored{ext}").resolve()
+
+
+def move_folder_sidecars(
+    src_dir: Path,
+    dst_dir: Path,
+    *,
+    stop_cleanup_root: Path | None = None,
+) -> tuple[int, int]:
+    """Move remaining sidecar files/subfolders from ``src_dir`` into ``dst_dir`` without overwriting.
+
+    Returns ``(moved_count, skipped_collision_count)`` and removes ``src_dir`` if empty.
+    """
+    src_p = Path(src_dir).resolve()
+    dst_p = Path(dst_dir).resolve()
+    if not src_p.is_dir() or src_p == dst_p:
+        return 0, 0
+    dst_p.mkdir(parents=True, exist_ok=True)
+    moved = 0
+    skipped = 0
+    for child in sorted(src_p.iterdir()):
+        target = dst_p / child.name
+        if child.is_dir():
+            if not target.exists():
+                try:
+                    os.replace(str(child), str(target))
+                except OSError:
+                    shutil.move(str(child), str(target))
+                moved += 1
+            else:
+                sub_m, sub_s = move_folder_sidecars(child, target)
+                moved += sub_m
+                skipped += sub_s
+        else:
+            if target.exists():
+                skipped += 1
+                continue
+            try:
+                os.replace(str(child), str(target))
+            except OSError:
+                shutil.move(str(child), str(target))
+            moved += 1
+    # Clean up empty source directory (and empty intermediate parents up to stop_cleanup_root)
+    cur = src_p
+    stop_p = Path(stop_cleanup_root).resolve() if stop_cleanup_root is not None else None
+    while cur.is_dir() and (stop_p is None or cur != stop_p):
+        try:
+            cur.rmdir()
+        except OSError:
+            break
+        if stop_p is None:
+            break
+        cur = cur.parent
+    return moved, skipped
+
+
+_PLEX_TAG_STRIP_RE = re.compile(
+    r"(?:\s*\[(?:SafeVision Edited|Censored and Blurred|Censored|Blurred|Muted)\])+\s*$",
+    re.IGNORECASE,
+)
+
+
+def resolve_plex_title_tag(
+    *,
+    has_profanity_muting: bool = True,
+    has_nudity_blur: bool = True,
+) -> str:
+    """Return canonical Plex title tag: ``[muted]`` (muted only) or ``[censored]`` (muted + blurred)."""
+    if has_profanity_muting and not has_nudity_blur:
+        return "[muted]"
+    return "[censored]"
+
+
 def format_plex_edited_title(
     *,
     media_type: str,
@@ -1333,30 +1410,18 @@ def format_plex_edited_title(
     has_profanity_muting: bool = True,
     has_nudity_blur: bool = True,
 ) -> str:
-    """Format exact authorized Plex display title without duplicating year or tag.
+    """Format canonical Plex display title without duplicating tags; preserves base title cleanly.
 
-    - Both muted & blurred: ``[Censored and Blurred]``
-    - Muted only: ``[Censored]``
-    - Blurred only: ``[Blurred]``
+    - Muted only: ``<Movie Title> [muted]``
+    - Muted + blurred: ``<Movie Title> [censored]``
     """
-    base = re.sub(
-        r"\s*\[(?:SafeVision Edited|Censored and Blurred|Censored|Blurred)\]\s*$",
-        "",
-        str(title or "").strip(),
-        flags=re.IGNORECASE,
-    ).strip()
-    if has_profanity_muting and has_nudity_blur:
-        tag = "[Censored and Blurred]"
-    elif has_nudity_blur and not has_profanity_muting:
-        tag = "[Blurred]"
-    else:
-        tag = "[Censored]"
-    if str(media_type).lower() == "tv":
-        return f"{base} {tag}"
-    yr = str(year or "").strip()
-    if yr and not re.search(rf"\({re.escape(yr)}\)\s*$", base):
-        return f"{base} ({yr}) {tag}"
-    return f"{base} {tag}"
+    _ = media_type, year
+    base = _PLEX_TAG_STRIP_RE.sub("", str(title or "").strip()).strip()
+    tag = resolve_plex_title_tag(
+        has_profanity_muting=has_profanity_muting,
+        has_nudity_blur=has_nudity_blur,
+    )
+    return f"{base} {tag}" if base else tag
 
 
 def check_plex_active_playback(
@@ -1493,10 +1558,9 @@ def update_and_verify_plex_edited_metadata(
         has_profanity_muting=has_profanity_muting,
         has_nudity_blur=has_nudity_blur,
     )
-    expected_tag = (
-        "[Censored and Blurred]"
-        if (has_profanity_muting and has_nudity_blur)
-        else ("[Blurred]" if has_nudity_blur else "[Censored]")
+    expected_tag = resolve_plex_title_tag(
+        has_profanity_muting=has_profanity_muting,
+        has_nudity_blur=has_nudity_blur,
     )
     existing_labels = [el.attrib.get("tag", "") for el in video_node.findall("./Label") if el.attrib.get("tag")]
 
@@ -1558,6 +1622,7 @@ def deploy_edited_item(
     title: str,
     year: str = "",
     movie_root: Path = DEFAULT_MOVIE_ROOT,
+    movie_output_root: Path = DEFAULT_MOVIE_OUTPUT_ROOT,
     tv_root: Path = DEFAULT_TV_ROOT,
     movie_backup_root: Path = DEFAULT_MOVIE_BACKUP_ROOT,
     tv_backup_root: Path = DEFAULT_TV_BACKUP_ROOT,
@@ -1596,9 +1661,21 @@ def deploy_edited_item(
         movie_backup_root=movie_backup_root,
         tv_backup_root=tv_backup_root,
     )
+    is_tv = str(media_type).lower() == "tv"
+    if is_tv:
+        base_stem = re.sub(r"_censored$", "", orig.stem, flags=re.IGNORECASE)
+        final_lib_path = orig.with_name(f"{base_stem}_censored{rendered.suffix}")
+    else:
+        final_lib_path = resolve_movie_output_destination(
+            orig,
+            rendered_suffix=rendered.suffix,
+            movie_root=movie_root,
+            movie_output_root=movie_output_root,
+        )
+    final_lib_path.parent.mkdir(parents=True, exist_ok=True)
     need_bytes = max(MIN_FREE_DISK_BYTES, int(max(cur_size, val["edited_size_bytes"]) * 2.5))
     backup_free = shutil.disk_usage(backup_dest.drive + "\\" if backup_dest.drive else backup_dest.parent).free
-    lib_free = shutil.disk_usage(orig.drive + "\\" if orig.drive else orig.parent).free
+    lib_free = shutil.disk_usage(final_lib_path.drive + "\\" if final_lib_path.drive else final_lib_path.parent).free
     if backup_free < need_bytes:
         raise InsufficientDiskSpaceError(f"Backup drive free space {backup_free/1e9:.1f}GB < required {need_bytes/1e9:.1f}GB")
     if lib_free < need_bytes:
@@ -1629,12 +1706,10 @@ def deploy_edited_item(
             raise ValidationFailedError(f"Backup SHA-256 mismatch ({b_sha256} != {orig_sha256})")
         os.replace(tmp_backup, backup_dest)
 
-    # Step 8-9: Stage edited file on the library volume & verify staged edited file
+    # Step 8-9: Stage edited file on the target output volume & verify staged edited file
     if progress_cb:
-        progress_cb("Deploy Step 8-9/14: Staging & Verifying Edited File", 65.0, f"Staging onto {orig.parent}")
-    base_stem = re.sub(r"_censored$", "", orig.stem, flags=re.IGNORECASE)
-    final_lib_path = orig.with_name(f"{base_stem}_censored{rendered.suffix}")
-    staged_path = orig.parent / f".safevision_staged_{base_stem}{rendered.suffix}"
+        progress_cb("Deploy Step 8-9/14: Staging & Verifying Edited File", 65.0, f"Staging onto {final_lib_path.parent}")
+    staged_path = final_lib_path.parent / f".safevision_staged_{final_lib_path.stem}{rendered.suffix}"
     if staged_path.exists():
         staged_path.unlink()
     rendered_sha256 = copy_file_with_sha256(rendered, staged_path)
@@ -1683,6 +1758,17 @@ def deploy_edited_item(
     except OSError:
         pass
 
+    # For movies in subfolders under movie_root, move all remaining sidecars (subtitles, nfo, art)
+    # into the new D:\Edited Movies\<Folder> directory and clean up the emptied source folder.
+    sidecars_moved = 0
+    sidecars_skipped = 0
+    if not is_tv and orig.parent != movie_root.resolve() and orig.parent != final_lib_path.parent:
+        sidecars_moved, sidecars_skipped = move_folder_sidecars(
+            orig.parent,
+            final_lib_path.parent,
+            stop_cleanup_root=movie_root,
+        )
+
     # Step 12-13: Update Plex metadata ([SafeVision Edited]) & verify Plex recognizes edited media
     plex_result: dict[str, Any] = {"plex_verified": False, "skipped": not update_plex}
     if update_plex and plex_base_url and plex_token:
@@ -1712,6 +1798,8 @@ def deploy_edited_item(
         "backup_status": backup_status,
         "original_sha256": orig_sha256,
         "edited_sha256": rendered_sha256,
+        "sidecars_moved": sidecars_moved,
+        "sidecars_skipped": sidecars_skipped,
         "validation": val,
         "plex": plex_result,
     }

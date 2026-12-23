@@ -4,6 +4,7 @@
   "default_run_nudity_blur": true,
   "paths": {
     "movies_dir": "D:/Movies",
+    "movies_output_dir": "D:/Edited Movies",
     "movies_backup_dir": "E:/Original unblurred movies",
     "tv_dir": "E:/TV SHOWS",
     "tv_backup_dir": "E:/Unedited TV Shows",

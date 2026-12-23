@@ -98,8 +98,9 @@ Get-Content "E:\movie-content-filter\reports\v2-full-library\dashboard-telemetry
 
 | Purpose | Path |
 | --- | --- |
-| Movies Library (Live Plex) | `D:\Movies` |
-| Untouched Original Movie Backups | `E:\Original unblurred movies` |
+| Movies Source Library | `D:\Movies` |
+| Edited Movies Output (`<Folder>\<stem>_censored<ext>`, full folder + sidecars) | `D:\Edited Movies` |
+| Untouched Original Movie Backups (relative structure preserved, no overwrite) | `E:\Original unblurred movies` |
 | TV Shows Library (Live Plex) | `E:\TV SHOWS` |
 | Untouched Original TV Backups | `E:\Unedited TV Shows` |
 | NVMe Scratch / Temp Render | `C:\SafeVisionTemp` |

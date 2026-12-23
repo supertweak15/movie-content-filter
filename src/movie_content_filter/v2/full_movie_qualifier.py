@@ -155,6 +155,31 @@ def _load_yolo_detector(pt_path: Path, trt_path: Path, *, imgsz: int, prefer_b16
     return YOLO(str(pt_path)), 0
 
 
+def build_asr_wav_ffmpeg_cmd(movie_path: str | Path, out_wav: str | Path) -> list[str]:
+    """Build FFmpeg 16 kHz mono WAV extract command; boosts Center (FC) dialogue channel for 5.1/7.1 audio."""
+    channels = 0
+    try:
+        raw = subprocess.check_output(
+            [
+                "ffprobe", "-v", "error", "-select_streams", "a:0",
+                "-show_entries", "stream=channels", "-of", "default=nw=1:nk=1",
+                str(movie_path),
+            ],
+            text=True,
+            timeout=15.0,
+        ).strip()
+        channels = int(raw.splitlines()[0].strip()) if raw else 0
+    except Exception:
+        channels = 0
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(movie_path), "-vn"]
+    if channels >= 6:
+        cmd += ["-af", "pan=mono|c0=0.8*FC+0.1*FL+0.1*FR"]
+    else:
+        cmd += ["-ac", "1"]
+    cmd += ["-ar", "16000", "-c:a", "pcm_s16le", str(out_wav)]
+    return cmd
+
+
 class PersistentWhisperClient:
     """Keeps faster-whisper hot in VRAM across consecutive PROFANITY_ONLY movies/TV episodes."""
 
@@ -221,11 +246,13 @@ class PersistentWhisperClient:
         progress_json: Path,
         duration_sec: float,
         emit_status: Any,
+        movie_path: Path | None = None,
     ) -> dict[str, Any]:
         self.ensure_started(output_json.parent)
         assert self._proc is not None and self._proc.stdin is not None and self._proc.stdout is not None
         req = {
             "asr_wav": str(asr_wav),
+            "movie_path": str(movie_path) if movie_path is not None else "",
             "output_json": str(output_json),
             "progress": str(progress_json),
             "duration": round(float(duration_sec), 3),
@@ -385,14 +412,7 @@ def _stage1_profanity_analyze_once(
             latest_action=f"Extracting temporary 16 kHz mono WAV for faster-whisper {whisper_model}",
         )
         t_ext = time.perf_counter()
-        subprocess.run(
-            [
-                "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-                "-i", str(movie_path), "-vn", "-ac", "1", "-ar", "16000",
-                "-c:a", "pcm_s16le", str(asr_wav),
-            ],
-            check=True,
-        )
+        subprocess.run(build_asr_wav_ffmpeg_cmd(movie_path, asr_wav), check=True)
         extract_sec = round(time.perf_counter() - t_ext, 3)
 
         emit_status(
@@ -410,6 +430,7 @@ def _stage1_profanity_analyze_once(
             progress_json=prog_json,
             duration_sec=duration_sec,
             emit_status=emit_status,
+            movie_path=movie_path,
         )
     else:
         cmd = [
@@ -417,6 +438,7 @@ def _stage1_profanity_analyze_once(
             "-u",
             str(PROFANITY_WORKER),
             "--asr-wav", str(asr_wav),
+            "--movie-path", str(movie_path),
             "--output-json", str(out_json),
             "--progress", str(prog_json),
             "--duration", f"{duration_sec:.3f}",

@@ -82,13 +82,21 @@ def _process_single_file(
 
 def _run_folder_mode(cfg: SafeVisionConfig) -> int:
     """Plain folder mode: process every video in movies_dir/tv_dir with backup preservation (no Plex/Kometa)."""
-    pairs: list[tuple[str, Path, Path]] = []
+    from .library_deployer import (
+        DEFAULT_MOVIE_BACKUP_ROOT,
+        DEFAULT_MOVIE_OUTPUT_ROOT,
+        move_folder_sidecars,
+        resolve_movie_output_destination,
+    )
+
+    pairs: list[tuple[str, Path, Path, Path | None]] = []
     if cfg.paths.movies_dir and cfg.paths.movies_dir.is_dir():
-        bak = cfg.paths.movies_backup_dir or (cfg.paths.movies_dir.parent / "SafeVision_Originals_Movies")
-        pairs.append(("movies", cfg.paths.movies_dir, bak))
+        bak = cfg.paths.movies_backup_dir or DEFAULT_MOVIE_BACKUP_ROOT
+        out_root = cfg.paths.movies_output_dir or DEFAULT_MOVIE_OUTPUT_ROOT
+        pairs.append(("movies", cfg.paths.movies_dir, bak, out_root))
     if cfg.paths.tv_dir and cfg.paths.tv_dir.is_dir():
         bak = cfg.paths.tv_backup_dir or (cfg.paths.tv_dir.parent / "SafeVision_Originals_TV")
-        pairs.append(("tv", cfg.paths.tv_dir, bak))
+        pairs.append(("tv", cfg.paths.tv_dir, bak, None))
     if not pairs:
         print("[SafeVision] No valid movies_dir or tv_dir configured in safevision.config.json.")
         return 1
@@ -97,15 +105,15 @@ def _run_folder_mode(cfg: SafeVisionConfig) -> int:
     cfg.paths.reports_dir.mkdir(parents=True, exist_ok=True)
     completed: set[str] = set(json.loads(done_marker.read_text(encoding="utf-8"))) if done_marker.is_file() else set()
 
-    videos: list[tuple[str, Path, Path, Path]] = []
-    for kind, src_root, bak_root in pairs:
+    videos: list[tuple[str, Path, Path, Path, Path, Path | None]] = []
+    for kind, src_root, bak_root, out_root in pairs:
         for p in sorted(src_root.rglob("*")):
             if p.is_file() and p.suffix.lower() in VIDEO_EXTS and str(p) not in completed:
                 rel = p.relative_to(src_root)
-                videos.append((kind, p, bak_root / rel, cfg.paths.cache_dir / kind / p.stem))
+                videos.append((kind, src_root, p, bak_root / rel, cfg.paths.cache_dir / kind / p.stem, out_root))
 
     print(f"[SafeVision folder mode] Found {len(videos)} unprocessed videos across {len(pairs)} folder(s).")
-    for idx, (kind, vid, bak_path, qdir) in enumerate(videos, 1):
+    for idx, (kind, src_root, vid, bak_path, qdir, out_root) in enumerate(videos, 1):
         print(f"\n[{idx}/{len(videos)}] Processing ({kind}): {vid.name}", flush=True)
         bak_path.parent.mkdir(parents=True, exist_ok=True)
         if not bak_path.is_file():
@@ -119,10 +127,23 @@ def _run_folder_mode(cfg: SafeVisionConfig) -> int:
             run_profanity=cfg.default_run_profanity,
             run_nudity_blur=cfg.default_run_nudity_blur,
         )
-        shutil.move(str(tmp_out), str(vid))
+        if kind == "movies" and out_root is not None:
+            dest_path = resolve_movie_output_destination(
+                vid, rendered_suffix=vid.suffix, movie_root=src_root, movie_output_root=out_root
+            )
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(tmp_out), str(dest_path))
+            if dest_path.is_file() and bak_path.is_file():
+                vid.unlink(missing_ok=True)
+                if vid.parent.resolve() != src_root.resolve():
+                    move_folder_sidecars(vid.parent, dest_path.parent, stop_cleanup_root=src_root)
+            deployed = dest_path
+        else:
+            shutil.move(str(tmp_out), str(vid))
+            deployed = vid
         completed.add(str(vid))
         done_marker.write_text(json.dumps(sorted(completed), indent=2), encoding="utf-8")
-        print(f"  [DEPLOYED] {vid} (untouched backup at {bak_path})", flush=True)
+        print(f"  [DEPLOYED] {deployed} (untouched backup at {bak_path})", flush=True)
     print("\n[SafeVision folder mode] All queued videos complete!")
     return 0
 
@@ -211,6 +232,19 @@ def main(argv: list[str] | None = None) -> int:
     p_dash = sub.add_parser("dashboard", help="Open live auto-refreshing read-only terminal dashboard")
     p_dash.add_argument("--interval", type=float, default=3.0, help="Refresh interval in seconds")
 
+    p_mig = sub.add_parser(
+        "migrate-movies",
+        help="Move already-processed movies from D:\\Movies to D:\\Edited Movies (<stem>_censored<ext>)",
+    )
+    p_mig.add_argument("--movie-root", type=Path, default=None, help="Source movies root (default: D:\\Movies)")
+    p_mig.add_argument("--output-root", type=Path, default=None, help="Edited movies output root (default: D:\\Edited Movies)")
+    p_mig.add_argument("--queue-db", type=Path, default=None, help="Queue SQLite DB path")
+    p_mig.add_argument("--manifest", type=Path, default=None, help="Output JSON manifest path")
+    p_mig.add_argument("--dry-run", action="store_true", help="Plan migration and write manifest without moving files")
+    p_mig.add_argument("--no-scan-fs", action="store_true", help="Only use queue DB (skip filesystem scan)")
+    p_mig.add_argument("--no-update-db", action="store_true", help="Do not update deployed_path in queue DB")
+    p_mig.add_argument("--update-plex", action="store_true", help="Tag already-processed movies in Plex ([muted] / [censored])")
+
     args = parser.parse_args(argv)
     cfg = load_safevision_config(args.config)
 
@@ -222,6 +256,37 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "dashboard":
         return _run_dashboard(cfg, interval=args.interval)
+
+    if args.command == "migrate-movies":
+        from .library_deployer import DEFAULT_MOVIE_OUTPUT_ROOT, DEFAULT_MOVIE_ROOT
+        from .migrate_edited_movies import migrate_processed_movies
+
+        qdb = args.queue_db or (cfg.paths.cache_dir / "safevision-v2-full-library-queue.sqlite")
+        res = migrate_processed_movies(
+            movie_root=args.movie_root or cfg.paths.movies_dir or DEFAULT_MOVIE_ROOT,
+            output_root=args.output_root or cfg.paths.movies_output_dir or DEFAULT_MOVIE_OUTPUT_ROOT,
+            queue_db_path=qdb,
+            manifest_path=args.manifest,
+            reports_dir=cfg.paths.reports_dir,
+            dry_run=bool(args.dry_run),
+            scan_filesystem=not args.no_scan_fs,
+            update_db=not args.no_update_db,
+            update_plex=bool(args.update_plex),
+            plex_base_url=cfg.plex.url,
+            plex_token=cfg.plex.token,
+        )
+        print(
+            json.dumps(
+                {
+                    "dry_run": res["dry_run"],
+                    "manifest_path": res["manifest_path"],
+                    "db_stats": res["db_stats"],
+                    "counts": res["counts"],
+                },
+                indent=2,
+            )
+        )
+        return 1 if res["counts"]["errors"] > 0 else 0
 
     if args.command == "process":
         src = args.video.resolve()
@@ -283,6 +348,10 @@ def main(argv: list[str] | None = None) -> int:
         runner_argv: list[str] = []
         if args.pause_for_plex or cfg.plex.pause_for_playback:
             runner_argv.append("--pause-for-plex")
+        if cfg.paths.movies_output_dir:
+            runner_argv.extend(["--movie-output-root", str(cfg.paths.movies_output_dir)])
+        if cfg.paths.movies_backup_dir:
+            runner_argv.extend(["--movie-backup-root", str(cfg.paths.movies_backup_dir)])
         from . import full_library_runner
 
         return int(full_library_runner.main(runner_argv) or 0)

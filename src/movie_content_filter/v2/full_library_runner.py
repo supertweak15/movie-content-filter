@@ -47,11 +47,13 @@ from .full_movie_qualifier import (
     DEFAULT_WHISPER_BEAM_SIZE,
     DEFAULT_WHISPER_MODEL,
     PersistentWhisperClient,
+    build_asr_wav_ffmpeg_cmd,
     run_full_movie_qualification,
 )
 from .library_deployer import (
     BackupConflictError,
     DEFAULT_MOVIE_BACKUP_ROOT,
+    DEFAULT_MOVIE_OUTPUT_ROOT,
     DEFAULT_MOVIE_ROOT,
     DEFAULT_TV_BACKUP_ROOT,
     DEFAULT_TV_ROOT,
@@ -59,6 +61,7 @@ from .library_deployer import (
     check_plex_active_playback,
     deploy_edited_item,
     render_full_edited_media,
+    resolve_movie_output_destination,
     update_and_verify_plex_edited_metadata,
 )
 from .media_library import LibraryConfig, MediaCatalog, MovieItem, TVEpisodeItem
@@ -202,6 +205,7 @@ class FullLibraryOrchestrator:
         library_config_path: Path = DEFAULT_LIBRARY_CONFIG,
         plex_token: str | None = None,
         movie_root: Path = DEFAULT_MOVIE_ROOT,
+        movie_output_root: Path = DEFAULT_MOVIE_OUTPUT_ROOT,
         tv_root: Path = DEFAULT_TV_ROOT,
         movie_backup_root: Path = DEFAULT_MOVIE_BACKUP_ROOT,
         tv_backup_root: Path = DEFAULT_TV_BACKUP_ROOT,
@@ -222,6 +226,7 @@ class FullLibraryOrchestrator:
                         break
         self.plex_token = tok
         self.movie_root = Path(movie_root).resolve()
+        self.movie_output_root = Path(movie_output_root).resolve()
         self.tv_root = Path(tv_root).resolve()
         self.movie_backup_root = Path(movie_backup_root).resolve()
         self.tv_backup_root = Path(tv_backup_root).resolve()
@@ -332,11 +337,7 @@ class FullLibraryOrchestrator:
             try:
                 wav_out.parent.mkdir(parents=True, exist_ok=True)
                 subprocess.run(
-                    [
-                        "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-                        "-i", str(nxt_path), "-vn", "-ac", "1", "-ar", "16000",
-                        "-c:a", "pcm_s16le", str(wav_out),
-                    ],
+                    build_asr_wav_ffmpeg_cmd(nxt_path, wav_out),
                     check=True,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
@@ -1184,7 +1185,15 @@ class FullLibraryOrchestrator:
                             pass
                     if is_backup_reprocess and deployed_path_str:
                         import shutil
-                        dep_target = Path(deployed_path_str)
+                        if str(media_type).lower() != "tv":
+                            dep_target = resolve_movie_output_destination(
+                                file_path,
+                                rendered_suffix=render_out.suffix,
+                                movie_root=self.movie_backup_root,
+                                movie_output_root=self.movie_output_root,
+                            )
+                        else:
+                            dep_target = Path(deployed_path_str)
                         dep_target.parent.mkdir(parents=True, exist_ok=True)
                         tmp_dep = dep_target.with_name(f".{dep_target.stem}.sv_reproc{dep_target.suffix}")
                         shutil.copy2(str(render_out), str(tmp_dep))
@@ -1227,6 +1236,7 @@ class FullLibraryOrchestrator:
                             title=title.split(" - ", 1)[-1] if media_type == "tv" and " - " in title else title,
                             year=year,
                             movie_root=self.movie_root,
+                            movie_output_root=self.movie_output_root,
                             tv_root=self.tv_root,
                             movie_backup_root=self.movie_backup_root,
                             tv_backup_root=self.tv_backup_root,
@@ -1309,11 +1319,6 @@ class FullLibraryOrchestrator:
                             )
                         report_text = "\n".join(lines) + "\n"
                         (ts_dir / f"{safe_title}.txt").write_text(report_text, encoding="utf-8")
-                        deployed_p = Path(str(deploy_res["deployed_library_path"]))
-                        if deployed_p.parent.is_dir():
-                            (deployed_p.parent / f"{safe_title} - Blur Timestamps.txt").write_text(
-                                report_text, encoding="utf-8"
-                            )
                     except Exception:
                         pass
                 except BackupConflictError as exc:
@@ -1473,6 +1478,8 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="SafeVision 2.0 Full-Library Unattended Processor & Deployer")
     parser.add_argument("--queue-db", type=Path, default=DEFAULT_QUEUE_DB)
     parser.add_argument("--reports-dir", type=Path, default=DEFAULT_REPORTS_DIR)
+    parser.add_argument("--movie-output-root", type=Path, default=DEFAULT_MOVIE_OUTPUT_ROOT)
+    parser.add_argument("--movie-backup-root", type=Path, default=DEFAULT_MOVIE_BACKUP_ROOT)
     parser.add_argument("--max-items", type=int, default=None, help="Optional cap for staged verification")
     parser.add_argument("--build-queue-only", action="store_true", help="Build/refresh queue without executing jobs")
     parser.add_argument("--pause-for-plex", action="store_true", help="Pause GPU processing during active Plex playback")
@@ -1481,6 +1488,8 @@ def main(argv: list[str] | None = None) -> None:
     orch = FullLibraryOrchestrator(
         queue_db_path=args.queue_db,
         reports_dir=args.reports_dir,
+        movie_output_root=args.movie_output_root,
+        movie_backup_root=args.movie_backup_root,
         pause_for_plex_playback=bool(args.pause_for_plex),
     )
     try:
