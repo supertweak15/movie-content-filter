@@ -555,6 +555,94 @@ def test_v29_worker_run_phase2_smoke_catches_name_errors(tmp_path: Path, monkeyp
     assert captured["extra_seed_timestamps"] == [4966.0]
 
 
+def test_vlm_prune_deletes_overlapping_vetoed_tails_and_weak_singleton_uncertain(tmp_path: Path) -> None:
+    """Verify (1) overlapping NVOF tails across two VLM-vetoed tracks (e.g. Dying Young T55+T56)
+    are removed using union of all_vetoed_tids while un-vetoed tracks survive, and (2) isolated
+    weak singletons (det_count==1, max_conf<0.35) with uncertain VLM verdict are vetoed while
+    stronger singletons (>=0.35) or exposed frames are preserved."""
+    import sqlite3
+    import numpy as np
+    from movie_content_filter.v2.vlm_verifier import (
+        VlmFrameVerdict,
+        VlmTrackDecision,
+        post_stage3_vlm_prune,
+    )
+
+    db = tmp_path / "cache.sqlite"
+    con = sqlite3.connect(str(db))
+    con.execute(
+        "CREATE TABLE nudity_detections (id INTEGER PRIMARY KEY, run_id TEXT, frame_index INTEGER, "
+        "timestamp_sec REAL, class_name TEXT, confidence REAL, x0 REAL, y0 REAL, x1 REAL, y1 REAL, "
+        "track_id INTEGER, detector TEXT)"
+    )
+    con.execute(
+        "CREATE TABLE frame_masks (run_id TEXT, frame_index INTEGER, timestamp_sec REAL, track_ids_csv TEXT)"
+    )
+    # Two adjacent FP tracks (T55 @ 100s, T56 @ 104s) whose tails overlap at 102s ('55,56')
+    # Plus an un-vetoed TP track (T99 @ 105s) overlapping T56 at 104.5s ('56,99')
+    # Plus an isolated weak singleton FP (T95 @ 200s, conf=0.266) -> uncertain VLM -> MUST BE VETOED
+    # Plus an isolated stronger singleton TP (T96 @ 300s, conf=0.401) -> uncertain VLM -> MUST SURVIVE
+    dets = [
+        (1, "r1", 2400, 100.0, "NIPPLE_EXPOSED", 0.49, 10, 10, 50, 50, 55, "c4_fp_filtered"),
+        (2, "r1", 2496, 104.0, "NIPPLE_EXPOSED", 0.55, 10, 10, 50, 50, 56, "c4_fp_filtered"),
+        (3, "r1", 2640, 110.0, "NIPPLE_EXPOSED", 0.85, 10, 10, 50, 50, 99, "c4_fp_filtered"),
+        (4, "r1", 4800, 200.0, "NIPPLE_EXPOSED", 0.266, 10, 10, 50, 50, 95, "c4_fp_filtered"),
+        (5, "r1", 7200, 300.0, "NIPPLE_EXPOSED", 0.401, 10, 10, 50, 50, 96, "c4_fp_filtered"),
+    ]
+    con.executemany("INSERT INTO nudity_detections VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", dets)
+    masks = [
+        ("r1", 2400, 100.0, "55"),
+        ("r1", 2448, 102.0, "55,56"),   # Overlap of two vetoed tracks -> MUST BE DELETED
+        ("r1", 2496, 104.0, "56"),
+        ("r1", 2568, 107.0, "56,99"),   # Shares with un-vetoed T99 -> MUST SURVIVE
+        ("r1", 2640, 110.0, "99"),
+        ("r1", 4800, 200.0, "95"),      # Weak singleton uncertain -> MUST BE DELETED
+        ("r1", 7200, 300.0, "96"),      # Stronger singleton uncertain -> MUST SURVIVE
+    ]
+    con.executemany("INSERT INTO frame_masks VALUES (?,?,?,?)", masks)
+    con.commit()
+    con.close()
+
+    class _FakeVlm:
+        parallel = 1
+        def is_available(self): return True
+        def verify_track(self, samples, *, det_class="NIPPLE_EXPOSED", min_veto_confidence=0.85, tiebreaker_sample=None):
+            conf = float(samples[0][2])
+            if conf in (0.49, 0.55):
+                return VlmTrackDecision(
+                    True, "VLM_CLOTHED_NONNUDE_VETO",
+                    (VlmFrameVerdict(False, True, False, False, 0.98, reason="clothed fabric"),),
+                )
+            if conf == 0.85:
+                return VlmTrackDecision(
+                    False, "VLM_CONFIRMED_OR_FAILOPEN",
+                    (VlmFrameVerdict(True, False, False, False, 0.95, reason="exposed bare breast"),),
+                )
+            # Singletons (0.266 and 0.401): VLM returns uncertain
+            return VlmTrackDecision(
+                False, "VLM_UNCERTAIN_FAILOPEN",
+                (VlmFrameVerdict(False, False, False, True, 0.60, reason="blurry unclear"),),
+            )
+
+    class _FakeReader:
+        def grab(self, ts):
+            return np.full((64, 64, 3), 120, dtype=np.uint8)
+
+    res = post_stage3_vlm_prune(
+        movie_path=tmp_path / "dummy.mp4",
+        cache_db=db,
+        run_id="r1",
+        vlm=_FakeVlm(),
+        reader=_FakeReader(),
+    )
+    assert res["vetoed"] == 3  # T55, T56, and weak singleton T95
+    con = sqlite3.connect(str(db))
+    remaining_frames = [r[0] for r in con.execute("SELECT frame_index FROM frame_masks ORDER BY frame_index").fetchall()]
+    con.close()
+    assert remaining_frames == [2568, 2640, 7200]
+
+
+
 
 
 

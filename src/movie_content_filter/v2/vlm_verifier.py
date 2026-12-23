@@ -3587,6 +3587,7 @@ def post_stage3_vlm_prune(
         def _near_strong_nudity(s0: float, s1: float, guard_sec: float = 16.0) -> bool:
             return any(s0 <= i1 + guard_sec and s1 >= i0 - guard_sec for i0, i1 in strong_intervals)
 
+        all_vetoed_tids: set[str] = set()
         for cand, dec in all_results:
             # Fail-open guard: never let "dark, indistinct/shadowy/empty" veto a strong Stage 3 track (>=0.72, >=15 dets)
             if (
@@ -3600,13 +3601,35 @@ def post_stage3_vlm_prune(
             near_strong = _near_strong_nudity(cand["start_sec"], cand["end_sec"])
             if dec.vetoed and near_strong and dec.reason == "VLM_CLOTHED_NONNUDE_VETO":
                 # Still veto weak clothed/face FPs (e.g. forehead/cheek/suit lapel within ±16s of nudity)
-                # when Qwen3-VL-8B is >=0.95 certain on every sampled frame and Stage 3 max_conf < 0.50!
+                # when Qwen3-VL-8B is >=0.95 certain on every sampled frame and Stage 3 max_conf < 0.62!
                 high_cert_clothed = bool(dec.frame_verdicts) and all(
                     v.is_clothed_or_non_nude and not v.is_exposed and v.confidence >= 0.95 for v in dec.frame_verdicts
                 )
                 if not (cand["max_conf"] < 0.62 and high_cert_clothed):
                     # Guard dark intimate close-ups inside active nudity scenes from clothed over-pruning
                     continue
+            # Ledger-verified zero-TP-loss singleton FP guard: isolated single-keyframe weak detections
+            # (det_count == 1, max_conf < 0.35, outside ±16s of confirmed nudity) where VLM sees zero
+            # exposed nudity and zero errors (uncertain / low-conf non-nude) are vetoed instead of
+            # propagating into 149-frame phantom blurs (e.g. Dying Young 01:41:46 peak=0.266).
+            if (
+                not dec.vetoed
+                and not near_strong
+                and cand["det_count"] == 1
+                and cand["max_conf"] < 0.35
+                and dec.frame_verdicts
+                and not any(v.is_exposed or v.strictly_exposed or v.error for v in dec.frame_verdicts)
+                and all(
+                    v.is_uncertain or v.is_clothed_or_non_nude or v.is_shirtless_male
+                    for v in dec.frame_verdicts
+                )
+            ):
+                dec = VlmTrackDecision(
+                    vetoed=True,
+                    reason="VLM_WEAK_SINGLETON_UNCERTAIN_VETO",
+                    frame_verdicts=dec.frame_verdicts,
+                    elapsed_ms=dec.elapsed_ms,
+                )
             if dec.vetoed:
                 t0_pad = cand["start_sec"] - 1.0
                 t1_pad = cand["end_sec"] + 1.0
@@ -3614,21 +3637,7 @@ def post_stage3_vlm_prune(
                     "DELETE FROM frame_masks WHERE run_id=? AND timestamp_sec BETWEEN ? AND ?",
                     (run_id, t0_pad, t1_pad),
                 )
-                # Also remove ALL orphan SAM/NVOF propagation tails belonging exclusively to vetoed track_ids
-                # (uncapped across the run so >6s tails like 12 Years a Slave 00:30:18 never survive)
-                vtids = {str(t) for t in (cand.get("track_ids") or [])}
-                if vtids:
-                    tail_rows = con.execute(
-                        "SELECT frame_index, track_ids_csv FROM frame_masks WHERE run_id=?",
-                        (run_id,),
-                    ).fetchall()
-                    for fi_tail, tids_csv in tail_rows:
-                        row_tids = {x.strip() for x in str(tids_csv or "").split(",") if x.strip()}
-                        if row_tids and row_tids.issubset(vtids):
-                            con.execute(
-                                "DELETE FROM frame_masks WHERE run_id=? AND frame_index=?",
-                                (run_id, int(fi_tail)),
-                            )
+                all_vetoed_tids.update(str(t) for t in (cand.get("track_ids") or []))
                 con.execute(
                     "DELETE FROM nudity_detections WHERE run_id=? AND timestamp_sec BETWEEN ? AND ?",
                     (run_id, cand["start_sec"] - 0.1, cand["end_sec"] + 0.1),
@@ -3645,6 +3654,21 @@ def post_stage3_vlm_prune(
                         "vlm_reasons": [v.reason for v in dec.frame_verdicts if v.reason],
                     }
                 )
+        # Remove ALL orphan SAM/NVOF propagation tails belonging exclusively to the UNION of all
+        # vetoed track_ids (fixes overlapping adjacent vetoed tails like Dying Young 01:19:10 T55+T56
+        # where neither track alone was a superset of track_ids_csv='55,56'!).
+        if all_vetoed_tids:
+            tail_rows = con.execute(
+                "SELECT frame_index, track_ids_csv FROM frame_masks WHERE run_id=?",
+                (run_id,),
+            ).fetchall()
+            for fi_tail, tids_csv in tail_rows:
+                row_tids = {x.strip() for x in str(tids_csv or "").split(",") if x.strip()}
+                if row_tids and row_tids.issubset(all_vetoed_tids):
+                    con.execute(
+                        "DELETE FROM frame_masks WHERE run_id=? AND frame_index=?",
+                        (run_id, int(fi_tail)),
+                    )
     finally:
         if own_reader and reader is not None:
             reader.close()
