@@ -9,7 +9,7 @@ param(
     [string]$TelemetryPath = 'E:\movie-content-filter\reports\v2-full-library\dashboard-telemetry.json',
     [string]$QueueDbPath = 'E:\movie-content-filter\cache\v2-metadata\safevision-v2-full-library-queue.sqlite',
     [string]$PythonExe = 'E:\movie-content-filter\.venv\Scripts\python.exe',
-    [int]$RefreshSeconds = 2
+    [int]$RefreshSeconds = 5
 )
 
 $Host.UI.RawUI.WindowTitle = 'SafeVision 2.0 — Live Full Library Dashboard'
@@ -31,33 +31,24 @@ $bootTime = Get-Date
 $lastHistoryFetch = [DateTime]::MinValue
 $completedLines = @()
 $avgMinText = ''
-$scrollOffset = 0
-$autoFollowTail = $true
 $paused = $false
 $lastRender = [DateTime]::MinValue
 $needsRedraw = $true
 
-Clear-Host
-
 while ($true) {
-    # Non-blocking keyboard handling: Up/Down/PgUp/PgDn/Home/End scroll, P pause, Q quit
+    # Non-blocking keyboard handling: P pause/resume (for free mouse scrolling), R refresh now, Q quit
     while ([Console]::KeyAvailable) {
         $k = [Console]::ReadKey($true)
         switch ($k.Key) {
-            'UpArrow'   { $autoFollowTail = $false; $scrollOffset = [math]::Max(0, $scrollOffset - 1); $needsRedraw = $true }
-            'DownArrow' { $scrollOffset++; $needsRedraw = $true }
-            'PageUp'    { $autoFollowTail = $false; $scrollOffset = [math]::Max(0, $scrollOffset - 10); $needsRedraw = $true }
-            'PageDown'  { $scrollOffset += 10; $needsRedraw = $true }
-            'Home'      { $autoFollowTail = $false; $scrollOffset = 0; $needsRedraw = $true }
-            'End'       { $autoFollowTail = $true; $needsRedraw = $true }
-            'P'         { $paused = -not $paused; $needsRedraw = $true }
-            'Q'         { return }
+            'P' { $paused = -not $paused; $needsRedraw = $true }
+            'R' { $lastHistoryFetch = [DateTime]::MinValue; $needsRedraw = $true }
+            'Q' { return }
         }
     }
 
     $now = Get-Date
     if (-not $needsRedraw -and ($paused -or ($now - $lastRender).TotalSeconds -lt $RefreshSeconds)) {
-        Start-Sleep -Milliseconds 100
+        Start-Sleep -Milliseconds 150
         continue
     }
     $needsRedraw = $false
@@ -159,33 +150,10 @@ print(json.dumps({"rows": rows}))
     $errCnt = if ($t -and $null -ne $t.errors_count) { [int]$t.errors_count } else { 0 }
     $plexAct = if ($t -and $null -ne $t.plex_active_sessions) { [int]$t.plex_active_sessions } else { 0 }
 
-    # Compute visible window for completed movies list based on current console height
-    # Keep total rendered rows strictly <= winHeight - 1 so nothing ever scrolls into scrollback!
-    $winHeight = try { [Console]::WindowHeight } catch { 35 }
-    $winWidth = try { [math]::Max(74, [Console]::WindowWidth - 1) } catch { 100 }
-    $headerRows = 24
-    $listPageSize = [math]::Max(3, $winHeight - $headerRows)
-    $maxScroll = [math]::Max(0, $completedLines.Count - $listPageSize)
-    if ($autoFollowTail) {
-        $scrollOffset = $maxScroll
-    } else {
-        $scrollOffset = [math]::Max(0, [math]::Min($maxScroll, $scrollOffset))
-        if ($scrollOffset -eq $maxScroll) { $autoFollowTail = $true }
-    }
-
-    function Write-Line([string]$Text, [string]$Color = 'White', [switch]$NoNewline) {
-        $padded = if ($Text.Length -ge $winWidth) { $Text.Substring(0, $winWidth) } else { $Text.PadRight($winWidth) }
-        if ($NoNewline) {
-            Write-Host $padded -ForegroundColor $Color -NoNewline
-        } else {
-            Write-Host $padded -ForegroundColor $Color
-        }
-    }
-
-    Write-Host "`e[H" -NoNewline
-    Write-Line '==========================================================================' 'Cyan'
-    Write-Line '   SAFEVISION 2.0 — FULL LIBRARY PROCESSING & DEPLOYMENT DASHBOARD        ' 'Cyan'
-    Write-Line '==========================================================================' 'Cyan'
+    Clear-Host
+    Write-Host '==========================================================================' -ForegroundColor Cyan
+    Write-Host '   SAFEVISION 2.0 — FULL LIBRARY PROCESSING & DEPLOYMENT DASHBOARD        ' -ForegroundColor Cyan
+    Write-Host '==========================================================================' -ForegroundColor Cyan
     $stateColor = switch ($state) {
         'RUNNING' { 'Green' }
         'PAUSED_FOR_PLEX_PLAYBACK' { 'Yellow' }
@@ -193,38 +161,31 @@ print(json.dumps({"rows": rows}))
         'FAILED' { 'Red' }
         default { 'White' }
     }
-    $pauseTag = if ($paused) { ' [VIEW PAUSED]' } else { '' }
-    Write-Line (" State        : {0,-26}  Plex Active Streams : {1}{2}" -f $state, $plexAct, $pauseTag) $stateColor
-    Write-Line (" Current Item : {0}" -f $curItem) 'White'
-    Write-Line (" Stage        : {0}" -f $stage) 'Yellow'
-    Write-Line (" Item Progress: {0}" -f (Format-Bar $curPct)) 'Green'
-    Write-Line (" Overall      : {0}" -f (Format-Bar $ovrPct)) 'Cyan'
-    Write-Line '--------------------------------------------------------------------------' 'DarkGray'
-    Write-Line (" Completed: {0,-5} | Remaining: {1,-5} | Skipped: {2,-5} | Failed: {3,-4} | Blocked: {4}" -f $compCnt, $remCnt, $skipCnt, $failCnt, $blkCnt) 'White'
-    Write-Line (" Elapsed  : {0,-10} | ETA: {1,-10} (Confidence: {2})" -f (Format-Dur $elapsed), (Format-Dur $etaSec), $etaConf) 'White'
-    Write-Line '--------------------------------------------------------------------------' 'DarkGray'
-    Write-Line (" CPU / RAM    : CPU {0,5:N1}% | RAM {1:N1} / {2:N1} GB ({3:N1} GB free)" -f $cpuPct, $ramUsedGb, $ramTotalGb, $ramFreeGb) 'Gray'
-    Write-Line (" GPU / VRAM   : {0} | GPU {1} | VRAM {2} / {3} | Temp {4}" -f $gpuName, $gpuUtil, $vramUsed, $vramTot, $gpuTemp) 'Gray'
-    Write-Line (" NVDEC / NVENC: Decoder {0,-6} | Encoder {1,-6}" -f $decUtil, $encUtil) 'Gray'
-    Write-Line (" Disk Free    : D:\Movies {0:N1} GB free | E:\TV & Backups {1:N1} GB free" -f $dFree, $eFree) 'Gray'
-    Write-Line '--------------------------------------------------------------------------' 'DarkGray'
-    Write-Line (" Latest Action: {0}" -f $latest) 'White'
+    $pauseTag = if ($paused) { ' [PAUSED — press P to resume]' } else { '' }
+    Write-Host (" State        : {0,-26}  Plex Active Streams : {1}{2}" -f $state, $plexAct, $pauseTag) -ForegroundColor $stateColor
+    Write-Host (" Current Item : {0}" -f $curItem) -ForegroundColor White
+    Write-Host (" Stage        : {0}" -f $stage) -ForegroundColor Yellow
+    Write-Host (" Item Progress: {0}" -f (Format-Bar $curPct)) -ForegroundColor Green
+    Write-Host (" Overall      : {0}" -f (Format-Bar $ovrPct)) -ForegroundColor Cyan
+    Write-Host '--------------------------------------------------------------------------' -ForegroundColor DarkGray
+    Write-Host (" Completed: {0,-5} | Remaining: {1,-5} | Skipped: {2,-5} | Failed: {3,-4} | Blocked: {4}" -f $compCnt, $remCnt, $skipCnt, $failCnt, $blkCnt) -ForegroundColor White
+    Write-Host (" Elapsed  : {0,-10} | ETA: {1,-10} (Confidence: {2})" -f (Format-Dur $elapsed), (Format-Dur $etaSec), $etaConf) -ForegroundColor White
+    Write-Host '--------------------------------------------------------------------------' -ForegroundColor DarkGray
+    Write-Host (" CPU / RAM    : CPU {0,5:N1}% | RAM {1:N1} / {2:N1} GB ({3:N1} GB free)" -f $cpuPct, $ramUsedGb, $ramTotalGb, $ramFreeGb) -ForegroundColor Gray
+    Write-Host (" GPU / VRAM   : {0} | GPU {1} | VRAM {2} / {3} | Temp {4}" -f $gpuName, $gpuUtil, $vramUsed, $vramTot, $gpuTemp) -ForegroundColor Gray
+    Write-Host (" NVDEC / NVENC: Decoder {0,-6} | Encoder {1,-6}" -f $decUtil, $encUtil) -ForegroundColor Gray
+    Write-Host (" Disk Free    : D:\Movies {0:N1} GB free | E:\TV & Backups {1:N1} GB free" -f $dFree, $eFree) -ForegroundColor Gray
+    Write-Host '--------------------------------------------------------------------------' -ForegroundColor DarkGray
+    Write-Host (" Latest Action: {0}" -f $latest) -ForegroundColor White
     $warnColor = if ($errCnt -gt 0) { 'Red' } elseif ($warnCnt -gt 0) { 'Yellow' } else { 'DarkGray' }
-    Write-Line (" Warnings: {0,-4} | Errors: {1,-4} | Updated: {2}" -f $warnCnt, $errCnt, (Get-Date -Format 'HH:mm:ss')) $warnColor
-    Write-Line '==========================================================================' 'Cyan'
+    Write-Host (" Warnings: {0,-4} | Errors: {1,-4} | Updated: {2} | [P] Pause to Scroll | [R] Refresh | [Q] Quit" -f $warnCnt, $errCnt, (Get-Date -Format 'HH:mm:ss')) -ForegroundColor $warnColor
+    Write-Host '==========================================================================' -ForegroundColor Cyan
     if ($completedLines.Count -gt 0) {
-        $startNum = $scrollOffset + 1
-        $endNum = [math]::Min($completedLines.Count, $scrollOffset + $listPageSize)
-        Write-Line (" Processed Movies ({0}-{1} of {2}) — {3} | [Up/Down/PgUp/PgDn/Home/End] Scroll | [P] Pause | [Q] Quit" -f $startNum, $endNum, $completedLines.Count, $avgMinText) 'Cyan'
-        Write-Line '--------------------------------------------------------------------------' 'DarkGray'
-        for ($i = $scrollOffset; $i -lt $endNum; $i++) {
-            Write-Line $completedLines[$i] 'White'
+        Write-Host (" Processed Movies (1 to {0}) — {1}" -f $completedLines.Count, $avgMinText) -ForegroundColor Cyan
+        Write-Host '--------------------------------------------------------------------------' -ForegroundColor DarkGray
+        foreach ($cl in $completedLines) {
+            Write-Host $cl -ForegroundColor White
         }
-        for ($pad = ($endNum - $scrollOffset); $pad -lt $listPageSize; $pad++) {
-            Write-Line '' 'White'
-        }
-        Write-Line '==========================================================================' 'Cyan' -NoNewline
-    } else {
-        Write-Line ' [Up/Down/PgUp/PgDn] Scroll | [P] Pause Refresh | [Q] Quit' 'DarkGray' -NoNewline
+        Write-Host '==========================================================================' -ForegroundColor Cyan
     }
 }
