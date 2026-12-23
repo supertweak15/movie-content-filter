@@ -796,6 +796,9 @@ class FullLibraryOrchestrator:
         for db in candidates:
             if not db.is_file():
                 continue
+            # Never reuse an incomplete v2.9 cache where Phase 1 finished but Phase 2 (VLM Prune/Zoom8B) did not!
+            if (db.parent / "v29_phase1_state.json").is_file() and not (db.parent / "v29_phase2_state.json").is_file():
+                continue
             try:
                 with SafeVisionMetadataCache.open_readonly(db) as c:
                     conn = sqlite3.connect(f"file:///{db.as_posix().lstrip('/')}?mode=ro", uri=True)
