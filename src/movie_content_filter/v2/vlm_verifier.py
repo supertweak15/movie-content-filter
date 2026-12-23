@@ -105,7 +105,7 @@ _INFANT_CHILD_RE = re.compile(
     re.IGNORECASE,
 )
 _NON_NUDE_DESC_RE = re.compile(
-    r"\b(?:tank\s+top|low-cut\s+top|cropped\s+top|crop\s+top|halter\s+top|tube\s+top|dress|dresses|shirt|blouse|bra|bralette|sports\s+bra|lingerie|corset|bodysuit|leotard|nightgown|bikini|bikini\s+top|bikini\s+bottom|swimsuit|swimwear|bathing\s+suit|two-piece|one-piece|underwear|panties|thong|briefs|boxers|shorts|top\s+with|bare\s+shoulders?|upper\s+chest|cleavage|deep\s+neckline|neckline|jacket|suit|sweater|sleeveless|clothed)\b",
+    r"\b(?:tank\s+top|low-cut\s+top|cropped\s+top|crop\s+top|halter\s+top|tube\s+top|dress|dresses|shirt|blouse|robe|bathrobe|towel|bra|bralette|sports\s+bra|lingerie|corset|bodysuit|leotard|nightgown|bikini|bikini\s+top|bikini\s+bottom|swimsuit|swimwear|bathing\s+suit|two-piece|one-piece|underwear|panties|thong|briefs|boxers|shorts|top\s+with|bare\s+shoulders?|upper\s+chest|cleavage|deep\s+neckline|neckline|jacket|suit|sweater|sleeveless|clothed)\b",
     re.IGNORECASE,
 )
 _CLOTHED_CONTRADICTION_RE = re.compile(
@@ -1868,7 +1868,7 @@ def post_stage3_combined_buttocks_and_rcb8x_scan(
     def _flush_mb32() -> None:
         if not mb_canvases or b_model is None:
             return
-        results = b_model.predict(mb_canvases, imgsz=640, conf=0.35, classes=[3], verbose=False, device=0)
+        results = b_model.predict(mb_canvases, imgsz=640, conf=0.40, classes=[3], verbose=False, device=0)
         for ts_val, res in zip(mb_ts, results):
             if res.boxes is not None and len(res.boxes) > 0:
                 if ts_val not in macro_breast_ts_seen:
@@ -2093,7 +2093,12 @@ def post_stage3_combined_buttocks_and_rcb8x_scan(
         "scanned": b_scanned,
         "buttocks_ts": buttocks_ts,
         "buttocks_hits": buttocks_hits,
-        "macro_breast_ts": sorted(macro_breast_ts),
+        "macro_breast_ts": [
+            t
+            for i, t in enumerate(sorted(macro_breast_ts))
+            if (i > 0 and (t - sorted(macro_breast_ts)[i - 1]) <= 3.0)
+            or (i + 1 < len(macro_breast_ts) and (sorted(macro_breast_ts)[i + 1] - t) <= 3.0)
+        ],
         "elapsed_sec": elapsed,
         "decoder": "nvdec_combined" if use_nvdec else "opencv_combined",
     }
