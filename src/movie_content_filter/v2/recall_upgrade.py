@@ -156,8 +156,9 @@ def run_tiled_pass(
     idxs = list(range(0, len(frames), stride))
     if not idxs:
         return [], []
-    # Cache per-frame luma once (avoids redundant 3-9x slice mean computations per frame).
+    # Cache per-frame luma and 64x36 grayscale thumbs once (avoids redundant resize/cvtColor across passes).
     luma_cache: dict[int, float] = {}
+    thumb_cache: dict[int, np.ndarray] = {}
 
     def _frame_luma(fi: int) -> float:
         val = luma_cache.get(fi)
@@ -165,6 +166,15 @@ def run_tiled_pass(
             val = float(np.mean(frames[fi][::8, ::8]))
             luma_cache[fi] = val
         return val
+
+    def _frame_thumb(fi: int) -> np.ndarray:
+        th_v = thumb_cache.get(fi)
+        if th_v is None:
+            th_v = cv2.resize(
+                cv2.cvtColor(frames[fi], cv2.COLOR_BGR2GRAY), (64, 36), interpolation=cv2.INTER_AREA
+            ).astype(np.float32)
+            thumb_cache[fi] = th_v
+        return th_v
 
     # Filter static duplicate frames on the main tiled pass (diff < 1.8) with hit carry-forward,
     # subsample bright daylight frames (luma >= 85.0) to 1 FPS (every 2nd stride), and skip CPU enhance_dark_bgr on bright frames.
@@ -186,7 +196,7 @@ def run_tiled_pass(
                 if prev_t_fi >= 0:
                     tiled_static_follow.setdefault(prev_t_fi, []).append(fi)
                 continue
-        th = cv2.resize(cv2.cvtColor(frames[fi], cv2.COLOR_BGR2GRAY), (64, 36), interpolation=cv2.INTER_AREA).astype(np.float32)
+        th = _frame_thumb(fi)
         frame_motion = float(np.mean(np.abs(th - prev_t_thumb))) if prev_t_thumb is not None else 99.0
         # Skip redundant 6-tile pass when >=2 strong hits (>=0.55) with low/moderate motion (<12.0)
         # OR a very confident hit (>=0.72) on a slow/static frame (<4.5), keeping fast-motion and
@@ -199,7 +209,7 @@ def run_tiled_pass(
             prev_t_thumb = th
             prev_t_fi = fi
             continue
-        if prev_t_thumb is not None and (fi - prev_t_fi) <= (stride * 2) and frame_motion < 1.8:
+        if prev_t_thumb is not None and (fi - prev_t_fi) <= (stride * 2) and frame_motion < 2.4:
             tiled_static_follow.setdefault(prev_t_fi, []).append(fi)
         else:
             prev_t_thumb = th
@@ -207,8 +217,9 @@ def run_tiled_pass(
             eval_idxs.append(fi)
 
     # Overlap CPU enhance_dark_bgr (8 threads) asynchronously with GPU ff_640m + dark_raw_multiscale!
+    # Skip slow CPU CLAHE on well-lit frames (luma >= 68.0, matching VLM dark-enhance floor).
     def _maybe_enhance(fi: int) -> np.ndarray:
-        return frames[fi] if _frame_luma(fi) >= 95.0 else enhance_dark_bgr(frames[fi])
+        return frames[fi] if _frame_luma(fi) >= 68.0 else enhance_dark_bgr(frames[fi])
 
     enh_pool = ThreadPoolExecutor(max_workers=8)
     enh_futs = [enh_pool.submit(_maybe_enhance, i) for i in eval_idxs]
@@ -277,14 +288,12 @@ def run_tiled_pass(
             zoom_static_follow: dict[int, list[int]] = {}
             for fi in dark_raw_idxs:
                 fr_raw = frames[fi]
-                z_thumb = cv2.resize(
-                    cv2.cvtColor(fr_raw, cv2.COLOR_BGR2GRAY), (64, 36), interpolation=cv2.INTER_AREA
-                ).astype(np.float32)
+                z_thumb = _frame_thumb(fi)
                 z_motion = float(np.mean(np.abs(z_thumb - prev_zoom_thumb))) if prev_zoom_thumb is not None else 99.0
                 is_static_dup = (
                     prev_zoom_thumb is not None
-                    and (fi - prev_zoom_fi) <= (raw_stride * 2)
-                    and z_motion < 1.8
+                    and (fi - prev_zoom_fi) <= (raw_stride * 3)
+                    and z_motion < 2.6
                 )
                 if is_static_dup:
                     zoom_static_follow.setdefault(prev_zoom_fi, []).append(fi)

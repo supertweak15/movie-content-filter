@@ -2037,7 +2037,7 @@ def post_stage3_combined_buttocks_and_rcb8x_scan(
                     if len(b_canvases) >= 30:
                         _flush_b32()
             if need_r:
-                if r_prev_thumb is not None and (ts - r_prev_ts) <= 2.5 and float(np.mean(np.abs(thumb - r_prev_thumb))) < 3.5:
+                if r_prev_thumb is not None and (ts - r_prev_ts) <= 4.0 and float(np.mean(np.abs(thumb - r_prev_thumb))) < 3.5:
                     r_static_follow.setdefault(round(r_prev_ts, 2), []).append(round(ts, 2))
                 else:
                     r_prev_thumb = thumb
@@ -2808,7 +2808,7 @@ def post_stage3_targeted_vlm_recovery(
                 continue
             fh, fw = fr.shape[:2]
             thumb = cv2.resize(cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY), (64, 36), interpolation=cv2.INTER_AREA).astype(np.float32)
-            if prev_thumb is not None and (ts - prev_ts) <= 2.0 and float(np.mean(np.abs(thumb - prev_thumb))) < 2.0:
+            if prev_thumb is not None and (ts - prev_ts) <= 3.0 and float(np.mean(np.abs(thumb - prev_thumb))) < 2.2:
                 skipped_static += 1
                 if last_eval_ts is not None:
                     static_follow_map.setdefault(last_eval_ts, []).append(ts)
