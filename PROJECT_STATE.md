@@ -15,5 +15,6 @@
 4. **Dense SAM 2.1 + NVOF Buttocks, Exact PIL OpenCLIP, Swimwear & VLM Prune (`43e8fea`, `195d361`), Plex Auto-Title & Scrollable Dashboard (`cd644cb`, `567c4e7`, `cca5787`).**
 
 ## 3. Feedback Logs & Ledger (`E:\movie-content-filter\reports\`)
+- **Feedback Logger CLI:** Always log pasted movie feedback via `.\.venv\Scripts\python.exe scripts\log_movie_feedback.py` (1-turn SQLite lookup + ledger update + `reports/<slug>-v29-feedback.md`).
 - `tp-fp-baseline.json` (`692` records: `128` protected positives, `542` FP, `22` optional across `24` movies).
 - Feedback logs: `the-devils-advocate`, `12-years-a-slave`, `21-jump-street`, `wolf-of-wall-street`, `do-the-right-thing`, `event-horizon`, `election`, `dying-young`, `drive`, `dont-look-up` (`-v29-feedback.md`).
