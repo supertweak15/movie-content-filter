@@ -1319,7 +1319,10 @@ def resolve_movie_output_destination(
     movie_output_root: Path = DEFAULT_MOVIE_OUTPUT_ROOT,
 ) -> Path:
     """Resolve movie edited output path preserving relative folder layout:
-    ``D:\\Edited Movies\\<rel_folder>\\<stem>_censored<ext>`` (or flat if loose in ``movie_root``).
+    ``D:\\Edited Movies\\<Folder>\\<stem>_censored<ext>``.
+
+    If ``source_path`` has no parent folder (loose file directly under ``movie_root`` or
+    ``movie_output_root``), creates a dedicated parent folder named ``<base_stem>``.
     """
     src = Path(source_path).resolve()
     out_root = Path(movie_output_root).resolve()
@@ -1329,6 +1332,8 @@ def resolve_movie_output_destination(
         rel_parent = src.parent.relative_to(Path(movie_root).resolve())
     except ValueError:
         rel_parent = Path(".") if src.parent == out_root else Path(src.parent.name)
+    if rel_parent == Path("."):
+        rel_parent = Path(base_stem)
     return (out_root / rel_parent / f"{base_stem}_censored{ext}").resolve()
 
 

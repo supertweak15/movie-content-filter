@@ -369,3 +369,32 @@ def test_migrate_processed_movies_plex_tagging_pass(tmp_path: Path) -> None:
     t_rows = dict(con.execute("SELECT job_id, plex_new_title FROM full_library_jobs").fetchall())
     con.close()
     assert t_rows == {1: "Muted Movie [muted]", 2: "Censored Movie [censored]"}
+
+
+def test_loose_movie_always_gets_parent_folder(tmp_path: Path) -> None:
+    movie_root = tmp_path / "Movies"
+    output_root = tmp_path / "Edited Movies"
+    reports_dir = tmp_path / "reports"
+    movie_root.mkdir()
+    output_root.mkdir()
+
+    # 1. resolve_movie_output_destination for a loose movie in D:\Movies\
+    loose_src = movie_root / "Loose.Movie.2022.mkv"
+    loose_src.write_bytes(b"src")
+    dest = resolve_movie_output_destination(loose_src, movie_root=movie_root, movie_output_root=output_root)
+    assert dest == (output_root / "Loose.Movie.2022" / "Loose.Movie.2022_censored.mkv").resolve()
+
+    # 2. migrate_processed_movies wraps loose movies already in D:\Edited Movies\ into parent folders
+    loose_out = output_root / "Already.Loose.2021_censored.mkv"
+    loose_out.write_bytes(b"out")
+    res = migrate_processed_movies(
+        movie_root=movie_root,
+        output_root=output_root,
+        queue_db_path=None,
+        manifest_path=reports_dir / "loose-mig.json",
+        reports_dir=reports_dir,
+        dry_run=False,
+    )
+    assert res["counts"]["moved"] == 1
+    assert not loose_out.exists()
+    assert (output_root / "Already.Loose.2021" / "Already.Loose.2021_censored.mkv").read_bytes() == b"out"

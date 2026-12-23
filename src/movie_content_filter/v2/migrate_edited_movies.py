@@ -216,6 +216,26 @@ def migrate_processed_movies(
                     }
                 )
 
+    # Also catch any loose video files sitting directly in output_root without a parent folder
+    if scan_filesystem and o_root.is_dir():
+        for p in sorted(o_root.iterdir()):
+            if not p.is_file() or p.suffix.lower() not in VIDEO_EXTENSIONS:
+                continue
+            norm = os.path.normcase(str(p.resolve()))
+            if norm in seen_sources:
+                continue
+            seen_sources.add(norm)
+            candidates.append(
+                {
+                    "source": "output_loose_scan",
+                    "job_id": None,
+                    "title": p.stem,
+                    "db_status": None,
+                    "source_path": p,
+                    "orig_file_path": p,
+                }
+            )
+
     items: list[dict[str, Any]] = []
     counts = {
         "total_candidates": len(candidates),
@@ -306,21 +326,24 @@ def migrate_processed_movies(
         rel_parent: Path | None = None
         src_folder: Path | None = None
 
+        base_stem = re.sub(r"_censored$", "", src.stem, flags=re.IGNORECASE)
         if _is_under_root(src, m_root):
             rel_parent = src.resolve().parent.relative_to(m_root)
             if rel_parent != Path("."):
                 src_folder = src.resolve().parent
+            else:
+                # Loose movie directly in D:\Movies\ -> create dedicated parent folder in D:\Edited Movies\<base_stem>\
+                rel_parent = Path(base_stem)
         elif _is_under_root(src, o_root):
-            # Already in output_root: check if it was previously moved flat and belongs in a movie subfolder
-            if (
-                src.resolve().parent == o_root
-                and orig_fp is not None
-                and _is_under_root(orig_fp, m_root)
-            ):
-                orig_rel = orig_fp.resolve().parent.relative_to(m_root)
-                if orig_rel != Path("."):
-                    rel_parent = orig_rel
-                    src_folder = orig_fp.resolve().parent
+            # Already in output_root: if sitting loose directly under output_root, place inside a dedicated folder!
+            if src.resolve().parent == o_root:
+                if orig_fp is not None and _is_under_root(orig_fp, m_root):
+                    orig_rel = orig_fp.resolve().parent.relative_to(m_root)
+                    if orig_rel != Path("."):
+                        rel_parent = orig_rel
+                        src_folder = orig_fp.resolve().parent
+                if rel_parent is None:
+                    rel_parent = Path(base_stem)
             if rel_parent is None:
                 rec_base["target_path"] = str(src)
                 rec_base["target_folder"] = str(src.resolve().parent)
@@ -346,7 +369,6 @@ def migrate_processed_movies(
             continue
 
         target_folder = (o_root / rel_parent).resolve()
-        base_stem = re.sub(r"_censored$", "", src.stem, flags=re.IGNORECASE)
         target = (target_folder / f"{base_stem}_censored{src.suffix}").resolve()
         renamed = not bool(_ENDS_WITH_CENSORED_RE.search(src.stem))
         rec_base["source_folder"] = str(src_folder) if src_folder is not None else None
