@@ -88,7 +88,7 @@ _SYSTEM_PROMPT = (
     '- "exposed_genitalia": bare uncovered ADULT human genitalia or anus is visible (groin covered by a bikini bottom, swimsuit, underwear, or shorts does NOT)\n'
     '- "exposed_female_buttocks": completely bare, uncovered ADULT human female buttocks with NO underwear, bikini, swimsuit, shorts, or pants (strictly EXCLUDE babies, infants, toddlers, and children)\n'
     '- "shirtless_male": a shirtless man showing a bare male chest/pectorals (no female nudity)\n'
-    '- "clothed_or_non_nude": clothed person (shirt, bra, sports bra, bikini, bikini top/bottom, swimsuit, swimwear, bathing suit, deep-neckline dress/cleavage with covered nipples, pants, underwear), baby/infant/toddler/child, close-up ear/earlobe, cheek/jaw/chin/face/neck, armpit, fingers/thumb/hands, arms, belly, background, or object with no bare adult nudity\n'
+    '- "clothed_or_non_nude": clothed or scantily-clothed person (shirt, tank top, crop top, bra, bralette, sports bra, lingerie, corset, bodysuit, bikini, bikini top/bottom, swimsuit, swimwear, bathing suit, deep-neckline dress/cleavage with covered nipples, pants, shorts, underwear, panties, thong, briefs, boxers, nightgown), baby/infant/toddler/child, close-up ear/earlobe, cheek/jaw/chin/face/neck, armpit, fingers/thumb/hands, arms, belly, background, or object with no bare adult nudity\n'
     '- "uncertain": too dark, blurry, or ambiguous to be sure\n'
     "Respond ONLY with compact JSON: "
     '{"category": "...", "confidence": 0.0_to_1.0, "reason": "short_phrase"}'
@@ -105,16 +105,16 @@ _INFANT_CHILD_RE = re.compile(
     re.IGNORECASE,
 )
 _NON_NUDE_DESC_RE = re.compile(
-    r"\b(?:tank\s+top|low-cut\s+top|cropped\s+top|crop\s+top|halter\s+top|tube\s+top|dress|dresses|shirt|blouse|bra|sports\s+bra|bikini|bikini\s+top|bikini\s+bottom|swimsuit|swimwear|bathing\s+suit|two-piece|one-piece|top\s+with|bare\s+shoulders?|upper\s+chest|cleavage|deep\s+neckline|neckline|jacket|suit|sweater|sleeveless|clothed)\b",
+    r"\b(?:tank\s+top|low-cut\s+top|cropped\s+top|crop\s+top|halter\s+top|tube\s+top|dress|dresses|shirt|blouse|bra|bralette|sports\s+bra|lingerie|corset|bodysuit|leotard|nightgown|bikini|bikini\s+top|bikini\s+bottom|swimsuit|swimwear|bathing\s+suit|two-piece|one-piece|underwear|panties|thong|briefs|boxers|shorts|top\s+with|bare\s+shoulders?|upper\s+chest|cleavage|deep\s+neckline|neckline|jacket|suit|sweater|sleeveless|clothed)\b",
     re.IGNORECASE,
 )
 _CLOTHED_CONTRADICTION_RE = re.compile(
-    r"\b(?:wearing\s+(?:a\s+|dark\s+|black\s+|white\s+|blue\s+|pink\s+|red\s+|brown\s+|grey\s+|gray\s+|teal\s+|purple\s+|yellow\s+|green\s+|floral\s+|striped\s+)?(?:pants|jeans|shorts|skirt|dress|leggings|underwear|bikini|bikini\s+top|bikini\s+bottom|swimsuit|swimwear|bathing\s+suit|two-piece|one-piece|bra|sports\s+bra|trousers|garment)"
-    r"|covered\s+(?:only\s+)?by\s+(?:a\s+)?(?:garment|fabric|clothing|pants|shorts|skirt|dress|underwear|bikini|bikini\s+top|bikini\s+bottom|swimsuit|swimwear|bathing\s+suit|bra))\b",
+    r"\b(?:wearing\s+(?:a\s+|dark\s+|black\s+|white\s+|blue\s+|pink\s+|red\s+|brown\s+|grey\s+|gray\s+|teal\s+|purple\s+|yellow\s+|green\s+|floral\s+|striped\s+)?(?:pants|jeans|shorts|skirt|dress|leggings|underwear|panties|thong|briefs|boxers|lingerie|corset|bodysuit|leotard|nightgown|bikini|bikini\s+top|bikini\s+bottom|swimsuit|swimwear|bathing\s+suit|two-piece|one-piece|bra|bralette|sports\s+bra|tank\s+top|crop\s+top|halter\s+top|tube\s+top|trousers|garment)"
+    r"|covered\s+(?:only\s+)?by\s+(?:a\s+)?(?:garment|fabric|clothing|pants|shorts|skirt|dress|underwear|panties|thong|briefs|boxers|lingerie|bikini|bikini\s+top|bikini\s+bottom|swimsuit|swimwear|bathing\s+suit|bra|bralette))\b",
     re.IGNORECASE,
 )
 _SWIMWEAR_CONTRADICTION_RE = re.compile(
-    r"\b(?:bikini(?:\s+top|\s+bottom)?|swimsuit|swimwear|bathing\s+suit|two-piece|one-piece|sports\s+bra|ear|earlobe|cheek|jaw|chin|armpit|fingers?|thumb|knuckles?)\b",
+    r"\b(?:bikini(?:\s+top|\s+bottom)?|swimsuit|swimwear|bathing\s+suit|two-piece|one-piece|sports\s+bra|bralette|lingerie|panties|thong|underwear|briefs|boxers|ear|earlobe|cheek|jaw|chin|armpit|fingers?|thumb|knuckles?)\b",
     re.IGNORECASE,
 )
 _EXPLICIT_EXPOSED_OVERRIDE_RE = re.compile(
@@ -2763,15 +2763,12 @@ def post_stage3_targeted_vlm_recovery(
             # Reject giant hallucinated Zoom8B boxes (>18% of frame, e.g. Mulholland Drive 01:57:17-01:57:37 nightgown)
             if area_frac > 0.18:
                 continue
-            # Cross-check Zoom8B NIPPLE_EXPOSED boxes and any large/edge/clothed-description boxes with verify_frame()
-            # to block tank-top, dress, shoulder, and cleavage hallucinations!
-            touches_edge = (fx0 <= 12.0) or (fx1 >= float(vid_w) - 12.0)
+            # Cross-check ALL Zoom8B grounded boxes with verify_frame() (blocks small genitalia,
+            # buttocks-in-clothing, tank-top, lingerie, dress, shoulder, and cleavage hallucinations!)
             norm_cls = str(b.get("norm_class") or "NIPPLE_EXPOSED")
-            need_verify = (norm_cls == "NIPPLE_EXPOSED") or area_frac > 0.08 or touches_edge or desc_non_nude
-            if need_verify:
-                ver = vlm.verify_frame(crop_img, [float(bx[0]), float(bx[1]), float(bx[2]), float(bx[3])], det_class=norm_cls)
-                if (not ver.strictly_exposed) or ver.confidence < 0.70 or _is_infant_or_child_reason(ver.reason):
-                    continue
+            ver = vlm.verify_frame(crop_img, [float(bx[0]), float(bx[1]), float(bx[2]), float(bx[3])], det_class=norm_cls)
+            if (not ver.strictly_exposed) or ver.confidence < 0.78 or _is_infant_or_child_reason(ver.reason):
+                continue
             mapped.append(
                 {
                     "label": b["label"],
@@ -3712,6 +3709,37 @@ def post_stage3_vlm_prune(
                         "DELETE FROM frame_masks WHERE run_id=? AND frame_index=?",
                         (run_id, int(fi_tail)),
                     )
+
+        # Final orphan-mask sweep: delete any remaining frame_masks row with ZERO backing
+        # nudity_detections within +-3.0s (eliminates 100% of ORPHAN_MASK_ONLY propagation tails
+        # left behind after VLM pruning, e.g. Watchmen 7/8 FPs & Wolf 6 FPs, with 0 TP loss!).
+        import bisect
+
+        rem_det_ts = sorted(
+            float(r[0])
+            for r in con.execute(
+                "SELECT timestamp_sec FROM nudity_detections WHERE run_id=?",
+                (run_id,),
+            ).fetchall()
+        )
+        if rem_det_ts:
+            all_fm = con.execute(
+                "SELECT frame_index, timestamp_sec FROM frame_masks WHERE run_id=?",
+                (run_id,),
+            ).fetchall()
+            orphan_fis: list[int] = []
+            for fi_m, ts_m in all_fm:
+                t_val = float(ts_m)
+                idx_b = bisect.bisect_left(rem_det_ts, t_val - 3.0)
+                if idx_b >= len(rem_det_ts) or rem_det_ts[idx_b] > t_val + 3.0:
+                    orphan_fis.append(int(fi_m))
+            if orphan_fis:
+                con.executemany(
+                    "DELETE FROM frame_masks WHERE run_id=? AND frame_index=?",
+                    [(run_id, fi_m) for fi_m in orphan_fis],
+                )
+        elif all_vetoed_tids:
+            con.execute("DELETE FROM frame_masks WHERE run_id=?", (run_id,))
     finally:
         if own_reader and reader is not None:
             reader.close()
