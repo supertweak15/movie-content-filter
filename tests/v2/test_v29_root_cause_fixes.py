@@ -486,6 +486,19 @@ def test_swimwear_contradiction_guard_rejects_bikinis_preserves_topless_and_past
     assert v_tassels.exposed_female_breast is True
     assert v_tassels.is_clothed_or_non_nude is False
 
+    # Close-up ear / fingers lookalikes (Dolores Claiborne 01:12:08, 01:24:48) -> clothed_or_non_nude
+    v_ear = parse_vlm_json_response(
+        '{"category": "exposed_female_breast", "confidence": 0.85, "reason": "blurry close-up of a person ear and hair"}'
+    )
+    assert v_ear.is_clothed_or_non_nude is True
+    assert v_ear.is_exposed is False
+
+    v_fingers = parse_vlm_json_response(
+        '{"category": "exposed_genitalia", "confidence": 0.85, "reason": "close-up fingers and thumb holding a locket"}'
+    )
+    assert v_fingers.is_clothed_or_non_nude is True
+    assert v_fingers.is_exposed is False
+
 
 
 

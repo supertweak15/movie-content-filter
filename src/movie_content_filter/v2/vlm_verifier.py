@@ -88,7 +88,7 @@ _SYSTEM_PROMPT = (
     '- "exposed_genitalia": bare uncovered ADULT human genitalia or anus is visible (groin covered by a bikini bottom, swimsuit, underwear, or shorts does NOT)\n'
     '- "exposed_female_buttocks": completely bare, uncovered ADULT human female buttocks with NO underwear, bikini, swimsuit, shorts, or pants (strictly EXCLUDE babies, infants, toddlers, and children)\n'
     '- "shirtless_male": a shirtless man showing a bare male chest/pectorals (no female nudity)\n'
-    '- "clothed_or_non_nude": clothed person (shirt, bra, sports bra, bikini, bikini top/bottom, swimsuit, swimwear, bathing suit, deep-neckline dress/cleavage with covered nipples, pants, underwear), baby/infant/toddler/child, face, hands, arms, belly, background, or object with no bare adult nudity\n'
+    '- "clothed_or_non_nude": clothed person (shirt, bra, sports bra, bikini, bikini top/bottom, swimsuit, swimwear, bathing suit, deep-neckline dress/cleavage with covered nipples, pants, underwear), baby/infant/toddler/child, close-up ear/earlobe, fingers/thumb/hands, face/chin/neck, arms, belly, background, or object with no bare adult nudity\n'
     '- "uncertain": too dark, blurry, or ambiguous to be sure\n'
     "Respond ONLY with compact JSON: "
     '{"category": "...", "confidence": 0.0_to_1.0, "reason": "short_phrase"}'
@@ -114,7 +114,7 @@ _CLOTHED_CONTRADICTION_RE = re.compile(
     re.IGNORECASE,
 )
 _SWIMWEAR_CONTRADICTION_RE = re.compile(
-    r"\b(?:bikini(?:\s+top|\s+bottom)?|swimsuit|swimwear|bathing\s+suit|two-piece|one-piece|sports\s+bra)\b",
+    r"\b(?:bikini(?:\s+top|\s+bottom)?|swimsuit|swimwear|bathing\s+suit|two-piece|one-piece|sports\s+bra|ear|earlobe|fingers?|thumb|knuckles?)\b",
     re.IGNORECASE,
 )
 _EXPLICIT_EXPOSED_OVERRIDE_RE = re.compile(
