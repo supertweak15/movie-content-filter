@@ -3456,13 +3456,21 @@ def post_stage3_vlm_prune(
         con.close()
         return {"checked": 0, "vetoed": 0, "elapsed_sec": 0.0, "tracks": []}
 
-    # Group detections into temporal segments (<= 2.5s gap)
-    segments: list[list[tuple[Any, ...]]] = []
+    # Group detections into per-class temporal segments (<= 2.5s gap) so shirtless-male chest
+    # tracks (NIPPLE_EXPOSED) or background FPs (e.g. shower window FEMALE_GENITALIA_EXPOSED)
+    # NEVER piggyback on an overlapping MALE_GENITALIA_EXPOSED track at the same timestamp!
+    by_class_segs: dict[str, list[list[tuple[Any, ...]]]] = {}
     for row in det_rows:
-        if not segments or (float(row[2]) - float(segments[-1][-1][2])) > 2.5:
-            segments.append([row])
+        cls_key = str(row[3] or "UNKNOWN")
+        cls_list = by_class_segs.setdefault(cls_key, [])
+        if not cls_list or (float(row[2]) - float(cls_list[-1][-1][2])) > 2.5:
+            cls_list.append([row])
         else:
-            segments[-1].append(row)
+            cls_list[-1].append(row)
+    segments: list[list[tuple[Any, ...]]] = sorted(
+        (s for sl in by_class_segs.values() for s in sl),
+        key=lambda s: float(s[0][2]),
+    )
 
     # Seed strong_intervals ONLY from already VLM-grounded/verified non-buttocks tracks;
     # Stage 3 tracks are added ONLY AFTER VLM Prune confirms they are NOT vetoed (prevents self-shielding!).
@@ -3695,17 +3703,19 @@ def post_stage3_vlm_prune(
                     elapsed_ms=dec.elapsed_ms,
                 )
             if dec.vetoed:
-                t0_pad = cand["start_sec"] - 1.0
-                t1_pad = cand["end_sec"] + 1.0
-                con.execute(
-                    "DELETE FROM frame_masks WHERE run_id=? AND timestamp_sec BETWEEN ? AND ?",
-                    (run_id, t0_pad, t1_pad),
-                )
-                all_vetoed_tids.update(str(t) for t in (cand.get("track_ids") or []))
-                con.execute(
-                    "DELETE FROM nudity_detections WHERE run_id=? AND timestamp_sec BETWEEN ? AND ?",
-                    (run_id, cand["start_sec"] - 0.1, cand["end_sec"] + 0.1),
-                )
+                cand_tids = [int(t) for t in (cand.get("track_ids") or [])]
+                all_vetoed_tids.update(str(t) for t in cand_tids)
+                if cand_tids:
+                    placeholders = ",".join("?" for _ in cand_tids)
+                    con.execute(
+                        f"DELETE FROM nudity_detections WHERE run_id=? AND track_id IN ({placeholders})",
+                        [run_id] + cand_tids,
+                    )
+                else:
+                    con.execute(
+                        "DELETE FROM nudity_detections WHERE run_id=? AND class_name=? AND timestamp_sec BETWEEN ? AND ?",
+                        (run_id, cand["peak_class"], cand["start_sec"] - 0.1, cand["end_sec"] + 0.1),
+                    )
                 vetoed_tracks.append(
                     {
                         "start_sec": round(cand["start_sec"], 2),
