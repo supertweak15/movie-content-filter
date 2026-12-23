@@ -66,7 +66,7 @@ from .library_deployer import (
 )
 from .media_library import LibraryConfig, MediaCatalog, MovieItem, TVEpisodeItem
 
-PROJECT_ROOT = Path(r"E:\movie-content-filter")
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_QUEUE_DB = PROJECT_ROOT / "cache" / "v2-metadata" / "safevision-v2-full-library-queue.sqlite"
 DEFAULT_REPORTS_DIR = PROJECT_ROOT / "reports" / "v2-full-library"
 DEFAULT_NVME_RENDER_TMP_DIR = Path(r"C:\SafeVisionTemp")

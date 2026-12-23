@@ -31,10 +31,11 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Sequence
 
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_MOVIE_LIBRARY_PATH = Path(r"D:\Movies")
 DEFAULT_TV_LIBRARY_PATH = Path(r"E:\TV SHOWS")
-DEFAULT_LIBRARY_CONFIG_PATH = Path(r"E:\movie-content-filter\config\safevision-v2-libraries.json")
-DEFAULT_METADATA_CACHE_ROOT = Path(r"E:\movie-content-filter\cache\v2-metadata")
+DEFAULT_LIBRARY_CONFIG_PATH = PROJECT_ROOT / "config" / "safevision-v2-libraries.json"
+DEFAULT_METADATA_CACHE_ROOT = PROJECT_ROOT / "cache" / "v2-metadata"
 
 VIDEO_EXTENSIONS: frozenset[str] = frozenset({".mp4", ".mkv", ".m4v", ".avi", ".mov", ".ts"})
 

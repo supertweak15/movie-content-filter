@@ -132,16 +132,22 @@ def run_setup_wizard(*, build_trt: bool = True, force_rebuild_trt: bool = False)
     # 3. Check base models & optionally compile local GPU TensorRT engines
     models_dir = cfg.paths.models_dir
     erax_pt = models_dir / "erax_nsfw_yolo11m.pt"
-    y26_pt = models_dir / "yolo26s-nsfw_v2.pt"
+    y26_pt = (models_dir / "v2" / "yolo26s-nsfw_v2.pt") if (models_dir / "v2" / "yolo26s-nsfw_v2.pt").is_file() else (models_dir / "yolo26s-nsfw_v2.pt")
     nn_onnx = models_dir / "640m.onnx"
-    sam_pt = models_dir / "sam2.1_b.pt"
+    sam_pt = (models_dir / "sam2.1_b.pt") if (models_dir / "sam2.1_b.pt").is_file() else (PROJECT_ROOT / "sam2.1_t.pt")
+    rcb_pt = models_dir / "adetailer" / "R_CockAndBallYolo8x_v1.pt"
+    vlm_gguf = models_dir / "vlm" / "Qwen3-VL-8B-Instruct-abliterated-v2.Q4_K_M.gguf"
+    llama_bin = PROJECT_ROOT / "tools" / "llama-cpp" / ("llama-server.exe" if sys.platform == "win32" else "llama-server")
 
-    print("\nBase Models:")
+    print("\nBase Models & VLM Runtime:")
     for label, p in [
         ("EraX YOLO11m", erax_pt),
         ("YOLO26s NSFW", y26_pt),
         ("NudeNet 640m", nn_onnx),
-        ("SAM 2.1 Base", sam_pt),
+        ("SAM 2.1", sam_pt),
+        ("R_CB8x (opt)", rcb_pt),
+        ("Qwen3-VL-8B", vlm_gguf),
+        ("llama-server", llama_bin),
     ]:
         print(f"  [{'OK' if p.is_file() else 'MISSING'}] {label:14s} -> {p}")
 
