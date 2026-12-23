@@ -3572,7 +3572,7 @@ def post_stage3_vlm_prune(
                 high_cert_clothed = bool(dec.frame_verdicts) and all(
                     v.is_clothed_or_non_nude and not v.is_exposed and v.confidence >= 0.95 for v in dec.frame_verdicts
                 )
-                if not (cand["max_conf"] < 0.50 and high_cert_clothed):
+                if not (cand["max_conf"] < 0.62 and high_cert_clothed):
                     # Guard dark intimate close-ups inside active nudity scenes from clothed over-pruning
                     continue
             if dec.vetoed:
