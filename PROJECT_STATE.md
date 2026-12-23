@@ -3,7 +3,7 @@
 **Updated:** 2026-12-22 | **Prod:** `release/portable-v2.3` (pushed to `origin`) | **Tests:** `tests/v2` `79/79` passing
 
 ## 1. Mandatory Policy & Hardware Constraints
-- **MANDATORY LEDGER GATE (EVERY CODE CHANGE):** After **ANY** code/config edit, **ALWAYS** verify against `E:\movie-content-filter\reports\v2-full-library\tp-fp-baseline.json` (`110 TP + 14 PARTIAL = 124` protected positives + `31/31` *Eyes Wide Shut* TPs) and confirm zero confirmed TPs are removed or vetoed.
+- **MANDATORY LEDGER GATE (EVERY CODE CHANGE):** After **ANY** code/config edit, **ALWAYS** verify against `E:\movie-content-filter\reports\v2-full-library\tp-fp-baseline.json` (`112 TP + 16 PARTIAL = 128` protected positives + `31/31` *Eyes Wide Shut* TPs) and confirm zero confirmed TPs are removed or vetoed.
 - **Hardware & Model Rules:** `SAFEVISION_SAM_BF16=1`, `SAFEVISION_AUTO_UPDATE_MODELS=0`, keep **EraX V1.0**, 2-process VRAM isolation (`v29_post_stage3_worker.py`). Precision > raw speed. **Never save outputs/reports to `C:` — always save under `E:\movie-content-filter\reports\`.**
 - **Weights (v2.9):** `Whisper large-v3-turbo`, RTX 5070 FP16 TRT `b16` engines (`erax_nsfw_yolo11m_fp16_s512_b16.engine`, `yolo26s-nsfw_v2_fp16_s640_b16.engine`), `nudenet_640m_fp16_s640_b32.engine`, `R_CockAndBallYolo8x_v1_fp16_s1280_b4.engine`, Hybrid `Qwen3-VL-4B` (`R_CB8x` pre-screen) + `Qwen3-VL-8B` (Buttocks Verify, Grounding, `R_CB8x`, 2-pass VLM Prune, `Zoom8B`).
 - **Live Batch Status:** **RUNNING** (`full_library_runner.py` daemon on `release/portable-v2.3`). `1,418 ALREADY_DEPLOYED` untouched. 9 previously Phase-2-failed movies (`#409, #418, #435, #449, #457, #471, #484, #485, #488`, incl. *Drive* & *Dying Young*) requeued at `priority=1`.
@@ -15,5 +15,5 @@
 4. **Dense SAM 2.1 + NVOF Buttocks, Exact PIL OpenCLIP, Swimwear & VLM Prune (`43e8fea`, `195d361`), Plex Auto-Title & Scrollable Dashboard (`cd644cb`, `567c4e7`, `cca5787`).**
 
 ## 3. Feedback Logs & Ledger (`E:\movie-content-filter\reports\`)
-- `tp-fp-baseline.json` (`685` records: `124` protected positives, `539` FP, `22` optional across `23` movies).
-- Feedback logs: `the-devils-advocate`, `12-years-a-slave`, `21-jump-street`, `wolf-of-wall-street`, `do-the-right-thing`, `event-horizon`, `election`, `dying-young`, `drive` (`-v29-feedback.md`).
+- `tp-fp-baseline.json` (`692` records: `128` protected positives, `542` FP, `22` optional across `24` movies).
+- Feedback logs: `the-devils-advocate`, `12-years-a-slave`, `21-jump-street`, `wolf-of-wall-street`, `do-the-right-thing`, `event-horizon`, `election`, `dying-young`, `drive`, `dont-look-up` (`-v29-feedback.md`).
