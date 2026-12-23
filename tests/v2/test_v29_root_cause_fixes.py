@@ -500,6 +500,62 @@ def test_swimwear_contradiction_guard_rejects_bikinis_preserves_topless_and_past
     assert v_fingers.is_exposed is False
 
 
+def test_v29_worker_run_phase2_smoke_catches_name_errors(tmp_path: Path, monkeypatch) -> None:
+    """Smoke-test _run_phase2 end-to-end with mocked VLM/reader so undefined variables
+    (like the bscan NameError in 0c0e21f) fail pytest immediately before production."""
+    import argparse
+    import json
+    from movie_content_filter.v2 import v29_post_stage3_worker as wkr
+    from movie_content_filter.v2 import vlm_verifier as vv
+
+    qual_dir = tmp_path / "qual"
+    qual_dir.mkdir()
+    db = tmp_path / "cache.sqlite"
+    db.write_bytes(b"")
+    movie = tmp_path / "movie.mp4"
+    movie.write_bytes(b"")
+    (qual_dir / "v29_phase1_state.json").write_text(
+        json.dumps(
+            {
+                "skipped": False,
+                "sqlite_cache_path": str(db),
+                "sqlite_cache_run_id": "r1",
+                "cand_windows": [[0.0, 10.0]],
+                "bscan": {"buttocks_hits": [], "buttocks_ts": [], "macro_breast_ts": [4966.0]},
+                "rcb": {"candidates": []},
+                "stage1_3_sec": 1.0,
+                "phase1_total_sec": 1.5,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class _DummyCtx:
+        def __init__(self, *a, **kw): pass
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+    captured: dict = {}
+    monkeypatch.setattr(vv, "_ReusedAvFrameReader", _DummyCtx)
+    monkeypatch.setattr(vv, "LlamaServerVlmVerifier", _DummyCtx)
+    monkeypatch.setattr(vv, "_resolve_post_stage3_vlm_paths", lambda prefer_8b=True: (tmp_path / ("8b.gguf" if prefer_8b else "4b.gguf"), tmp_path / ("8b.mmproj" if prefer_8b else "4b.mmproj")))
+    for fn in ("8b.gguf", "8b.mmproj", "4b.gguf", "4b.mmproj"):
+        (tmp_path / fn).write_bytes(b"x")
+    monkeypatch.setattr(vv, "post_stage3_verify_and_blur_buttocks", lambda **kw: {"confirmed": 0, "events_checked": 0, "confirmed_ts": []})
+    monkeypatch.setattr(vv, "post_stage3_buttocks_triggered_vlm_ground", lambda **kw: {"vlm_hits": 0, "frames_added": 0})
+    monkeypatch.setattr(vv, "post_stage3_verify_genitalia_candidates", lambda **kw: {"confirmed": 0, "checked": 0})
+    monkeypatch.setattr(vv, "post_stage3_vlm_prune", lambda **kw: {"vetoed": 0, "checked": 0, "tracks": []})
+    def _fake_trec(**kw):
+        captured["extra_seed_timestamps"] = list(kw.get("extra_seed_timestamps") or [])
+        return {"hits": 0, "frames_added": 0}
+    monkeypatch.setattr(vv, "post_stage3_targeted_vlm_recovery", _fake_trec)
+
+    rc = wkr._run_phase2(argparse.Namespace(movie=str(movie), qual_dir=str(qual_dir)))
+    assert rc == 0
+    assert captured["extra_seed_timestamps"] == [4966.0]
+
+
+
 
 
 
