@@ -186,29 +186,31 @@ def _run_phase2(args: argparse.Namespace) -> int:
     mp8, mmp8 = _resolve_post_stage3_vlm_paths(prefer_8b=True)
     mp4, mmp4 = _resolve_post_stage3_vlm_paths(prefer_8b=False)
     use_hybrid_4b = (mp4 != mp8) and mp4.is_file() and mmp4.is_file()
+    prune4: dict[str, Any] = {"checked": 0, "vetoed": 0}
 
     with _ReusedAvFrameReader(movie_path) as reader:
         if use_hybrid_4b:
-            # Fast pass (Qwen3-VL-4B --parallel 6): R_CB8x Fast Pre-Screen (handles 200-300 candidates)
+            # Fast pass (Qwen3-VL-4B --parallel 6): R_CB8x pre-screen + bright high-certainty VLM Prune!
+            # Only vetoes bright (luma>=65) tracks with >=0.96 4B certainty; all dark/uncertain/<0.96 go to 8B!
             rcb_all = p1["rcb"].get("candidates", [])
             rcb_escalated, rcb_4b_dropped = rcb_all, 0
-            if rcb_all:
-                _write_worker_progress(
-                    qual_dir, 2, "Loading Qwen3-VL-4B (--parallel 6)", 5.0, "Starting fast 4B VLM for R_CB8x Pre-Screen"
-                )
-                with LlamaServerVlmVerifier(
-                    model_path=mp4,
-                    mmproj_path=mmp4,
-                    n_gpu_layers=99,
-                    offload_mmproj=True,
-                    ctx_size=1536,
-                    parallel=6,
-                ) as vlm4:
+            _write_worker_progress(
+                qual_dir, 2, "Loading Qwen3-VL-4B (--parallel 6)", 5.0, "Starting fast 4B VLM for R_CB8x + Bright FP Pre-Prune"
+            )
+            with LlamaServerVlmVerifier(
+                model_path=mp4,
+                mmproj_path=mmp4,
+                n_gpu_layers=99,
+                offload_mmproj=True,
+                ctx_size=1536,
+                parallel=6,
+            ) as vlm4:
+                if rcb_all:
                     _write_worker_progress(
                         qual_dir,
                         2,
                         "R_CB8x Fast Pre-Screen (4B)",
-                        20.0,
+                        15.0,
                         f"Pre-screening {len(rcb_all)} genitalia candidates with Qwen3-VL-4B",
                     )
                     rcb_escalated, rcb_4b_dropped = post_stage3_prescreen_genitalia_candidates_4b(
@@ -217,10 +219,32 @@ def _run_phase2(args: argparse.Namespace) -> int:
                         reader=reader,
                         reject_min_conf=0.90,
                     )
+                _write_worker_progress(
+                    qual_dir,
+                    2,
+                    "Bright FP Pre-Prune (4B)",
+                    26.0,
+                    "Pre-pruning high-certainty bright clothed/male FPs with Qwen3-VL-4B",
+                )
+                prune4 = post_stage3_vlm_prune(
+                    movie_path=movie_path,
+                    cache_db=db,
+                    run_id=rid,
+                    out_json=qual_dir / "vlm-vetoed-tracks-4b.json",
+                    min_veto_confidence=0.96,
+                    vlm=vlm4,
+                    reader=reader,
+                    bright_only_min_luma=65.0,
+                    enable_weak_singleton_veto=False,
+                )
 
-            # Precision pass (Qwen3-VL-8B --parallel 5, ctx=1280): Buttocks Verify + Grounding + R_CB8x + VLM Prune + Zoom8B
+            # Precision pass (Qwen3-VL-8B --parallel 6, ctx=1280): Buttocks Verify + Grounding + R_CB8x + VLM Prune + Zoom8B
             _write_worker_progress(
-                qual_dir, 2, "Loading Qwen3-VL-8B (--parallel 5)", 38.0, f"4B dropped {rcb_4b_dropped}/{len(rcb_all)} R_CB8x FPs; starting 8B VLM"
+                qual_dir,
+                2,
+                "Loading Qwen3-VL-8B (--parallel 6)",
+                38.0,
+                f"4B dropped {rcb_4b_dropped}/{len(rcb_all)} R_CB8x & {prune4['vetoed']}/{prune4['checked']} bright FPs; starting 8B VLM",
             )
             with LlamaServerVlmVerifier(
                 model_path=mp8,
@@ -301,7 +325,7 @@ def _run_phase2(args: argparse.Namespace) -> int:
                 )
                 vetoed_spans = [
                     (float(t["start_sec"]), float(t["end_sec"]))
-                    for t in (prune.get("tracks") or [])
+                    for t in ((prune4.get("tracks") or []) + (prune.get("tracks") or []))
                     if "start_sec" in t and "end_sec" in t
                 ]
                 trec = post_stage3_targeted_vlm_recovery(
@@ -396,7 +420,7 @@ def _run_phase2(args: argparse.Namespace) -> int:
                 )
                 vetoed_spans = [
                     (float(t["start_sec"]), float(t["end_sec"]))
-                    for t in (prune.get("tracks") or [])
+                    for t in ((prune4.get("tracks") or []) + (prune.get("tracks") or []))
                     if "start_sec" in t and "end_sec" in t
                 ]
                 trec = post_stage3_targeted_vlm_recovery(

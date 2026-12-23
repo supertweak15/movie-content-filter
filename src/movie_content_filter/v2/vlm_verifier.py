@@ -2448,22 +2448,27 @@ def post_stage3_verify_and_blur_buttocks(
         v = vlm.verify_frame(frame_bgr, pk["box"], det_class="BUTTOCKS_EXPOSED")
         return ev_h, pk, v
 
-    for ev_start in range(0, len(events), 16):
-        b_items: list[tuple[list[dict[str, Any]], dict[str, Any], np.ndarray]] = []
-        for ev_hits in events[ev_start : ev_start + 16]:
-            peak = max(ev_hits, key=lambda h: float(h["conf"]))
-            fr = reader.grab(float(peak["timestamp_sec"]))
-            if fr is not None:
-                b_items.append((ev_hits, peak, fr))
-        if not b_items:
-            continue
-        if n_workers > 1 and len(b_items) > 1:
-            with ThreadPoolExecutor(max_workers=n_workers) as pool:
-                b_results = list(pool.map(_eval_buttocks_ev, b_items))
-        else:
-            b_results = [_eval_buttocks_ev(it) for it in b_items]
+    all_b_results: list[tuple[list[dict[str, Any]], dict[str, Any], VlmFrameVerdict]] = []
+    b_pool = ThreadPoolExecutor(max_workers=n_workers) if n_workers > 1 else None
+    try:
+        for ev_start in range(0, len(events), 64):
+            b_items: list[tuple[list[dict[str, Any]], dict[str, Any], np.ndarray]] = []
+            for ev_hits in events[ev_start : ev_start + 64]:
+                peak = max(ev_hits, key=lambda h: float(h["conf"]))
+                fr = reader.grab(float(peak["timestamp_sec"]))
+                if fr is not None:
+                    b_items.append((ev_hits, peak, fr))
+            if not b_items:
+                continue
+            if b_pool is not None and len(b_items) > 1:
+                all_b_results.extend(b_pool.map(_eval_buttocks_ev, b_items))
+            else:
+                all_b_results.extend(_eval_buttocks_ev(it) for it in b_items)
+    finally:
+        if b_pool is not None:
+            b_pool.shutdown(wait=True)
 
-        for ev_hits, peak, v in b_results:
+    for ev_hits, peak, v in all_b_results:
             is_child = _is_infant_or_child_reason(v.reason)
             is_clothed_contradiction = bool(_CLOTHED_CONTRADICTION_RE.search(str(v.reason or "")))
             admitted = bool(
@@ -3180,6 +3185,8 @@ def post_stage3_vlm_ground_recall(
     offload_mmproj: bool = True,
     vlm: LlamaServerVlmVerifier | None = None,
     reader: _ReusedAvFrameReader | None = None,
+    bright_only_min_luma: float | None = None,
+    enable_weak_singleton_veto: bool = True,
 ) -> dict[str, Any]:
     """Post-Stage-3 unloaded-TRT Qwen3-VL-8B recall grounding pass.
 
@@ -3427,6 +3434,8 @@ def post_stage3_vlm_prune(
     offload_mmproj: bool = True,
     vlm: LlamaServerVlmVerifier | None = None,
     reader: _ReusedAvFrameReader | None = None,
+    bright_only_min_luma: float | None = None,
+    enable_weak_singleton_veto: bool = True,
 ) -> dict[str, Any]:
     """Two-pass Post-Stage-3 GPU VLM Gate (runs AFTER TRT/SAM unload so 11+ GB VRAM is free).
 
@@ -3592,36 +3601,45 @@ def post_stage3_vlm_prune(
             return enhance_dark_bgr(fr_bgr) if (3.0 <= lm < 65.0) else fr_bgr
 
         all_results: list[tuple[dict[str, Any], VlmTrackDecision]] = []
-        for p_start in range(0, len(candidates), 16):
-            p_items: list[
-                tuple[
-                    dict[str, Any],
-                    list[tuple[np.ndarray, list[float], float]],
-                    tuple[np.ndarray, list[float], float] | None,
-                ]
-            ] = []
-            for cand in candidates[p_start : p_start + 16]:
-                samples = []
-                for pk in cand["picks"]:
-                    fr = reader.grab(float(pk[2]))
-                    if fr is not None:
-                        samples.append((_maybe_brighten_prune(fr), [float(pk[5]), float(pk[6]), float(pk[7]), float(pk[8])], float(pk[4])))
-                tb_sample: tuple[np.ndarray, list[float], float] | None = None
-                mpk = cand.get("midpoint_pick")
-                if mpk is not None and len(samples) == 2:
-                    fr_mid = reader.grab(float(mpk[0]))
-                    if fr_mid is not None:
-                        tb_sample = (_maybe_brighten_prune(fr_mid), list(mpk[1]), float(mpk[2]))
-                if samples:
+        p_pool = ThreadPoolExecutor(max_workers=n_workers) if n_workers > 1 else None
+        try:
+            for p_start in range(0, len(candidates), 64):
+                p_items: list[
+                    tuple[
+                        dict[str, Any],
+                        list[tuple[np.ndarray, list[float], float]],
+                        tuple[np.ndarray, list[float], float] | None,
+                    ]
+                ] = []
+                for cand in candidates[p_start : p_start + 64]:
+                    samples = []
+                    skip_dark = False
+                    for pk in cand["picks"]:
+                        fr = reader.grab(float(pk[2]))
+                        if fr is not None:
+                            if bright_only_min_luma is not None and float(np.mean(fr[::8, ::8])) < float(bright_only_min_luma):
+                                skip_dark = True
+                                break
+                            samples.append((_maybe_brighten_prune(fr), [float(pk[5]), float(pk[6]), float(pk[7]), float(pk[8])], float(pk[4])))
+                    if skip_dark or not samples:
+                        continue
+                    tb_sample: tuple[np.ndarray, list[float], float] | None = None
+                    mpk = cand.get("midpoint_pick")
+                    if mpk is not None and len(samples) == 2:
+                        fr_mid = reader.grab(float(mpk[0]))
+                        if fr_mid is not None:
+                            tb_sample = (_maybe_brighten_prune(fr_mid), list(mpk[1]), float(mpk[2]))
                     p_items.append((cand, samples, tb_sample))
-            if not p_items:
-                continue
-            if n_workers > 1 and len(p_items) > 1:
-                with ThreadPoolExecutor(max_workers=n_workers) as pool:
-                    p_results = list(pool.map(_eval_prune_cand, p_items))
-            else:
-                p_results = [_eval_prune_cand(it) for it in p_items]
-            all_results.extend(p_results)
+                if not p_items:
+                    continue
+                if p_pool is not None and len(p_items) > 1:
+                    p_results = list(p_pool.map(_eval_prune_cand, p_items))
+                else:
+                    p_results = [_eval_prune_cand(it) for it in p_items]
+                all_results.extend(p_results)
+        finally:
+            if p_pool is not None:
+                p_pool.shutdown(wait=True)
 
         for cand, dec in all_results:
             has_strictly_exposed = any(v.strictly_exposed for v in dec.frame_verdicts)
@@ -3659,7 +3677,8 @@ def post_stage3_vlm_prune(
             is_weak_singleton = cand["det_count"] == 1 and cand["max_conf"] < 0.35
             is_weak_anus = cand["peak_class"] == "ANUS_EXPOSED" and cand["det_count"] <= 2 and cand["max_conf"] < 0.45
             if (
-                not dec.vetoed
+                enable_weak_singleton_veto
+                and not dec.vetoed
                 and not near_strong
                 and (is_weak_singleton or is_weak_anus)
                 and dec.frame_verdicts

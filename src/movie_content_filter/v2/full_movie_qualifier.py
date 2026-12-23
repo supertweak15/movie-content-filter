@@ -2137,10 +2137,16 @@ def run_full_movie_qualification(
             )
             t_load = time.perf_counter()
             erax_model, erax_trt_b = _load_yolo_detector(
-                ERAX_MODEL, ERAX_TRT_ENGINE, imgsz=512, prefer_b16_path=ERAX_TRT_ENGINE_B16
+                ERAX_MODEL,
+                ERAX_TRT_ENGINE if ERAX_TRT_ENGINE.is_file() else ERAX_TRT_ENGINE_B16,
+                imgsz=512,
+                prefer_b16_path=None,
             )
             yolo26_model, y26_trt_b = _load_yolo_detector(
-                YOLO26_MODEL, YOLO26_TRT_ENGINE, imgsz=640, prefer_b16_path=YOLO26_TRT_ENGINE_B16
+                YOLO26_MODEL,
+                YOLO26_TRT_ENGINE if YOLO26_TRT_ENGINE.is_file() else YOLO26_TRT_ENGINE_B16,
+                imgsz=640,
+                prefer_b16_path=None,
             )
             trt_bs_list = [b for b in (erax_trt_b, y26_trt_b) if b > 0]
             det_batch_size = min(trt_bs_list) if trt_bs_list else 32
