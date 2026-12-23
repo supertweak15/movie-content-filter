@@ -944,7 +944,11 @@ def _resolve_adet_genitalia_model_path(model_path: Path | str | None = None) -> 
     if model_path is not None:
         p = Path(model_path)
         return p if p.is_file() else None
-    for eng_name in ("R_CockAndBallYolo8x_v1_fp16_s1280_b4.engine", "R_CockAndBallYolo8x_v1_fp16_s1280_b1.engine"):
+    for eng_name in (
+        "R_CockAndBallYolo8x_v1_fp16_s1280_b8.engine",
+        "R_CockAndBallYolo8x_v1_fp16_s1280_b4.engine",
+        "R_CockAndBallYolo8x_v1_fp16_s1280_b1.engine",
+    ):
         trt_engine = PROJECT_ROOT / "models" / "trt" / eng_name
         if trt_engine.is_file():
             return trt_engine
@@ -1082,7 +1086,7 @@ def post_stage3_genitalia_yolo_scan(
     raw_hits: list[dict[str, Any]] = []
     scanned = 0
     skipped_static = 0
-    batch_size = 4 if (is_engine and "_b4" in resolved.name) else 1
+    batch_size = 8 if (is_engine and "_b8" in resolved.name) else (4 if (is_engine and "_b4" in resolved.name) else 1)
     batch_frames: list[np.ndarray] = []
     batch_ts: list[float] = []
     static_follow_map: dict[float, list[float]] = {}
@@ -1801,7 +1805,7 @@ def post_stage3_combined_buttocks_and_rcb8x_scan(
     r_model = YOLO(str(rcb_resolved), task="segment") if rcb_resolved is not None else None
     r_is_engine = rcb_resolved is not None and rcb_resolved.suffix.lower() == ".engine"
     r_fp16_kw = {} if r_is_engine else _fp16_predict_kwargs()
-    r_batch_size = 4 if (r_is_engine and "_b4" in rcb_resolved.name) else 1
+    r_batch_size = 8 if (r_is_engine and "_b8" in rcb_resolved.name) else (4 if (r_is_engine and "_b4" in rcb_resolved.name) else 1)
 
     # Downscale 4K+ (>1920px wide) to 1080p directly on GPU during detection scans:
     # NudeNet 640m (640px) & R_CB8x (1280px) are strictly <= 1280px, so 1920px keeps 100%

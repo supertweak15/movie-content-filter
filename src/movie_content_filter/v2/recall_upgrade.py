@@ -221,7 +221,10 @@ def run_tiled_pass(
     def _maybe_enhance(fi: int) -> np.ndarray:
         return frames[fi] if _frame_luma(fi) >= 68.0 else enhance_dark_bgr(frames[fi])
 
-    enh_pool = ThreadPoolExecutor(max_workers=8)
+    import os as _os
+
+    enh_workers = max(8, min(16, (_os.cpu_count() or 8)))
+    enh_pool = ThreadPoolExecutor(max_workers=enh_workers)
     enh_futs = [enh_pool.submit(_maybe_enhance, i) for i in eval_idxs]
 
     crops: list[np.ndarray] = []
@@ -488,7 +491,7 @@ def run_tiled_pass(
             if fi not in enh_by_fi and fi not in static_skipped_fis and _frame_luma(fi) < 85.0
         ]
         if extra_dark_idxs:
-            with ThreadPoolExecutor(max_workers=8) as pool:
+            with ThreadPoolExecutor(max_workers=enh_workers) as pool:
                 extra_enh = list(pool.map(lambda i: enhance_dark_bgr(frames[i]), extra_dark_idxs))
             for fi, efr in zip(extra_dark_idxs, extra_enh):
                 for x1, y1, crop in make_640m_tiles(efr):
