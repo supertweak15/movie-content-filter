@@ -642,6 +642,71 @@ def test_vlm_prune_deletes_overlapping_vetoed_tails_and_weak_singleton_uncertain
     assert remaining_frames == [2568, 2640, 7200]
 
 
+def test_group_rcb_hits_spatial_splits_distant_window_fp_from_genitalia_tp() -> None:
+    """Spatially distant R_CB8x hits within <=2.0s (e.g. left shower window FP at x=231, conf=0.919
+    vs right male genitalia TP at x=1093, conf=0.917) must stay separate candidates so 4B/8B VLM
+    cannot reject the TP by sampling only the higher-conf window FP."""
+    from movie_content_filter.v2.vlm_verifier import _group_rcb_hits_spatial
+
+    raw_hits = [
+        {"timestamp_sec": 1362.36, "conf": 0.919, "box": [231.8, 388.3, 404.9, 662.5]},
+        {"timestamp_sec": 1362.86, "conf": 0.917, "box": [1092.9, 416.4, 1260.6, 737.9]},
+        {"timestamp_sec": 1363.36, "conf": 0.773, "box": [124.2, 545.8, 271.8, 884.1]},
+        {"timestamp_sec": 1363.86, "conf": 0.890, "box": [1100.0, 420.0, 1255.0, 730.0]},
+    ]
+    cands = _group_rcb_hits_spatial(raw_hits, vid_w=1920, vid_h=1080, max_gap_sec=2.0)
+    assert len(cands) == 2
+    left_cand = [c for c in cands if c["hits"][0]["box"][0] < 500.0][0]
+    right_cand = [c for c in cands if c["hits"][0]["box"][0] > 900.0][0]
+    assert len(left_cand["hits"]) == 2
+    assert len(right_cand["hits"]) == 2
+    assert right_cand["start_sec"] == 1362.86
+    assert right_cand["end_sec"] == 1363.86
+
+
+def test_verify_track_nipple_exposed_crop_recheck_blocks_male_chest_keeps_female_breast() -> None:
+    """When verifying a NIPPLE_EXPOSED box and full-frame VLM returns exposed_genitalia (without
+    exposed_female_breast), verify_track must re-check a tight crop around the box:
+      - Shirtless male chest in a shower -> VLM_SHIRTLESS_MALE_VETO (vetoed=True)
+      - Full-frontal naked woman -> VLM_CONFIRMED_OR_FAILOPEN (vetoed=False, 0 TP loss)"""
+    import numpy as np
+    from movie_content_filter.v2.vlm_verifier import LlamaServerVlmVerifier, VlmFrameVerdict
+
+    full_frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    chest_box = [1108.0, 114.0, 1336.0, 364.0]
+
+    # Case 1: Bearded naked man in shower -> full frame sees penis below, tight crop sees shirtless male chest
+    vlm_male = LlamaServerVlmVerifier()
+    seen_shapes_male: list[tuple[int, int]] = []
+
+    def _fake_male(frame_bgr, box, *, det_class="NIPPLE_EXPOSED", conf=0.5):
+        seen_shapes_male.append(frame_bgr.shape[:2])
+        if frame_bgr.shape[:2] == (1080, 1920):
+            return VlmFrameVerdict(False, True, False, False, 0.96, reason="exposed male genitalia")
+        return VlmFrameVerdict(False, False, True, False, 0.97, reason="shirtless bearded male chest")
+
+    vlm_male.verify_frame = _fake_male  # type: ignore[method-assign]
+    dec_male = vlm_male.verify_track([(full_frame, chest_box, 0.89)], det_class="NIPPLE_EXPOSED", min_veto_confidence=0.92)
+    assert dec_male.vetoed is True
+    assert dec_male.reason == "VLM_SHIRTLESS_MALE_VETO"
+    assert len(seen_shapes_male) == 2
+    assert seen_shapes_male[1][0] < 1080 and seen_shapes_male[1][1] < 1920
+
+    # Case 2: Fully naked woman -> full frame returns exposed_genitalia, tight crop confirms exposed_female_breast
+    vlm_female = LlamaServerVlmVerifier()
+
+    def _fake_female(frame_bgr, box, *, det_class="NIPPLE_EXPOSED", conf=0.5):
+        if frame_bgr.shape[:2] == (1080, 1920):
+            return VlmFrameVerdict(False, True, False, False, 0.96, reason="exposed genitalia")
+        return VlmFrameVerdict(True, False, False, False, 0.95, reason="bare female breast")
+
+    vlm_female.verify_frame = _fake_female  # type: ignore[method-assign]
+    dec_female = vlm_female.verify_track([(full_frame, chest_box, 0.89)], det_class="NIPPLE_EXPOSED", min_veto_confidence=0.92)
+    assert dec_female.vetoed is False
+    assert dec_female.reason == "VLM_CONFIRMED_OR_FAILOPEN"
+
+
+
 
 
 

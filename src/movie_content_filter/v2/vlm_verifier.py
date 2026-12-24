@@ -542,10 +542,45 @@ class LlamaServerVlmVerifier:
             return VlmTrackDecision(vetoed=False, reason="NO_SAMPLES", frame_verdicts=())
         verdicts: list[VlmFrameVerdict] = []
         total_ms = 0.0
+        def _verify_one(
+            fr_bgr: np.ndarray, bx: Sequence[float], cf: float
+        ) -> tuple[VlmFrameVerdict, float]:
+            v = self.verify_frame(fr_bgr, bx, det_class=det_class, conf=cf)
+            ms = float(v.elapsed_ms)
+            # When verifying a NIPPLE_EXPOSED box (e.g. a naked man's bare chest in a shower)
+            # and the VLM returns exposed_genitalia (NOT exposed_female_breast) because genitalia
+            # is visible elsewhere in the full-scene panel, re-verify on a tight local crop around
+            # the box so lower-frame genitalia cannot shield a shirtless-male chest FP while still
+            # confirming any true female breast TP.
+            if (
+                str(det_class or "").upper() == "NIPPLE_EXPOSED"
+                and v.exposed_genitalia
+                and not v.exposed_female_breast
+                and not v.error
+                and fr_bgr is not None
+                and len(bx) == 4
+            ):
+                fh, fw = fr_bgr.shape[:2]
+                bx1, by1, bx2, by2 = [float(x) for x in bx]
+                bw = max(16.0, bx2 - bx1)
+                bh = max(16.0, by2 - by1)
+                cx1 = max(0, int(round(bx1 - 0.85 * bw)))
+                cy1 = max(0, int(round(by1 - 0.85 * bh)))
+                cx2 = min(fw, int(round(bx2 + 0.85 * bw)))
+                cy2 = min(fh, int(round(by2 + 0.85 * bh)))
+                if (cx2 - cx1) >= 48 and (cy2 - cy1) >= 48 and ((cx2 - cx1) < fw or (cy2 - cy1) < fh):
+                    crop = fr_bgr[cy1:cy2, cx1:cx2]
+                    crop_box = [bx1 - cx1, by1 - cy1, bx2 - cx1, by2 - cy1]
+                    v_crop = self.verify_frame(crop, crop_box, det_class=det_class, conf=cf)
+                    ms += float(v_crop.elapsed_ms)
+                    if not v_crop.error:
+                        v = v_crop
+            return v, ms
+
         for frame_bgr, box, conf in samples:
-            v = self.verify_frame(frame_bgr, box, det_class=det_class, conf=conf)
+            v, ms = _verify_one(frame_bgr, box, conf)
             verdicts.append(v)
-            total_ms += v.elapsed_ms
+            total_ms += ms
             # Any single frame explicitly confirming nudity (or erroring) -> immediately keep (zero-TP-loss guard).
             # Note: "uncertain" does NOT short-circuit so we still inspect the 2nd frame (both to detect a
             # strictly_exposed anchor on frame 2 and to enable the 3rd-frame midpoint tie-breaker on 1x non-nude + 1x uncertain).
@@ -566,9 +601,9 @@ class LlamaServerVlmVerifier:
             and sum(1 for v in verdicts if v.supports_veto(0.90)) == 1
         ):
             tb_frame, tb_box, tb_conf = tiebreaker_sample
-            v3 = self.verify_frame(tb_frame, tb_box, det_class=det_class, conf=tb_conf)
+            v3, ms3 = _verify_one(tb_frame, tb_box, tb_conf)
             verdicts.append(v3)
-            total_ms += v3.elapsed_ms
+            total_ms += ms3
             if v3.strictly_exposed or v3.error:
                 return VlmTrackDecision(
                     vetoed=False,
@@ -1060,10 +1095,15 @@ def post_stage3_genitalia_yolo_scan(
         return {"model": resolved.name, "scanned": 0, "raw_hits": 0, "candidates": [], "elapsed_sec": 0.0}
     duration_sec = float(movie_row[0])
     vid_w, vid_h = int(movie_row[1]), int(movie_row[2])
+    # Only skip R_CB8x on timestamps that ALREADY have a MALE_GENITALIA_EXPOSED detection;
+    # never let a NIPPLE_EXPOSED (e.g. male chest FP) or FEMALE_GENITALIA_EXPOSED (e.g. shower door FP)
+    # mask blind R_CB8x from detecting exposed male genitalia in the same scene!
     existing_ts = [
         float(r[0])
         for r in con.execute(
-            "SELECT timestamp_sec FROM frame_masks WHERE run_id=? ORDER BY timestamp_sec ASC", (run_id,)
+            "SELECT timestamp_sec FROM nudity_detections "
+            "WHERE run_id=? AND class_name='MALE_GENITALIA_EXPOSED' ORDER BY timestamp_sec ASC",
+            (run_id,),
         ).fetchall()
     ]
     con.close()
@@ -1144,20 +1184,8 @@ def post_stage3_genitalia_yolo_scan(
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
-    # Group consecutive hits within 2.0s into candidate events
-    candidates: list[dict[str, Any]] = []
-    for h in raw_hits:
-        if not candidates or (h["timestamp_sec"] - candidates[-1]["end_sec"]) > 2.0:
-            candidates.append(
-                {
-                    "start_sec": h["timestamp_sec"],
-                    "end_sec": h["timestamp_sec"],
-                    "hits": [h],
-                }
-            )
-        else:
-            candidates[-1]["end_sec"] = h["timestamp_sec"]
-            candidates[-1]["hits"].append(h)
+    # Group consecutive hits within 2.0s AND spatial proximity into candidate events
+    candidates = _group_rcb_hits_spatial(raw_hits, vid_w, vid_h, max_gap_sec=2.0)
 
     return {
         "model": resolved.name,
@@ -1166,6 +1194,53 @@ def post_stage3_genitalia_yolo_scan(
         "candidates": candidates,
         "elapsed_sec": round(time.perf_counter() - t0, 2),
     }
+
+
+def _group_rcb_hits_spatial(
+    raw_hits: Sequence[dict[str, Any]],
+    vid_w: int,
+    vid_h: int,
+    max_gap_sec: float = 2.0,
+) -> list[dict[str, Any]]:
+    """Group R_CB8x hits by BOTH temporal proximity (<= max_gap_sec) and spatial proximity.
+
+    Prevents a background FP on one side of the frame (e.g. a shower window at x=231, conf=0.919)
+    from merging with a real genitalia hit on the opposite side (x=1093, conf=0.917) and hijacking
+    the peak-frame sample in 4B/8B VLM pre-screening.
+    """
+    max_dx = max(120.0, 0.25 * float(max(1, vid_w)))
+    max_dy = max(100.0, 0.28 * float(max(1, vid_h)))
+
+    def _spatially_close(box_a: Sequence[float], box_b: Sequence[float]) -> bool:
+        ax1, ay1, ax2, ay2 = [float(v) for v in box_a]
+        bx1, by1, bx2, by2 = [float(v) for v in box_b]
+        pad_x = 0.20 * max(ax2 - ax1, bx2 - bx1, 32.0)
+        pad_y = 0.20 * max(ay2 - ay1, by2 - by1, 32.0)
+        if min(ax2 + pad_x, bx2 + pad_x) > max(ax1 - pad_x, bx1 - pad_x) and min(
+            ay2 + pad_y, by2 + pad_y
+        ) > max(ay1 - pad_y, by1 - pad_y):
+            return True
+        acx, acy = 0.5 * (ax1 + ax2), 0.5 * (ay1 + ay2)
+        bcx, bcy = 0.5 * (bx1 + bx2), 0.5 * (by1 + by2)
+        return abs(acx - bcx) <= max_dx and abs(acy - bcy) <= max_dy
+
+    candidates: list[dict[str, Any]] = []
+    for h in sorted(raw_hits, key=lambda x: (float(x["timestamp_sec"]), -float(x.get("conf", 0.0)))):
+        ts = float(h["timestamp_sec"])
+        box = h["box"]
+        matched: dict[str, Any] | None = None
+        for cand in reversed(candidates):
+            if (ts - float(cand["end_sec"])) > max_gap_sec:
+                continue
+            if _spatially_close(cand["hits"][-1]["box"], box):
+                matched = cand
+                break
+        if matched is None:
+            candidates.append({"start_sec": ts, "end_sec": ts, "hits": [h]})
+        else:
+            matched["end_sec"] = max(float(matched["end_sec"]), ts)
+            matched["hits"].append(h)
+    return candidates
 
 
 def post_stage3_verify_genitalia_candidates(
@@ -1771,10 +1846,15 @@ def post_stage3_combined_buttocks_and_rcb8x_scan(
     if src_fps <= 1.0 or src_fps > 120.0:
         src_fps = 23.976
     step_frames = max(1, int(round(src_fps * float(stride_sec))))
+    # Only skip R_CB8x on timestamps that ALREADY have a MALE_GENITALIA_EXPOSED detection;
+    # never let a NIPPLE_EXPOSED (e.g. male chest FP) or FEMALE_GENITALIA_EXPOSED (e.g. shower door FP)
+    # mask blind R_CB8x from detecting exposed male genitalia in the same scene!
     existing_ts = [
         float(r[0])
         for r in con.execute(
-            "SELECT timestamp_sec FROM frame_masks WHERE run_id=? ORDER BY timestamp_sec ASC", (run_id,)
+            "SELECT timestamp_sec FROM nudity_detections "
+            "WHERE run_id=? AND class_name='MALE_GENITALIA_EXPOSED' ORDER BY timestamp_sec ASC",
+            (run_id,),
         ).fetchall()
     ]
     con.close()
@@ -1889,14 +1969,29 @@ def post_stage3_combined_buttocks_and_rcb8x_scan(
         )
         for ts_val, res in zip(r_batch_ts, results):
             if res.boxes is not None and len(res.boxes) > 0:
-                best = max(res.boxes, key=lambda b: float(b.conf.item()))
-                hit_conf = round(float(best.conf.item()), 3)
-                rx1, ry1, rx2, ry2 = [float(x) for x in best.xyxy[0].tolist()]
-                hit_box = [round(rx1 * box_sx, 1), round(ry1 * box_sy, 1), round(rx2 * box_sx, 1), round(ry2 * box_sy, 1)]
+                # Keep up to top-2 spatially separated boxes per frame so a background FP (e.g. shower window)
+                # cannot shadow a real genitalia detection on the same frame!
+                ranked = sorted(res.boxes, key=lambda b: float(b.conf.item()), reverse=True)
+                kept_boxes: list[tuple[float, list[float]]] = []
+                for b in ranked:
+                    hit_conf = round(float(b.conf.item()), 3)
+                    rx1, ry1, rx2, ry2 = [float(x) for x in b.xyxy[0].tolist()]
+                    hit_box = [round(rx1 * box_sx, 1), round(ry1 * box_sy, 1), round(rx2 * box_sx, 1), round(ry2 * box_sy, 1)]
+                    cx, cy = 0.5 * (hit_box[0] + hit_box[2]), 0.5 * (hit_box[1] + hit_box[3])
+                    if any(
+                        abs(cx - 0.5 * (kb[0] + kb[2])) <= 0.18 * float(vid_w)
+                        and abs(cy - 0.5 * (kb[1] + kb[3])) <= 0.20 * float(vid_h)
+                        for _, kb in kept_boxes
+                    ):
+                        continue
+                    kept_boxes.append((hit_conf, hit_box))
+                    if len(kept_boxes) >= 2:
+                        break
                 r_ts = round(ts_val, 2)
-                r_raw_hits.append({"timestamp_sec": r_ts, "conf": hit_conf, "box": hit_box})
-                for dup_ts in r_static_follow.get(r_ts, ()):
-                    r_raw_hits.append({"timestamp_sec": dup_ts, "conf": hit_conf, "box": hit_box})
+                for hit_conf, hit_box in kept_boxes:
+                    r_raw_hits.append({"timestamp_sec": r_ts, "conf": hit_conf, "box": hit_box})
+                    for dup_ts in r_static_follow.get(r_ts, ()):
+                        r_raw_hits.append({"timestamp_sec": dup_ts, "conf": hit_conf, "box": hit_box})
         r_batch_frames.clear()
         r_batch_ts.clear()
 
@@ -2090,13 +2185,7 @@ def post_stage3_combined_buttocks_and_rcb8x_scan(
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
-    candidates: list[dict[str, Any]] = []
-    for h in r_raw_hits:
-        if not candidates or (h["timestamp_sec"] - candidates[-1]["end_sec"]) > 2.0:
-            candidates.append({"start_sec": h["timestamp_sec"], "end_sec": h["timestamp_sec"], "hits": [h]})
-        else:
-            candidates[-1]["end_sec"] = h["timestamp_sec"]
-            candidates[-1]["hits"].append(h)
+    candidates = _group_rcb_hits_spatial(r_raw_hits, vid_w, vid_h, max_gap_sec=2.0)
 
     elapsed = round(time.perf_counter() - t0, 2)
     bscan_out = {
