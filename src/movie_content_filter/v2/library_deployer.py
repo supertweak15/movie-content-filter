@@ -409,6 +409,7 @@ def _render_smart_segment_copy(
             prev_kf = keyframes[prev_kf_idx] if prev_kf_idx >= 0 else s_prev
             margin = min(0.25, max(0.02, 0.45 * (s_cur - prev_kf)))
             cut_times.append(round(max(0.05, s_cur - margin), 4))
+        seg_csv = seg_dir / "segments.csv"
         split_cmd = [
             ffmpeg_bin,
             "-hide_banner",
@@ -428,7 +429,11 @@ def _render_smart_segment_copy(
             "-segment_times",
             ",".join(f"{t:.4f}" for t in cut_times),
             "-reset_timestamps",
-            "0",
+            "1",
+            "-segment_list",
+            str(seg_csv),
+            "-segment_list_type",
+            "csv",
             str(seg_dir / "part_%04d.mkv"),
         ]
         split_rc = subprocess.run(split_cmd, capture_output=True, text=True)
@@ -439,6 +444,19 @@ def _render_smart_segment_copy(
             raise RuntimeError(
                 f"Smart 1-pass split count mismatch: got {len(raw_parts)} parts for {len(segments)} planned segments"
             )
+
+        # Parse exact per-segment (start_sec, end_sec) written by ffmpeg -segment_list csv
+        seg_csv_bounds: list[tuple[float, float]] = []
+        if seg_csv.is_file():
+            for ln in seg_csv.read_text(encoding="utf-8").splitlines():
+                parts_c = [x.strip() for x in ln.split(",")]
+                if len(parts_c) >= 3:
+                    try:
+                        seg_csv_bounds.append((float(parts_c[1]), float(parts_c[2])))
+                    except ValueError:
+                        pass
+        if len(seg_csv_bounds) != len(segments):
+            seg_csv_bounds = [(s, e) for _, s, e in segments]
 
         # Measure exact MPEG-TS muxdelay start PTS offset from part_0000.ts via zero-decode PyAV demux
         import av
@@ -503,15 +521,14 @@ def _render_smart_segment_copy(
             p_pts = _read_part_pts(p_in)
             if not p_pts:
                 raise RuntimeError(f"Smart BLUR segment {idx} has 0 video packets in {p_in.name}")
+            part_p0 = p_pts[0]
+            part_start_rel, part_end_rel = seg_csv_bounds[idx]
             # Verify the split part actually covers the planned [seg_s, seg_e] mask span (no GOP skip!)
-            part_start_rel = p_pts[0] - ts_offset
-            part_end_rel = p_pts[-1] - ts_offset
             if part_start_rel > seg_s + 0.50 or part_end_rel < seg_e - 0.50:
                 raise RuntimeError(
                     f"Smart BLUR segment {idx} PTS mismatch: planned [{seg_s:.2f}s, {seg_e:.2f}s] "
                     f"but split part covers [{part_start_rel:.2f}s, {part_end_rel:.2f}s]"
                 )
-            first_pts = p_pts[0]
             seg_path = seg_dir / f"blur_{idx:04d}.mkv"
 
             use_nv12_pipe = (width % 2 == 0 and height % 2 == 0)
@@ -581,18 +598,8 @@ def _render_smart_segment_copy(
                 t_pts.join(timeout=2.0)
                 raise RuntimeError(f"Smart BLUR segment {idx} decoded 0 frames from {p_in.name}")
 
-            # Read exact first DTS of p_in (x264 B-frames have DTS ~2 frames earlier than PTS),
-            # but clamp >= prev_seg_end_pts + 1/fps so a -bf 0 NVENC BLUR segment's first PTS never
-            # lands earlier than the preceding COPY segment's last PTS under -fflags +genpts+igndts.
-            with av.open(str(p_in)) as ci_dts:
-                st_dts = ci_dts.streams.video[0]
-                tb_dts = float(st_dts.time_base)
-                dts_vals = [float(pkt.dts * tb_dts) for pkt in ci_dts.demux(st_dts) if pkt.dts is not None]
-            first_dts = min(dts_vals) if dts_vals else max(0.0, first_pts - 0.085)
-            blur_ts_offset = first_dts
-            if prev_seg_end_pts is not None:
-                blur_ts_offset = max(blur_ts_offset, prev_seg_end_pts + (1.0 / max(fps, 1.0)))
-
+            # Encode BLUR MKV starting cleanly at 0.000s (matches -reset_timestamps 1 COPY MKVs so
+            # ffmpeg -f concat produces exact 0.000s duration parity with zero timestamp inflation!).
             enc_cmd = [
                 ffmpeg_bin,
                 "-hide_banner",
@@ -609,8 +616,6 @@ def _render_smart_segment_copy(
                 f"{movie.fps_num}/{movie.fps_den}",
                 "-i",
                 "pipe:0",
-                "-output_ts_offset",
-                f"{blur_ts_offset:.6f}",
                 "-an",
                 "-sn",
             ] + enc_v_args + (["-bf", "0", "-forced-idr", "1"] if prefer_nvenc else ["-bf", "0"]) + [str(seg_path)]
@@ -677,9 +682,9 @@ def _render_smart_segment_copy(
                     if wr_broken[0]:
                         continue
                     if dec_pts is not None:
-                        cur_pts_ms = int(round((dec_pts - ts_offset) * 1000.0))
+                        cur_pts_ms = int(round((part_start_rel + (dec_pts - part_p0) + src_first_pts) * 1000.0))
                     else:
-                        cur_pts_ms = int(round((p_pts[min(seg_f_idx, len(p_pts) - 1)] - ts_offset) * 1000.0))
+                        cur_pts_ms = int(round((part_start_rel + (p_pts[min(seg_f_idx, len(p_pts) - 1)] - part_p0) + src_first_pts) * 1000.0))
                     rec, _ = pts_index.lookup(cur_pts_ms, max_delta_ms=half_frame_ms)
                     if rec is not None:
                         if cur_pix == "nv12":
@@ -737,9 +742,9 @@ def _render_smart_segment_copy(
                     f"Smart BLUR segment {idx} showinfo PTS count mismatch: decoded {seg_f_idx} frames vs {pts_count} showinfo PTS "
                     f"(prevents silent mask shift; falling back to full NVENC)"
                 )
-            # Remove replaced original BLUR .ts part immediately to save disk space
+            # Remove replaced original BLUR .mkv part immediately to save disk space
             p_in.unlink(missing_ok=True)
-            prev_seg_end_pts = blur_ts_offset + (max(0, seg_f_idx - 1) / max(fps, 1.0))
+            prev_seg_end_pts = part_end_rel
             seg_files.append(seg_path)
 
         # 3. Join all MPEG-TS segments via ffmpeg concat demuxer (eliminates DTS/PTS collisions
