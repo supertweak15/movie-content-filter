@@ -766,7 +766,7 @@ def _render_smart_segment_copy(
             "error",
             "-y",
             "-fflags",
-            "+genpts",
+            "+genpts+igndts" if out.suffix.lower() == ".mkv" else "+genpts",
             "-f",
             "concat",
             "-safe",
