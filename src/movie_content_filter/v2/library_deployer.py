@@ -410,6 +410,11 @@ def _render_smart_segment_copy(
             margin = min(0.25, max(0.02, 0.45 * (s_cur - prev_kf)))
             cut_times.append(round(max(0.05, s_cur - margin), 4))
         seg_csv = seg_dir / "segments.csv"
+        # Use .ts (Annex-B with in-band VPS/SPS/PPS) for HEVC/H.265 so hevc_nvenc and x265 splice
+        # seamlessly with zero SPS mismatch; use .mkv for H.264 to avoid Annex-B 37-byte SEI errors!
+        use_hevc_ts = src_codec in {"hevc", "h265"}
+        part_ext = ".ts" if use_hevc_ts else ".mkv"
+        split_bsf_args = ["-bsf:v", "hevc_mp4toannexb"] if use_hevc_ts else []
         split_cmd = [
             ffmpeg_bin,
             "-hide_banner",
@@ -422,6 +427,7 @@ def _render_smart_segment_copy(
             "0:v:0",
             "-c:v",
             "copy",
+            *split_bsf_args,
             "-an",
             "-sn",
             "-f",
@@ -434,12 +440,12 @@ def _render_smart_segment_copy(
             str(seg_csv),
             "-segment_list_type",
             "csv",
-            str(seg_dir / "part_%04d.mkv"),
+            str(seg_dir / f"part_%04d{part_ext}"),
         ]
         split_rc = subprocess.run(split_cmd, capture_output=True, text=True)
         if split_rc.returncode != 0:
             raise RuntimeError(f"Smart 1-pass segment split failed: {split_rc.stderr[-400:]}")
-        raw_parts = sorted(seg_dir.glob("part_*.mkv"))
+        raw_parts = sorted(seg_dir.glob(f"part_*{part_ext}"))
         if len(raw_parts) != len(segments):
             raise RuntimeError(
                 f"Smart 1-pass split count mismatch: got {len(raw_parts)} parts for {len(segments)} planned segments"
@@ -529,7 +535,7 @@ def _render_smart_segment_copy(
                     f"Smart BLUR segment {idx} PTS mismatch: planned [{seg_s:.2f}s, {seg_e:.2f}s] "
                     f"but split part covers [{part_start_rel:.2f}s, {part_end_rel:.2f}s]"
                 )
-            seg_path = seg_dir / f"blur_{idx:04d}.mkv"
+            seg_path = seg_dir / f"blur_{idx:04d}{part_ext}"
 
             use_nv12_pipe = (width % 2 == 0 and height % 2 == 0)
             nv12_bytes = (width * height * 3) // 2
