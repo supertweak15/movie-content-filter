@@ -2233,21 +2233,34 @@ def _cut_aware_hold_bounds(
     fps: float,
     duration_sec: float,
 ) -> tuple[int, int]:
-    """Compute [fi_start, fi_end] around ts without bleeding hold_half_sec across a hard scene cut."""
+    """Compute [fi_start, fi_end] around ts without bleeding hold_half_sec across a hard scene cut.
+
+    When a hard cut falls inside [ts - hold_half_sec, ts + hold_half_sec], binary-searches the exact
+    same-shot boundary (4 steps, ~2 frame precision) so nudity appearing right after a cut is covered
+    from its very first frame without bleeding onto the preceding shot.
+    """
     pre_sec = float(hold_half_sec)
     post_sec = float(hold_half_sec)
     ref = reader.grab(ts) if reader is not None else None
     if ref is not None and hold_half_sec > 0.05:
-        for frac in (0.45, 1.0):
-            dt = hold_half_sec * frac
-            if ts - dt >= 0.0 and not _frames_same_shot(ref, reader.grab(ts - dt)):
-                pre_sec = max(0.0, hold_half_sec * (0.0 if frac < 0.6 else 0.45))
-                break
-        for frac in (0.45, 1.0):
-            dt = hold_half_sec * frac
-            if ts + dt <= duration_sec and not _frames_same_shot(ref, reader.grab(ts + dt)):
-                post_sec = max(0.0, hold_half_sec * (0.0 if frac < 0.6 else 0.45))
-                break
+        if ts - hold_half_sec >= 0.0 and not _frames_same_shot(ref, reader.grab(ts - hold_half_sec)):
+            lo, hi = 0.0, float(hold_half_sec)
+            for _ in range(4):
+                mid = 0.5 * (lo + hi)
+                if _frames_same_shot(ref, reader.grab(max(0.0, ts - mid))):
+                    lo = mid
+                else:
+                    hi = mid
+            pre_sec = lo
+        if ts + hold_half_sec <= duration_sec and not _frames_same_shot(ref, reader.grab(ts + hold_half_sec)):
+            lo, hi = 0.0, float(hold_half_sec)
+            for _ in range(4):
+                mid = 0.5 * (lo + hi)
+                if _frames_same_shot(ref, reader.grab(min(duration_sec, ts + mid))):
+                    lo = mid
+                else:
+                    hi = mid
+            post_sec = lo
     fi_start = int(round(max(0.0, ts - pre_sec) * fps))
     fi_end = int(round(min(duration_sec, ts + post_sec) * fps))
     return fi_start, fi_end
@@ -2828,11 +2841,43 @@ def post_stage3_targeted_vlm_recovery(
             active_ts_set.add(round(t, 2))
             t += active_scene_stride_sec
 
-    # Track already-masked timestamps so the secondary dark-zoom crop only runs on unmasked frames (top speed!)
-    masked_ts_list = [
+    # Track active surviving genitalia intervals (+-5.5s) so Zoom8B uses ground_genitalia_frame
+    # at full 0.5s stride on unmasked lead-in/lead-out frames of an active genitalia shot
+    # (catches side-profile/shadowed lead-in frames where general ground_frame returns []).
+    gen_active_intervals: list[tuple[float, float]] = []
+    gen_det_ts = [
         float(r[0])
-        for r in con.execute("SELECT timestamp_sec FROM frame_masks WHERE run_id=? ORDER BY timestamp_sec ASC", (run_id,)).fetchall()
+        for r in con.execute(
+            "SELECT timestamp_sec FROM nudity_detections WHERE run_id=? "
+            "AND class_name IN ('MALE_GENITALIA_EXPOSED','FEMALE_GENITALIA_EXPOSED','ANUS_EXPOSED') "
+            "ORDER BY timestamp_sec ASC",
+            (run_id,),
+        ).fetchall()
     ]
+    g_grp: list[float] = []
+    for gts in gen_det_ts:
+        if not g_grp or gts - g_grp[-1] <= 3.0:
+            g_grp.append(gts)
+        else:
+            gen_active_intervals.append((max(0.0, g_grp[0] - 5.5), min(duration_sec - 0.1, g_grp[-1] + 5.5)))
+            g_grp = [gts]
+    if g_grp:
+        gen_active_intervals.append((max(0.0, g_grp[0] - 5.5), min(duration_sec - 0.1, g_grp[-1] + 5.5)))
+
+    def _near_active_genitalia(t_val: float) -> bool:
+        return any(g0 <= t_val <= g1 for g0, g1 in gen_active_intervals)
+
+    # Include 0.5s lead-in/lead-out stride on active genitalia intervals so there is zero gap
+    # between a cut-in frame (e.g. 6.6s) and the start of the Stage 3 genitalia track (8.0s).
+    for g0, g1 in gen_active_intervals:
+        t = float(int(g0 * 2.0)) / 2.0
+        while t <= g1:
+            active_ts_set.add(round(t, 2))
+            t += 0.5
+
+    # Track already-masked non-buttocks timestamps so buttocks-only masks NEVER blind Zoom8B
+    # from catching exposed genitalia/breasts on the same frame!
+    masked_ts_list = det_ts
     import bisect
 
     def _has_mask_near(t_val: float, tol: float = 0.35) -> bool:
@@ -2850,13 +2895,30 @@ def post_stage3_targeted_vlm_recovery(
     # dark center-torso zoom (luma < 55, unmasked frames only) catches barred breasts (00:03:47).
     n_workers = max(1, min(getattr(vlm, "parallel", 1), 6))
 
-    def _run_zoom_item(ts_val: float, raw_img: np.ndarray, do_enhance: bool, ox: int, oy: int) -> tuple[float, list[dict[str, Any]], str]:
+    def _run_zoom_item(
+        ts_val: float,
+        raw_img: np.ndarray,
+        do_enhance: bool,
+        ox: int,
+        oy: int,
+        try_gen_fallback: bool = False,
+    ) -> tuple[float, list[dict[str, Any]], str]:
         crop_img = enhance_dark_bgr(raw_img) if do_enhance else raw_img
         res = vlm.ground_frame(crop_img, max_dim=768)
         desc_str = str(res.get("description", ""))
         if _is_infant_or_child_reason(desc_str):
             return ts_val, [], desc_str
         boxes = res.get("boxes") or []
+        from_gen_fallback = False
+        if (not boxes) and try_gen_fallback and ox == 0 and oy == 0:
+            g_res = vlm.ground_genitalia_frame(crop_img, max_dim=768)
+            g_desc = str(g_res.get("description", ""))
+            if not _is_infant_or_child_reason(g_desc):
+                g_boxes = g_res.get("boxes") or []
+                if g_boxes:
+                    boxes = g_boxes
+                    desc_str = g_desc
+                    from_gen_fallback = True
         mapped: list[dict[str, Any]] = []
         full_area = float(max(1, vid_w * vid_h))
         desc_non_nude = bool(_NON_NUDE_DESC_RE.search(desc_str))
@@ -2874,10 +2936,21 @@ def post_stage3_targeted_vlm_recovery(
                 continue
             # Cross-check ALL Zoom8B grounded boxes with verify_frame() (blocks small genitalia,
             # buttocks-in-clothing, tank-top, lingerie, dress, shoulder, and cleavage hallucinations!)
+            # For active-genitalia lead-in/out fallback boxes (within +-5.5s of an already-confirmed
+            # genitalia track), reject on explicit clothed/non-nude/shirtless-male veto (>=0.85) or child,
+            # while allowing shadowed/small genitalia boxes where verify_frame is merely uncertain.
             norm_cls = str(b.get("norm_class") or "NIPPLE_EXPOSED")
             ver = vlm.verify_frame(crop_img, [float(bx[0]), float(bx[1]), float(bx[2]), float(bx[3])], det_class=norm_cls)
-            if (not ver.strictly_exposed) or ver.confidence < 0.78 or _is_infant_or_child_reason(ver.reason):
+            if _is_infant_or_child_reason(ver.reason):
                 continue
+            if from_gen_fallback:
+                # Never let "shirtless_male" veto MALE_GENITALIA_EXPOSED — a naked man IS a shirtless male!
+                # Reject only on high-confidence clothed/non-nude veto (>=0.85).
+                if ver.is_clothed_or_non_nude and (not ver.is_exposed) and float(ver.confidence) >= 0.85:
+                    continue
+            else:
+                if (not ver.strictly_exposed) or ver.confidence < 0.78:
+                    continue
             mapped.append(
                 {
                     "label": b["label"],
@@ -2900,15 +2973,17 @@ def post_stage3_targeted_vlm_recovery(
     with ThreadPoolExecutor(max_workers=n_workers) as pool:
         futs = []
         for idx_t, ts in enumerate(sorted(active_ts_set)):
-            # Skip already-masked frames and VLM-vetoed spans so Zoom8B focuses strictly on unmasked occlusions!
-            if _has_mask_near(ts, tol=0.35) or _in_vetoed_span(ts, pad=1.5):
+            near_gen = _near_active_genitalia(ts)
+            # Skip already-masked frames and VLM-vetoed spans (except active genitalia lead-in/out,
+            # so a vetoed shirtless-male chest track at 8.8s never blinds genitalia recovery at 7.5s!).
+            if _has_mask_near(ts, tol=0.35) or ((not near_gen) and _in_vetoed_span(ts, pad=1.5)):
                 continue
             fr = reader.grab(ts)
             if fr is None:
                 continue
             raw_luma = float(np.mean(fr[::8, ::8]))
-            # Keep full 1.0s stride on dark scenes (luma < 60), subsample bright scenes to 2.0s stride (2x faster Zoom8B!)
-            if raw_luma >= 60.0 and (idx_t % 2 == 1):
+            # Keep full 1.0s stride on dark scenes (luma < 60) or near active genitalia, subsample bright scenes to 2.0s stride
+            if raw_luma >= 60.0 and (not near_gen) and (idx_t % 2 == 1):
                 continue
             fh, fw = fr.shape[:2]
             thumb = cv2.resize(cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY), (64, 36), interpolation=cv2.INTER_AREA).astype(np.float32)
@@ -2922,7 +2997,7 @@ def post_stage3_targeted_vlm_recovery(
             last_eval_ts = ts
             do_enh = raw_luma < 85.0
             active_scanned += 1
-            futs.append(pool.submit(_run_zoom_item, ts, fr, do_enh, 0, 0))
+            futs.append(pool.submit(_run_zoom_item, ts, fr, do_enh, 0, 0, near_gen))
             if raw_luma < 55.0:
                 # Dark occluded unmasked scenes (e.g. iron bars at 00:03:47) also get zoomed center-torso crop
                 cy1, cy2 = int(fh * 0.42), int(fh * 0.94)
@@ -3162,9 +3237,13 @@ def post_stage3_buttocks_triggered_vlm_ground(
     if n_workers > 1 and len(buttocks_ts) > 1:
         vlm._ensure_started()
 
+    from .clip_verifier import enhance_dark_bgr
+
     def _eval_bgnd(item: tuple[float, np.ndarray]) -> tuple[float, dict[str, Any]]:
         ts_v, fr_v = item
-        return ts_v, vlm.ground_frame(fr_v)
+        lm = float(np.mean(fr_v[::8, ::8]))
+        fr_in = enhance_dark_bgr(fr_v) if (3.0 <= lm < 75.0) else fr_v
+        return ts_v, vlm.ground_frame(fr_in)
 
     for b_start in range(0, len(buttocks_ts), 16):
         g_items: list[tuple[float, np.ndarray]] = []
@@ -3828,19 +3907,133 @@ def post_stage3_vlm_prune(
                     }
                 )
         # Remove ALL orphan SAM/NVOF propagation tails belonging exclusively to the UNION of all
-        # vetoed track_ids (fixes overlapping adjacent vetoed tails like Dying Young 01:19:10 T55+T56
-        # where neither track alone was a superset of track_ids_csv='55,56'!).
+        # vetoed track_ids, AND scrub vetoed-track pixels out of mixed frames that contain BOTH
+        # a vetoed track (e.g. shirtless male chest) and a surviving track (e.g. buttocks/genitalia).
         if all_vetoed_tids:
-            tail_rows = con.execute(
-                "SELECT frame_index, track_ids_csv FROM frame_masks WHERE run_id=?",
+            import zlib
+            from .cache import encode_mask_zlib_bits
+
+            vid_w_p, vid_h_p = 1920.0, 1080.0
+            try:
+                dim_m = con.execute(
+                    "SELECT m.width, m.height FROM movies m JOIN analysis_runs r "
+                    "ON m.source_fingerprint = r.source_fingerprint WHERE r.run_id=?",
+                    (run_id,),
+                ).fetchone()
+                if dim_m and dim_m[0] and dim_m[1]:
+                    vid_w_p, vid_h_p = float(dim_m[0]), float(dim_m[1])
+            except sqlite3.OperationalError:
+                pass
+
+            # Surviving detections by track_id (already deleted vetoed rows above)
+            surv_by_tid: dict[str, list[tuple[float, float, float, float, float]]] = {}
+            for s_tid, s_ts, sx0, sy0, sx1, sy1 in con.execute(
+                "SELECT track_id, timestamp_sec, x0, y0, x1, y1 FROM nudity_detections WHERE run_id=?",
                 (run_id,),
-            ).fetchall()
-            for fi_tail, tids_csv in tail_rows:
+            ).fetchall():
+                if s_tid is not None:
+                    surv_by_tid.setdefault(str(int(s_tid)), []).append(
+                        (float(s_ts), float(sx0), float(sy0), float(sx1), float(sy1))
+                    )
+
+            # Vetoed detections by track_id (captured from initial det_rows before DELETE)
+            veto_by_tid: dict[str, list[tuple[float, float, float, float, float]]] = {}
+            for r0 in det_rows:
+                tid0 = str(int(r0[9])) if r0[9] is not None else ""
+                if tid0 and tid0 in all_vetoed_tids:
+                    veto_by_tid.setdefault(tid0, []).append(
+                        (float(r0[2]), float(r0[5]), float(r0[6]), float(r0[7]), float(r0[8]))
+                    )
+
+            fm_cols = {c[1] for c in con.execute("PRAGMA table_info(frame_masks)").fetchall()}
+            has_mask_blobs = {"mask_width", "mask_height", "mask_zlib_bits"}.issubset(fm_cols)
+            if has_mask_blobs:
+                tail_rows = con.execute(
+                    "SELECT frame_index, timestamp_sec, track_ids_csv, mask_width, mask_height, mask_zlib_bits "
+                    "FROM frame_masks WHERE run_id=?",
+                    (run_id,),
+                ).fetchall()
+            else:
+                tail_rows = [
+                    (r[0], r[1], r[2], None, None, None)
+                    for r in con.execute(
+                        "SELECT frame_index, timestamp_sec, track_ids_csv FROM frame_masks WHERE run_id=?",
+                        (run_id,),
+                    ).fetchall()
+                ]
+            for fi_tail, ts_tail, tids_csv, mw_t, mh_t, mblob in tail_rows:
                 row_tids = {x.strip() for x in str(tids_csv or "").split(",") if x.strip()}
-                if row_tids and row_tids.issubset(all_vetoed_tids):
+                if not row_tids or not (row_tids & all_vetoed_tids):
+                    continue
+                if row_tids.issubset(all_vetoed_tids):
                     con.execute(
                         "DELETE FROM frame_masks WHERE run_id=? AND frame_index=?",
                         (run_id, int(fi_tail)),
+                    )
+                    continue
+                # Mixed frame: contains BOTH vetoed tracks and surviving tracks.
+                # Scrub vetoed-track pixels while keeping surviving tracks' SAM contours intact!
+                if not mblob or not mw_t or not mh_t:
+                    continue
+                try:
+                    mw_i, mh_i = int(mw_t), int(mh_t)
+                    cur_m = np.unpackbits(
+                        np.frombuffer(zlib.decompress(mblob), dtype=np.uint8)
+                    )[: mw_i * mh_i].reshape((mh_i, mw_i)).astype(np.bool_)
+                except Exception:
+                    continue
+                t_f = float(ts_tail or 0.0)
+                sx_m = float(mw_i) / max(1.0, vid_w_p)
+                sy_m = float(mh_i) / max(1.0, vid_h_p)
+                surv_tids = sorted(row_tids - all_vetoed_tids)
+                protect_m = np.zeros((mh_i, mw_i), dtype=np.bool_)
+                has_protect = False
+                for stid in surv_tids:
+                    for d_ts, dx0, dy0, dx1, dy1 in surv_by_tid.get(stid, ()):
+                        if abs(d_ts - t_f) <= 2.0:
+                            bw = max(16.0, dx1 - dx0)
+                            bh = max(16.0, dy1 - dy0)
+                            px0 = max(0, int(round((dx0 - 0.30 * bw) * sx_m)))
+                            py0 = max(0, int(round((dy0 - 0.30 * bh) * sy_m)))
+                            px1 = min(mw_i, max(px0 + 2, int(round((dx1 + 0.30 * bw) * sx_m))))
+                            py1 = min(mh_i, max(py0 + 2, int(round((dy1 + 0.30 * bh) * sy_m))))
+                            protect_m[py0:py1, px0:px1] = True
+                            has_protect = True
+                if has_protect:
+                    cleaned_m = cur_m & protect_m
+                else:
+                    erase_m = np.zeros((mh_i, mw_i), dtype=np.bool_)
+                    for vtid in row_tids & all_vetoed_tids:
+                        for d_ts, dx0, dy0, dx1, dy1 in veto_by_tid.get(vtid, ()):
+                            if abs(d_ts - t_f) <= 2.0:
+                                bw = max(16.0, dx1 - dx0)
+                                bh = max(16.0, dy1 - dy0)
+                                ex0 = max(0, int(round((dx0 - 0.25 * bw) * sx_m)))
+                                ey0 = max(0, int(round((dy0 - 0.25 * bh) * sy_m)))
+                                ex1 = min(mw_i, max(ex0 + 2, int(round((dx1 + 0.25 * bw) * sx_m))))
+                                ey1 = min(mh_i, max(ey0 + 2, int(round((dy1 + 0.25 * bh) * sy_m))))
+                                erase_m[ey0:ey1, ex0:ex1] = True
+                    cleaned_m = cur_m & (~erase_m)
+                if not np.any(cleaned_m):
+                    con.execute(
+                        "DELETE FROM frame_masks WHERE run_id=? AND frame_index=?",
+                        (run_id, int(fi_tail)),
+                    )
+                else:
+                    new_blob, _, _, new_bbox = encode_mask_zlib_bits(cleaned_m)
+                    con.execute(
+                        "UPDATE frame_masks SET mask_zlib_bits=?, union_x0=?, union_y0=?, union_x1=?, union_y1=?, track_ids_csv=? "
+                        "WHERE run_id=? AND frame_index=?",
+                        (
+                            new_blob,
+                            new_bbox[0],
+                            new_bbox[1],
+                            new_bbox[2],
+                            new_bbox[3],
+                            ",".join(surv_tids),
+                            run_id,
+                            int(fi_tail),
+                        ),
                     )
 
         # Final orphan-mask sweep: delete any remaining frame_masks row with ZERO backing
