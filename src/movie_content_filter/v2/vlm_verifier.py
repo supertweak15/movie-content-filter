@@ -585,20 +585,59 @@ class LlamaServerVlmVerifier:
                         v = v_crop
             return v, ms
 
-        for frame_bgr, box, conf in samples:
+        for idx_s, (frame_bgr, box, conf) in enumerate(samples):
             v, ms = _verify_one(frame_bgr, box, conf)
             verdicts.append(v)
             total_ms += ms
             # Any single frame explicitly confirming nudity (or erroring) -> immediately keep (zero-TP-loss guard).
-            # Note: "uncertain" does NOT short-circuit so we still inspect the 2nd frame (both to detect a
-            # strictly_exposed anchor on frame 2 and to enable the 3rd-frame midpoint tie-breaker on 1x non-nude + 1x uncertain).
-            if v.strictly_exposed or v.error:
+            # Exception: for a multi-sample NIPPLE_EXPOSED track whose 1st sample is cropped near the
+            # top edge of the frame (head cut off above frame, e.g. upward tilt on a naked man in a shower),
+            # still inspect the 2nd sample so a 0.98+ shirtless_male confirmation once the face enters
+            # the frame can override a headless pectoral misread!
+            headless_top_nipple = (
+                idx_s == 0
+                and len(samples) >= 2
+                and str(det_class or "").upper() == "NIPPLE_EXPOSED"
+                and v.exposed_female_breast
+                and (not v.exposed_genitalia)
+                and (not v.error)
+                and frame_bgr is not None
+                and len(box) == 4
+                and float(box[1]) < 0.15 * float(max(1, frame_bgr.shape[0]))
+            )
+            if (v.strictly_exposed or v.error) and not headless_top_nipple:
                 return VlmTrackDecision(
                     vetoed=False,
                     reason="VLM_CONFIRMED_OR_FAILOPEN",
                     frame_verdicts=tuple(verdicts),
                     elapsed_ms=total_ms,
                 )
+
+        # Headless top-edge pectoral override: if sample 0 was a top-edge headless chest read as
+        # female breast, but sample 1 (once head/beard is in frame) is >=0.98 shirtless_male,
+        # veto as VLM_SHIRTLESS_MALE_VETO!
+        if (
+            str(det_class or "").upper() == "NIPPLE_EXPOSED"
+            and len(verdicts) >= 2
+            and verdicts[0].exposed_female_breast
+            and (not verdicts[0].exposed_genitalia)
+            and verdicts[1].is_shirtless_male
+            and (not verdicts[1].is_exposed)
+            and float(verdicts[1].confidence) >= 0.98
+        ):
+            return VlmTrackDecision(
+                vetoed=True,
+                reason="VLM_SHIRTLESS_MALE_VETO",
+                frame_verdicts=tuple(verdicts),
+                elapsed_ms=total_ms,
+            )
+        if any(v.strictly_exposed or v.error for v in verdicts):
+            return VlmTrackDecision(
+                vetoed=False,
+                reason="VLM_CONFIRMED_OR_FAILOPEN",
+                frame_verdicts=tuple(verdicts),
+                elapsed_ms=total_ms,
+            )
 
         # 3rd-frame midpoint tie-breaker on (1x non-nude >=0.90) + (1x uncertain) splits with 0 strictly_exposed
         if (
@@ -2884,18 +2923,22 @@ def post_stage3_targeted_vlm_recovery(
             active_ts_set.add(round(t, 2))
             t += 0.5
 
-    # Track already-masked non-buttocks timestamps so buttocks-only masks NEVER blind Zoom8B
-    # from catching exposed genitalia/breasts on the same frame!
+    # Track already-masked timestamps:
+    # - General Zoom8B skips frames with any non-buttocks mask (`det_ts`).
+    # - Active-genitalia lead-in/out (`near_gen`) skips ONLY frames that already have a
+    #   genitalia detection (`gen_det_ts`), so a NIPPLE_EXPOSED mask on the upper torso can
+    #   NEVER blind Zoom8B from catching exposed genitalia at the same timestamp!
     masked_ts_list = det_ts
     import bisect
 
-    def _has_mask_near(t_val: float, tol: float = 0.35) -> bool:
-        if not masked_ts_list:
+    def _has_mask_near(t_val: float, tol: float = 0.35, gen_only: bool = False) -> bool:
+        src_list = gen_det_ts if gen_only else masked_ts_list
+        if not src_list:
             return False
-        idx = bisect.bisect_left(masked_ts_list, t_val)
-        if idx < len(masked_ts_list) and abs(masked_ts_list[idx] - t_val) <= tol:
+        idx = bisect.bisect_left(src_list, t_val)
+        if idx < len(src_list) and abs(src_list[idx] - t_val) <= tol:
             return True
-        if idx > 0 and abs(masked_ts_list[idx - 1] - t_val) <= tol:
+        if idx > 0 and abs(src_list[idx - 1] - t_val) <= tol:
             return True
         return False
 
@@ -3013,8 +3056,9 @@ def post_stage3_targeted_vlm_recovery(
         for idx_t, ts in enumerate(sorted_active_ts):
             near_gen = _near_active_genitalia(ts)
             # Skip already-masked frames and VLM-vetoed spans (except active genitalia lead-in/out,
-            # so a vetoed shirtless-male chest track at 8.8s never blinds genitalia recovery at 7.5s!).
-            if _has_mask_near(ts, tol=0.35) or ((not near_gen) and _in_vetoed_span(ts, pad=1.5)):
+            # so a vetoed shirtless-male chest track or surviving NIPPLE_EXPOSED upper-torso mask
+            # never blinds genitalia recovery at the same timestamp!).
+            if _has_mask_near(ts, tol=0.35, gen_only=near_gen) or ((not near_gen) and _in_vetoed_span(ts, pad=1.5)):
                 continue
             fr = reader.grab(ts)
             if fr is None:
