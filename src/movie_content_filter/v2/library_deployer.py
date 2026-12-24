@@ -463,8 +463,23 @@ def _render_smart_segment_copy(
             vals.sort()
             return vals
 
+        def _read_first_kf_pts(media_path: Path) -> float:
+            with av.open(str(media_path)) as ci:
+                st = ci.streams.video[0]
+                tb = float(st.time_base)
+                for pkt in ci.demux(st):
+                    if pkt.pts is None:
+                        continue
+                    if getattr(pkt, "is_keyframe", False):
+                        return float(pkt.pts * tb)
+            return 0.0
+
         p0_pts = _read_part_pts(raw_parts[0])
-        ts_offset = p0_pts[0] if p0_pts else 0.0
+        src_first_pts = _read_first_kf_pts(src)
+        # Subtract ONLY the MPEG-TS muxdelay (p0_pts[0] - src_first_pts), NOT src_first_pts itself!
+        # Source MP4s with B-frames (e.g. x264 YIFY/YTS) have src_first_pts ~= 0.083s (2 frames),
+        # which is preserved in frame_masks.pts_ms; stripping it shifted every blur 2 frames late!
+        ts_offset = (p0_pts[0] - src_first_pts) if p0_pts else 0.0
 
         # 2. Keep COPY parts untouched; NVDEC-decode, GPU-blur, & NVENC-encode ONLY BLUR parts with exact PTS offset!
         blur_indices = [i for i, (k, _, _) in enumerate(segments) if k == "BLUR"]
