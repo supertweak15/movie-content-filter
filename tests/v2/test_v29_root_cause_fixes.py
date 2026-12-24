@@ -732,6 +732,42 @@ def test_parse_vlm_json_response_blocks_loincloth_and_waistband_buttocks_fps() -
     assert v3.strictly_exposed is True
 
 
+def test_verify_track_full_person_gender_check_vetoes_long_haired_male_keeps_female() -> None:
+    """When 336px verify_frame misreads a shirtless male pectoral as exposed_female_breast,
+    the 768px full-person gender check (>=0.94 male) overrides it to VLM_SHIRTLESS_MALE_VETO,
+    while female or uncertain gender responses keep the female breast TP (0 TP loss)."""
+    import numpy as np
+    from movie_content_filter.v2.vlm_verifier import LlamaServerVlmVerifier, VlmFrameVerdict
+
+    fr = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    box = [800.0, 350.0, 960.0, 500.0]
+
+    # Case 1: Long-haired shirtless Mayan warrior -> 336px says female breast, 768px full-person says male 0.97 -> VETOED
+    vlm_m = LlamaServerVlmVerifier(base_url="http://127.0.0.1:1")
+    vlm_m.verify_frame = lambda *a, **kw: VlmFrameVerdict(True, False, False, False, 0.98, reason="bare female breast")  # type: ignore[method-assign]
+    vlm_m.verify_person_sex_for_chest = lambda *a, **kw: {"person_sex": "male", "confidence": 0.97, "reason": "muscular male warrior with long hair", "elapsed_ms": 10.0}  # type: ignore[method-assign]
+    dec_m = vlm_m.verify_track([(fr, box, 0.85), (fr, box, 0.80)], det_class="NIPPLE_EXPOSED", min_veto_confidence=0.92)
+    assert dec_m.vetoed is True
+    assert dec_m.reason == "VLM_SHIRTLESS_MALE_VETO"
+
+    # Case 2: Real bare-breasted woman -> 768px full-person says female -> KEPT
+    vlm_f = LlamaServerVlmVerifier(base_url="http://127.0.0.1:1")
+    vlm_f.verify_frame = lambda *a, **kw: VlmFrameVerdict(True, False, False, False, 0.98, reason="bare female breast")  # type: ignore[method-assign]
+    vlm_f.verify_person_sex_for_chest = lambda *a, **kw: {"person_sex": "female", "confidence": 0.96, "reason": "adult woman", "elapsed_ms": 10.0}  # type: ignore[method-assign]
+    dec_f = vlm_f.verify_track([(fr, box, 0.85), (fr, box, 0.80)], det_class="NIPPLE_EXPOSED", min_veto_confidence=0.92)
+    assert dec_f.vetoed is False
+    assert dec_f.reason == "VLM_CONFIRMED_OR_FAILOPEN"
+
+    # Case 3: Ambiguous/headless close-up -> 768px returns uncertain -> KEPT (fail-open, 0 TP loss)
+    vlm_u = LlamaServerVlmVerifier(base_url="http://127.0.0.1:1")
+    vlm_u.verify_frame = lambda *a, **kw: VlmFrameVerdict(True, False, False, False, 0.95, reason="bare female breast")  # type: ignore[method-assign]
+    vlm_u.verify_person_sex_for_chest = lambda *a, **kw: {"person_sex": "uncertain", "confidence": 0.60, "reason": "face not visible", "elapsed_ms": 10.0}  # type: ignore[method-assign]
+    dec_u = vlm_u.verify_track([(fr, box, 0.85)], det_class="NIPPLE_EXPOSED", min_veto_confidence=0.92)
+    assert dec_u.vetoed is False
+    assert dec_u.reason == "VLM_CONFIRMED_OR_FAILOPEN"
+
+
+
 
 
 

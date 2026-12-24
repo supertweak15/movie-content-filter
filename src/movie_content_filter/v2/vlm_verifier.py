@@ -99,6 +99,24 @@ _USER_PROMPT_TEMPLATE = (
     "Classify it into one exact category and return JSON only."
 )
 
+_PERSON_SEX_SYSTEM_PROMPT = (
+    "You are an independent film-censoring gender verifier. "
+    "The image shows a movie frame with a RED box drawn on a person's bare chest. "
+    "Examine the ENTIRE PERSON whose chest is inside the RED box — look closely at their face, "
+    "jawline, brow, facial hair, neck, shoulders, arms, torso build, and overall anatomy "
+    "(note: men in historical, tribal, or action films may have long hair, necklaces, or body paint). "
+    "Classify the person whose chest is inside the RED box into ONE exact value:\n"
+    '- "male": clearly an adult male / man (flat muscular pectorals, male jawline/face/beard, or male torso build)\n'
+    '- "female": an adult female / woman (or clearly female breast anatomy)\n'
+    '- "uncertain": face/body not visible enough, too dark/blurry, or genuinely ambiguous\n'
+    'Respond ONLY with compact JSON: {"person_sex": "male"|"female"|"uncertain", "confidence": 0.0_to_1.0, "reason": "short_phrase"}'
+)
+
+_PERSON_SEX_USER_PROMPT = (
+    "Look at the ENTIRE PERSON whose bare chest is inside the RED box. "
+    "Is this person an adult male or an adult female? Return JSON only."
+)
+
 _JSON_BLOCK_RE = re.compile(r"\{[^{}]*\}", re.DOTALL)
 _INFANT_CHILD_RE = re.compile(
     r"\b(?:baby|babies|infant|infants|toddler|toddlers|newborn|child|child's|children|kid|kids|young\s+boy|young\s+girl|diaper)\b",
@@ -537,6 +555,86 @@ class LlamaServerVlmVerifier:
                 error=f"VLM request error: {exc}",
             )
 
+    def verify_person_sex_for_chest(
+        self,
+        frame_bgr: np.ndarray,
+        box: Sequence[float],
+        *,
+        max_dim: int = 768,
+    ) -> dict[str, Any]:
+        """768px full-scene gender check for NIPPLE_EXPOSED boxes (blocks long-haired shirtless male FPs).
+
+        Strictly fail-open: returns ``person_sex="uncertain"`` on any unavailable server, parse error,
+        or ambiguity so real female breast TPs are never lost.
+        """
+        t0 = time.perf_counter()
+        if frame_bgr is None or len(box) != 4 or not self._ensure_started():
+            return {"person_sex": "uncertain", "confidence": 0.0, "reason": "", "elapsed_ms": 0.0}
+
+        h, w = frame_bgr.shape[:2]
+        vis = frame_bgr.copy()
+        x1 = max(0, min(w - 1, int(round(float(box[0])))))
+        y1 = max(0, min(h - 1, int(round(float(box[1])))))
+        x2 = max(x1 + 2, min(w, int(round(float(box[2])))))
+        y2 = max(y1 + 2, min(h, int(round(float(box[3])))))
+        thick = max(2, int(round(max(w, h) / 360.0)))
+        cv2.rectangle(vis, (x1, y1), (x2, y2), (0, 0, 255), thick)
+
+        scale = min(1.0, float(max_dim) / float(max(1, w, h)))
+        if scale < 1.0:
+            vis = cv2.resize(
+                vis,
+                (max(16, int(round(w * scale))), max(16, int(round(h * scale)))),
+                interpolation=cv2.INTER_AREA,
+            )
+        ok, buf = cv2.imencode(".jpg", vis, [int(cv2.IMWRITE_JPEG_QUALITY), 86])
+        if not ok:
+            return {"person_sex": "uncertain", "confidence": 0.0, "reason": "jpeg_fail", "elapsed_ms": 0.0}
+        b64 = base64.b64encode(buf.tobytes()).decode("ascii")
+        payload = {
+            "model": "local-vlm",
+            "temperature": 0.0,
+            "max_tokens": 96,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": _PERSON_SEX_SYSTEM_PROMPT},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                        {"type": "text", "text": _PERSON_SEX_USER_PROMPT},
+                    ],
+                },
+            ],
+        }
+        req = urllib.request.Request(
+            f"{self._active_url}/v1/chat/completions",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.request_timeout_sec) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+            content = str(body["choices"][0]["message"]["content"]).strip()
+            m = _JSON_BLOCK_RE.search(content)
+            if not m:
+                return {"person_sex": "uncertain", "confidence": 0.0, "reason": "", "elapsed_ms": (time.perf_counter() - t0) * 1000.0}
+            data = json.loads(m.group(0))
+            sex = str(data.get("person_sex") or "uncertain").strip().lower()
+            if sex not in ("male", "female", "uncertain"):
+                sex = "uncertain"
+            conf_v = max(0.0, min(1.0, float(data.get("confidence", 0.0))))
+            reason_v = str(data.get("reason") or "")[:120]
+            return {
+                "person_sex": sex,
+                "confidence": conf_v,
+                "reason": reason_v,
+                "elapsed_ms": (time.perf_counter() - t0) * 1000.0,
+            }
+        except Exception:
+            return {"person_sex": "uncertain", "confidence": 0.0, "reason": "", "elapsed_ms": (time.perf_counter() - t0) * 1000.0}
+
     def verify_track(
         self,
         samples: Sequence[tuple[np.ndarray, Sequence[float], float]],
@@ -583,6 +681,32 @@ class LlamaServerVlmVerifier:
                     ms += float(v_crop.elapsed_ms)
                     if not v_crop.error:
                         v = v_crop
+            # Full-person 768px gender check on NIPPLE_EXPOSED hits: prevents long-haired or
+            # wet-pec shirtless men (e.g. Apocalypto warriors, shower scenes) from passing the
+            # 336px tight-box chest check as "exposed_female_breast", while staying fail-open
+            # (requires >=0.94 male confidence) so real female breast TPs are never lost.
+            if (
+                str(det_class or "").upper() == "NIPPLE_EXPOSED"
+                and v.exposed_female_breast
+                and (not v.exposed_genitalia)
+                and (not v.is_uncertain)
+                and (not v.error)
+                and fr_bgr is not None
+                and len(bx) == 4
+                and (bool(self._external_base_url) or (self._proc is not None and self._proc.poll() is None))
+            ):
+                sex_res = self.verify_person_sex_for_chest(fr_bgr, bx)
+                ms += float(sex_res.get("elapsed_ms", 0.0))
+                if sex_res.get("person_sex") == "male" and float(sex_res.get("confidence", 0.0)) >= 0.94:
+                    v = VlmFrameVerdict(
+                        exposed_female_breast=False,
+                        exposed_genitalia=False,
+                        is_shirtless_male=True,
+                        is_clothed_or_non_nude=False,
+                        confidence=float(sex_res.get("confidence", 0.95)),
+                        reason=f"full-person male check: {sex_res.get('reason', '')}",
+                        elapsed_ms=float(sex_res.get("elapsed_ms", 0.0)),
+                    )
             return v, ms
 
         for idx_s, (frame_bgr, box, conf) in enumerate(samples):
