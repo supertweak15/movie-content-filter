@@ -766,7 +766,7 @@ def _render_smart_segment_copy(
             "error",
             "-y",
             "-fflags",
-            "+genpts+igndts" if out.suffix.lower() == ".mkv" else "+genpts",
+            "+genpts",
             "-f",
             "concat",
             "-safe",
@@ -783,6 +783,13 @@ def _render_smart_segment_copy(
         if keep_subs:
             mux_cmd += ["-map", "1:s?"]
         mux_cmd += ["-c:v", "copy"]
+        if out.suffix.lower() == ".mkv":
+            # Guard Matroska muxer against HEVC B-frame NOPTS packets on concat seams
+            # (fixes "Can't write packet with unknown timestamp" on 4K HEVC .mkv movies like Watchmen).
+            mux_cmd += [
+                "-bsf:v",
+                "setts=pts=if(eq(PTS\\,NOPTS)\\,PREV_OUTPTS+DURATION\\,PTS):dts=if(eq(DTS\\,NOPTS)\\,PREV_OUTDTS+DURATION\\,DTS)",
+            ]
         if orig_probe["audio_count"] > 0:
             if audio_filter:
                 mux_cmd += ["-filter_script:a:0", str(filter_script_path)]
