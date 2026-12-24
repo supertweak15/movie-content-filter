@@ -748,15 +748,17 @@ def _render_smart_segment_copy(
             prev_seg_end_pts = blur_ts_offset + (max(0, seg_f_idx - 1) / max(fps, 1.0))
             seg_files.append(seg_path)
 
-        # 3. Binary join all MPEG-TS segments (exact DTS-aligned seams + zero SPS/PPS concat errors!)
+        # 3. Join all MPEG-TS segments via ffmpeg concat demuxer (eliminates DTS/PTS collisions
+        # between -bf 0 NVENC BLUR segments and B-frame x264 COPY segments that previously caused
+        # dropped-GOP splice freezes and full-NVENC fallbacks, and avoids writing a multi-GB joined_video.ts!).
         if progress_cb:
-            progress_cb(92.0, f"Joining & muxing {len(seg_files)} exact-DTS segments + audio + subtitles")
-        joined_ts = seg_dir / "joined_video.ts"
-        with joined_ts.open("wb") as fout:
-            for sf in seg_files:
-                with sf.open("rb") as fin:
-                    shutil.copyfileobj(fin, fout, length=8 * 1024 * 1024)
-                sf.unlink(missing_ok=True)
+            progress_cb(92.0, f"Joining & muxing {len(seg_files)} concat segments + audio + subtitles")
+        concat_list = seg_dir / "concat_list.txt"
+        concat_lines = [
+            "file '" + str(sf).replace("'", "'\\''") + "'"
+            for sf in seg_files
+        ]
+        concat_list.write_text("\n".join(concat_lines) + "\n", encoding="utf-8")
 
         mux_cmd = [
             ffmpeg_bin,
@@ -765,9 +767,13 @@ def _render_smart_segment_copy(
             "error",
             "-y",
             "-fflags",
-            "+genpts+igndts",
+            "+genpts",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
             "-i",
-            str(joined_ts),
+            str(concat_list),
             "-i",
             str(src),
             "-map",
