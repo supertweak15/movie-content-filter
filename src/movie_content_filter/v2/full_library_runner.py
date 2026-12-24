@@ -864,8 +864,8 @@ class FullLibraryOrchestrator:
                     )
                 return
 
-            # Resolve real fast file fingerprint right before processing if deferred during queue build
-            if source_fp.startswith("pending:"):
+            # Resolve real fast file fingerprint right before processing if deferred or reprocessing from backup
+            if source_fp.startswith("pending:") or is_backup_reprocess:
                 source_fp, file_size = compute_fast_file_fingerprint(file_path)
                 with self._lock, self._conn:
                     self._conn.execute(
@@ -1183,7 +1183,7 @@ class FullLibraryOrchestrator:
                             _c_chk.close()
                         except Exception:
                             pass
-                    if is_backup_reprocess and deployed_path_str:
+                    if is_backup_reprocess and (str(media_type).lower() != "tv" or deployed_path_str):
                         import shutil
                         if str(media_type).lower() != "tv":
                             dep_target = resolve_movie_output_destination(
