@@ -419,55 +419,64 @@ class LlamaServerVlmVerifier:
             return self._start_server_locked()
 
     def _start_server_locked(self) -> bool:
+        # Automatically step down --parallel on VRAM pressure (e.g. 6 -> 4 -> 2 -> 1)
+        # so llama-server NEVER silently fails open on a 12 GB GPU when desktop/other apps use VRAM!
+        try_parallels: list[int] = []
+        for p_cand in (int(self.parallel), 4, 2, 1):
+            if p_cand <= int(self.parallel) and p_cand not in try_parallels:
+                try_parallels.append(p_cand)
 
-        port = _find_free_port()
-        url = f"http://127.0.0.1:{port}"
-        cmd = [
-            str(self.server_exe),
-            "--model",
-            str(self.model_path),
-            "--mmproj",
-            str(self.mmproj_path),
-            "--host",
-            "127.0.0.1",
-            "--port",
-            str(port),
-            "--n-gpu-layers",
-            str(self.n_gpu_layers),
-            *(
-                ["--device", "none"]
-                if self.n_gpu_layers == 0
-                else ([] if self.offload_mmproj else ["--no-mmproj-offload"])
-            ),
-            "--ctx-size",
-            str(max(self.ctx_size, 1536) * self.parallel if self.parallel > 1 else self.ctx_size),
-            "--batch-size",
-            "512",
-            "--ubatch-size",
-            "512",
-            "--parallel",
-            str(self.parallel),
-            "--flash-attn",
-            "on",
-            "--log-disable",
-        ]
-        try:
-            self._proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-        except OSError:
-            self._startup_failed = True
-            return False
+        for p_try in try_parallels:
+            port = _find_free_port()
+            url = f"http://127.0.0.1:{port}"
+            cmd = [
+                str(self.server_exe),
+                "--model",
+                str(self.model_path),
+                "--mmproj",
+                str(self.mmproj_path),
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(port),
+                "--n-gpu-layers",
+                str(self.n_gpu_layers),
+                *(
+                    ["--device", "none"]
+                    if self.n_gpu_layers == 0
+                    else ([] if self.offload_mmproj else ["--no-mmproj-offload"])
+                ),
+                "--ctx-size",
+                str(max(self.ctx_size, 1536) * p_try if p_try > 1 else self.ctx_size),
+                "--batch-size",
+                "512",
+                "--ubatch-size",
+                "512",
+                "--parallel",
+                str(p_try),
+                "--flash-attn",
+                "on",
+                "--log-disable",
+            ]
+            try:
+                self._proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            except OSError:
+                self._startup_failed = True
+                return False
 
-        if not self._wait_ready(url, self.startup_timeout_sec):
+            if self._wait_ready(url, self.startup_timeout_sec):
+                self.parallel = p_try
+                self._active_url = url
+                return True
             self.close()
-            self._startup_failed = True
-            return False
-        self._active_url = url
-        return True
+
+        self._startup_failed = True
+        return False
 
     def close(self) -> None:
         proc = self._proc

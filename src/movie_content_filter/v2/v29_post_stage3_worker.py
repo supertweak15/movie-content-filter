@@ -252,8 +252,10 @@ def _run_phase2(args: argparse.Namespace) -> int:
                 n_gpu_layers=99,
                 offload_mmproj=True,
                 ctx_size=1280,
-                parallel=6,
+                parallel=4,
             ) as vlm8:
+                if hasattr(vlm8, "_ensure_started") and not vlm8._ensure_started():
+                    raise RuntimeError("Qwen3-VL-8B llama-server failed to start in Phase 2 (aborting to prevent un-pruned FPs / missed genitalia)")
                 _write_worker_progress(
                     qual_dir,
                     2,
