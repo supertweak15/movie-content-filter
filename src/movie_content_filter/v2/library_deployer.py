@@ -421,8 +421,6 @@ def _render_smart_segment_copy(
             "0:v:0",
             "-c:v",
             "copy",
-            "-bsf:v",
-            copy_bsf,
             "-an",
             "-sn",
             "-f",
@@ -431,12 +429,12 @@ def _render_smart_segment_copy(
             ",".join(f"{t:.4f}" for t in cut_times),
             "-reset_timestamps",
             "0",
-            str(seg_dir / "part_%04d.ts"),
+            str(seg_dir / "part_%04d.mkv"),
         ]
         split_rc = subprocess.run(split_cmd, capture_output=True, text=True)
         if split_rc.returncode != 0:
             raise RuntimeError(f"Smart 1-pass segment split failed: {split_rc.stderr[-400:]}")
-        raw_parts = sorted(seg_dir.glob("part_*.ts"))
+        raw_parts = sorted(seg_dir.glob("part_*.mkv"))
         if len(raw_parts) != len(segments):
             raise RuntimeError(
                 f"Smart 1-pass split count mismatch: got {len(raw_parts)} parts for {len(segments)} planned segments"
@@ -514,7 +512,7 @@ def _render_smart_segment_copy(
                     f"but split part covers [{part_start_rel:.2f}s, {part_end_rel:.2f}s]"
                 )
             first_pts = p_pts[0]
-            seg_path = seg_dir / f"blur_{idx:04d}.ts"
+            seg_path = seg_dir / f"blur_{idx:04d}.mkv"
 
             use_nv12_pipe = (width % 2 == 0 and height % 2 == 0)
             nv12_bytes = (width * height * 3) // 2
@@ -613,13 +611,9 @@ def _render_smart_segment_copy(
                 "pipe:0",
                 "-output_ts_offset",
                 f"{blur_ts_offset:.6f}",
-                "-muxdelay",
-                "0",
-                "-muxpreload",
-                "0",
                 "-an",
                 "-sn",
-            ] + enc_v_args + (["-bf", "0", "-forced-idr", "1"] if prefer_nvenc else ["-bf", "0"]) + ["-bsf:v", "dump_extra", str(seg_path)]
+            ] + enc_v_args + (["-bf", "0", "-forced-idr", "1"] if prefer_nvenc else ["-bf", "0"]) + [str(seg_path)]
 
             err_log = seg_path.with_suffix(".err.log")
             err_fh = err_log.open("wb")
