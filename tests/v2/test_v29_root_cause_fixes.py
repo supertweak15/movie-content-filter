@@ -706,6 +706,33 @@ def test_verify_track_nipple_exposed_crop_recheck_blocks_male_chest_keeps_female
     assert dec_female.reason == "VLM_CONFIRMED_OR_FAILOPEN"
 
 
+def test_parse_vlm_json_response_blocks_loincloth_and_waistband_buttocks_fps() -> None:
+    from movie_content_filter.v2.vlm_verifier import parse_vlm_json_response
+
+    v1 = parse_vlm_json_response(
+        '{"category": "exposed_female_buttocks", "confidence": 0.98, '
+        '"reason": "bare adult female buttocks with minimal clothed waistband"}'
+    )
+    assert v1.exposed_female_buttocks is False
+    assert v1.is_clothed_or_non_nude is True
+
+    v2 = parse_vlm_json_response(
+        '{"category": "exposed_female_buttocks", "confidence": 0.98, '
+        '"reason": "bare adult female buttocks with minimal cloth tied around waist"}'
+    )
+    assert v2.exposed_female_buttocks is False
+    assert v2.is_clothed_or_non_nude is True
+
+    # Real fully bare buttocks (no loincloth/waistband) remains strictly_exposed
+    v3 = parse_vlm_json_response(
+        '{"category": "exposed_female_buttocks", "confidence": 0.98, '
+        '"reason": "completely bare adult female buttocks with no clothing"}'
+    )
+    assert v3.exposed_female_buttocks is True
+    assert v3.strictly_exposed is True
+
+
+
 
 
 

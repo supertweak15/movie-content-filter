@@ -86,7 +86,7 @@ _SYSTEM_PROMPT = (
     "Classify ONLY what is actually visible inside the RED/GREEN box into ONE of these exact categories:\n"
     '- "exposed_female_breast": bare uncovered ADULT human female breast or female nipple is visible (bare breasts with only tiny nipple pasties/tassels count; breasts covered by a bikini top, swimsuit, bra, or dress cleavage do NOT)\n'
     '- "exposed_genitalia": bare uncovered ADULT human genitalia or anus is visible (groin covered by a bikini bottom, swimsuit, underwear, or shorts does NOT)\n'
-    '- "exposed_female_buttocks": completely bare, uncovered ADULT human female buttocks with NO underwear, bikini, swimsuit, shorts, or pants (strictly EXCLUDE babies, infants, toddlers, and children)\n'
+    '- "exposed_female_buttocks": completely bare, uncovered ADULT human female buttocks with NO underwear, bikini, swimsuit, loincloth, shorts, or pants (strictly EXCLUDE babies, infants, toddlers, and children)\n'
     '- "shirtless_male": a shirtless man showing a bare male chest/pectorals (no female nudity)\n'
     '- "clothed_or_non_nude": clothed or scantily-clothed person (shirt, tank top, crop top, bra, bralette, sports bra, lingerie, corset, bodysuit, bikini, bikini top/bottom, swimsuit, swimwear, bathing suit, deep-neckline dress/cleavage with covered nipples, pants, shorts, underwear, panties, thong, briefs, boxers, nightgown), baby/infant/toddler/child, close-up ear/earlobe, cheek/jaw/chin/face/neck, armpit, fingers/thumb/hands, arms, belly, background, or object with no bare adult nudity\n'
     '- "uncertain": too dark, blurry, or ambiguous to be sure\n'
@@ -114,7 +114,11 @@ _CLOTHED_CONTRADICTION_RE = re.compile(
     re.IGNORECASE,
 )
 _SWIMWEAR_CONTRADICTION_RE = re.compile(
-    r"\b(?:bikini(?:\s+top|\s+bottom)?|swimsuit|swimwear|bathing\s+suit|two-piece|one-piece|sports\s+bra|bralette|lingerie|panties|thong|underwear|briefs|boxers|ear|earlobe|cheek|jaw|chin|armpit|fingers?|thumb|knuckles?)\b",
+    r"\b(?:bikini(?:\s+top|\s+bottom)?|swimsuit|swimwear|bathing\s+suit|two-piece|one-piece|sports\s+bra|bralette|lingerie|panties|thong|underwear|briefs|boxers|loincloth|ear|earlobe|cheek|jaw|chin|armpit|fingers?|thumb|knuckles?)\b",
+    re.IGNORECASE,
+)
+_LOINCLOTH_WAISTBAND_RE = re.compile(
+    r"\b(?:loincloth|waistband|minimal\s+cloth|cloth\s+tied\s+around\s+waist|tribal\s+wrap|woven\s+wrap|clothed\s+waist)\b",
     re.IGNORECASE,
 )
 _EXPLICIT_EXPOSED_OVERRIDE_RE = re.compile(
@@ -274,6 +278,10 @@ def parse_vlm_json_response(text: str, elapsed_ms: float = 0.0) -> VlmFrameVerdi
             exposed_butt = False
             clothed = True
             is_uncertain = False
+        elif exposed_butt and (not is_uncertain) and _LOINCLOTH_WAISTBAND_RE.search(reason_str):
+            # Loincloths / minimal waistbands (e.g. tribal wraps) are not fully bare female buttocks.
+            exposed_butt = False
+            clothed = True
         elif (
             (exposed_fb or exposed_gen or exposed_butt)
             and (not is_uncertain)
@@ -2731,6 +2739,7 @@ def post_stage3_targeted_vlm_recovery(
     hold_half_sec: float = 0.55,
     vetoed_intervals: Sequence[tuple[float, float]] | None = None,
     extra_seed_timestamps: Sequence[float] = (),
+    max_active_frames: int = 450,
     out_json: Path | None = None,
 ) -> dict[str, Any]:
     """Targeted Qwen3-VL-4B recovery with zero clothed-woman breast FPs:
@@ -2995,7 +3004,13 @@ def post_stage3_targeted_vlm_recovery(
         vlm._ensure_started()
     with ThreadPoolExecutor(max_workers=n_workers) as pool:
         futs = []
-        for idx_t, ts in enumerate(sorted(active_ts_set)):
+        sorted_active_ts = sorted(active_ts_set)
+        if max_active_frames > 0 and len(sorted_active_ts) > max_active_frames:
+            # Uniformly stride extreme-density movies (e.g. tribal/beach films with 2,000+ candidate seconds)
+            # so Zoom8B never burns 45 minutes cascading FPs, while keeping 100% of normal movies untouched.
+            step_cap = len(sorted_active_ts) / float(max_active_frames)
+            sorted_active_ts = [sorted_active_ts[int(i * step_cap)] for i in range(max_active_frames)]
+        for idx_t, ts in enumerate(sorted_active_ts):
             near_gen = _near_active_genitalia(ts)
             # Skip already-masked frames and VLM-vetoed spans (except active genitalia lead-in/out,
             # so a vetoed shirtless-male chest track at 8.8s never blinds genitalia recovery at 7.5s!).
