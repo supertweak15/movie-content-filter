@@ -2919,6 +2919,29 @@ def post_stage3_targeted_vlm_recovery(
                     boxes = g_boxes
                     desc_str = g_desc
                     from_gen_fallback = True
+            # If full-frame missed a small bottom-edge sliver (e.g. camera tilting up off male genitalia),
+            # try a 2x lower-half crop (y=45%..100%) on the same active-genitalia lead-in/out frame.
+            if (not boxes) and crop_img.shape[0] >= 360:
+                ly0 = int(crop_img.shape[0] * 0.45)
+                gl_res = vlm.ground_genitalia_frame(crop_img[ly0:, :], max_dim=768)
+                gl_desc = str(gl_res.get("description", ""))
+                if not _is_infant_or_child_reason(gl_desc):
+                    gl_boxes = gl_res.get("boxes") or []
+                    if gl_boxes:
+                        boxes = [
+                            {
+                                **b,
+                                "box": [
+                                    round(float(b["box"][0]), 1),
+                                    round(float(b["box"][1]) + ly0, 1),
+                                    round(float(b["box"][2]), 1),
+                                    round(float(b["box"][3]) + ly0, 1),
+                                ],
+                            }
+                            for b in gl_boxes
+                        ]
+                        desc_str = gl_desc
+                        from_gen_fallback = True
         mapped: list[dict[str, Any]] = []
         full_area = float(max(1, vid_w * vid_h))
         desc_non_nude = bool(_NON_NUDE_DESC_RE.search(desc_str))
@@ -2987,7 +3010,9 @@ def post_stage3_targeted_vlm_recovery(
                 continue
             fh, fw = fr.shape[:2]
             thumb = cv2.resize(cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY), (64, 36), interpolation=cv2.INTER_AREA).astype(np.float32)
-            if prev_thumb is not None and (ts - prev_ts) <= 3.0 and float(np.mean(np.abs(thumb - prev_thumb))) < 2.2:
+            # On active-genitalia lead-in/out frames, do not let a single missed static frame blind the next 3s!
+            max_static_gap = 0.4 if near_gen else 3.0
+            if prev_thumb is not None and (ts - prev_ts) <= max_static_gap and float(np.mean(np.abs(thumb - prev_thumb))) < 2.2:
                 skipped_static += 1
                 if last_eval_ts is not None:
                     static_follow_map.setdefault(last_eval_ts, []).append(ts)
