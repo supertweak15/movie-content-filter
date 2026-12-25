@@ -1288,6 +1288,25 @@ def validate_edited_media(
         raise ValidationFailedError(
             f"Duration mismatch: orig={op['duration']:.2f}s vs edited={ep['duration']:.2f}s (diff={dur_diff:.2f}s > {dur_tol:.2f}s)"
         )
+    # Also verify VIDEO stream duration & frame count (never let a full-length audio track mask a truncated video stream!)
+    try:
+        ed_vdur = float(ep["video"].get("duration") or 0.0)
+        or_vdur = float(op["video"].get("duration") or op["duration"] or 0.0)
+    except (TypeError, ValueError):
+        ed_vdur, or_vdur = 0.0, 0.0
+    if or_vdur > 10.0 and ed_vdur > 0.0 and abs(ed_vdur - or_vdur) > dur_tol:
+        raise ValidationFailedError(
+            f"Video stream duration mismatch: orig={or_vdur:.2f}s vs edited={ed_vdur:.2f}s (truncated video stream!)"
+        )
+    try:
+        ed_vframes = int(ep["video"].get("nb_frames") or 0)
+        or_vframes = int(op["video"].get("nb_frames") or 0)
+    except (TypeError, ValueError):
+        ed_vframes, or_vframes = 0, 0
+    if or_vframes >= 240 and ed_vframes > 0 and ed_vframes < int(or_vframes * 0.95):
+        raise ValidationFailedError(
+            f"Video frame count truncated: orig={or_vframes} vs edited={ed_vframes} ({100.0 * ed_vframes / or_vframes:.1f}%)"
+        )
 
     # Decode readability spot checks at start, middle, and near end
     spot_times = sorted(
