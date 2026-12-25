@@ -766,6 +766,14 @@ def test_verify_track_full_person_gender_check_vetoes_long_haired_male_keeps_fem
     assert dec_u.vetoed is False
     assert dec_u.reason == "VLM_CONFIRMED_OR_FAILOPEN"
 
+    # Case 4: 336px tight-crop returns is_uncertain=True on a shirtless man, 768px full-person confirms male 0.92 -> VETOED
+    vlm_um = LlamaServerVlmVerifier(base_url="http://127.0.0.1:1")
+    vlm_um.verify_frame = lambda *a, **kw: VlmFrameVerdict(False, False, False, False, 0.55, reason="unclear chest crop", is_uncertain=True)  # type: ignore[method-assign]
+    vlm_um.verify_person_sex_for_chest = lambda *a, **kw: {"person_sex": "male", "confidence": 0.92, "reason": "adult male with short hair", "elapsed_ms": 10.0}  # type: ignore[method-assign]
+    dec_um = vlm_um.verify_track([(fr, box, 0.70)], det_class="NIPPLE_EXPOSED", min_veto_confidence=0.92)
+    assert dec_um.vetoed is True
+    assert dec_um.reason == "VLM_SHIRTLESS_MALE_VETO"
+
 
 def test_rcb8x_verify_local_crop_fallback_and_same_room_shot_cut(tmp_path: Path) -> None:
     """Verify two Baywatch morgue fixes in post_stage3_verify_genitalia_candidates:

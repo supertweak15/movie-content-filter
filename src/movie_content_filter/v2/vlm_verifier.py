@@ -701,15 +701,15 @@ class LlamaServerVlmVerifier:
                     ms += float(v_crop.elapsed_ms)
                     if not v_crop.error:
                         v = v_crop
-            # Full-person 768px gender check on NIPPLE_EXPOSED hits: prevents long-haired or
-            # wet-pec shirtless men (e.g. Apocalypto warriors, shower scenes) from passing the
-            # 336px tight-box chest check as "exposed_female_breast", while staying fail-open
-            # (requires >=0.94 male confidence) so real female breast TPs are never lost.
+            # Full-person 768px gender check on NIPPLE_EXPOSED hits (both exposed_female_breast AND
+            # is_uncertain 336px tight-crop verdicts): prevents shirtless men whose face is outside the
+            # 336px crop (e.g. Kick-Ass, Kick-Ass 2, Legends of the Fall, Dallas Buyers Club, Apocalypto)
+            # from failing open as uncertain or misread female breast, while staying strictly fail-open
+            # on female or uncertain 768px verdicts so real female breast TPs are never lost.
             if (
                 str(det_class or "").upper() == "NIPPLE_EXPOSED"
-                and v.exposed_female_breast
+                and (v.exposed_female_breast or v.is_uncertain)
                 and (not v.exposed_genitalia)
-                and (not v.is_uncertain)
                 and (not v.error)
                 and fr_bgr is not None
                 and len(bx) == 4
@@ -717,7 +717,8 @@ class LlamaServerVlmVerifier:
             ):
                 sex_res = self.verify_person_sex_for_chest(fr_bgr, bx)
                 ms += float(sex_res.get("elapsed_ms", 0.0))
-                if sex_res.get("person_sex") == "male" and float(sex_res.get("confidence", 0.0)) >= 0.94:
+                min_male_conf = 0.92 if v.exposed_female_breast else 0.90
+                if sex_res.get("person_sex") == "male" and float(sex_res.get("confidence", 0.0)) >= min_male_conf:
                     v = VlmFrameVerdict(
                         exposed_female_breast=False,
                         exposed_genitalia=False,
