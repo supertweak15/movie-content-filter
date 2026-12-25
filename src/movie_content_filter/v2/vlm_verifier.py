@@ -3062,13 +3062,28 @@ def post_stage3_targeted_vlm_recovery(
             buttocks_only_tids.add(tid_s)
 
     det_ts: list[float] = []
+    buttocks_only_ts: list[float] = []
     for ts_r, csv_r in con.execute(
         "SELECT timestamp_sec, track_ids_csv FROM frame_masks WHERE run_id=? ORDER BY timestamp_sec ASC", (run_id,)
     ).fetchall():
         tids_here = [t for t in str(csv_r or "").split(",") if t]
         if tids_here and all(t in buttocks_only_tids for t in tids_here):
+            buttocks_only_ts.append(float(ts_r))
             continue
         det_ts.append(float(ts_r))
+    # If a confirmed bare-buttocks segment occurs within 15s of an already-confirmed breast/genitalia
+    # scene (e.g. Dallas Buyers Club 01:36:32 right after 01:36:22), keep it in active_intervals so
+    # Zoom8B doesn't stop scanning mid-scene before 01:36:38, while isolated buttocks stay excluded.
+    if det_ts and buttocks_only_ts:
+        import bisect as _bisect_act
+        for bts in buttocks_only_ts:
+            bi = _bisect_act.bisect_left(det_ts, bts)
+            near_bg = (bi < len(det_ts) and abs(det_ts[bi] - bts) <= 15.0) or (
+                bi > 0 and abs(det_ts[bi - 1] - bts) <= 15.0
+            )
+            if near_bg:
+                det_ts.append(bts)
+        det_ts.sort()
     active_intervals: list[tuple[float, float]] = []
     grp: list[float] = []
     for dt in det_ts:
@@ -3215,8 +3230,10 @@ def post_stage3_targeted_vlm_recovery(
             bw = max(0.0, fx1 - fx0)
             bh = max(0.0, fy1 - fy0)
             area_frac = (bw * bh) / full_area
-            # Reject giant hallucinated Zoom8B boxes (>18% of frame, e.g. Mulholland Drive 01:57:17-01:57:37 nightgown)
-            if area_frac > 0.18:
+            # Reject giant hallucinated Zoom8B boxes (>38% of frame unconditionally, or >18% unless
+            # verify_frame independently confirms strictly_exposed with >=0.85 — allows macro close-up
+            # bare breasts like Dallas Buyers Club 01:36:26-27 while blocking Mulholland Drive nightgown FPs).
+            if area_frac > 0.38:
                 continue
             # Cross-check ALL Zoom8B grounded boxes with verify_frame() (blocks small genitalia,
             # buttocks-in-clothing, tank-top, lingerie, dress, shoulder, and cleavage hallucinations!)
@@ -3225,6 +3242,8 @@ def post_stage3_targeted_vlm_recovery(
             # while allowing shadowed/small genitalia boxes where verify_frame is merely uncertain.
             norm_cls = str(b.get("norm_class") or "NIPPLE_EXPOSED")
             ver = vlm.verify_frame(crop_img, [float(bx[0]), float(bx[1]), float(bx[2]), float(bx[3])], det_class=norm_cls)
+            if area_frac > 0.18 and (not ver.strictly_exposed or float(ver.confidence) < 0.85):
+                continue
             if _is_infant_or_child_reason(ver.reason):
                 continue
             combined_desc = f"{desc_str} {ver.reason}"
