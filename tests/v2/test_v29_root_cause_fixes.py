@@ -767,6 +767,95 @@ def test_verify_track_full_person_gender_check_vetoes_long_haired_male_keeps_fem
     assert dec_u.reason == "VLM_CONFIRMED_OR_FAILOPEN"
 
 
+def test_rcb8x_verify_local_crop_fallback_and_same_room_shot_cut(tmp_path: Path) -> None:
+    """Verify two Baywatch morgue fixes in post_stage3_verify_genitalia_candidates:
+    1. When full-frame ground_genitalia_frame misses a small bottom-edge R_CB8x hit,
+       the padded local zoomed crop fallback confirms it and maps coordinates back.
+    2. Same-room camera cuts (identical HSV color histogram, different spatial layout)
+       stop forward/backward extension cleanly without bleeding across the cut."""
+    import sqlite3
+    import numpy as np
+    from movie_content_filter.v2.vlm_verifier import post_stage3_verify_genitalia_candidates
+
+    db = tmp_path / "cache.sqlite"
+    con = sqlite3.connect(str(db))
+    con.executescript(
+        """
+        CREATE TABLE movies (source_fingerprint TEXT PRIMARY KEY, duration_seconds REAL, fps_num INT, fps_den INT, width INT, height INT);
+        CREATE TABLE analysis_runs (run_id TEXT PRIMARY KEY, source_fingerprint TEXT);
+        CREATE TABLE nudity_detections (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT, frame_index INT, timestamp_sec REAL,
+            detector TEXT, class_name TEXT, confidence REAL, x0 REAL, y0 REAL, x1 REAL, y1 REAL, track_id INT, is_keyframe INT
+        );
+        CREATE TABLE frame_masks (
+            run_id TEXT, frame_index INT, pts_ms INT, timestamp_sec REAL, mask_width INT, mask_height INT,
+            mask_encoding TEXT, mask_zlib_bits BLOB, union_x0 INT, union_y0 INT, union_x1 INT, union_y1 INT,
+            blur_kernel INT, safety_dilation INT, feather INT, track_ids_csv TEXT, PRIMARY KEY (run_id, frame_index)
+        );
+        INSERT INTO movies VALUES ('fp1', 30.0, 24, 1, 1920, 800);
+        INSERT INTO analysis_runs VALUES ('r1', 'fp1');
+        """
+    )
+    con.commit()
+    con.close()
+
+    # Shot A (t < 10.5s): bright left half, dark right half
+    shot_a = np.zeros((800, 1920, 3), dtype=np.uint8)
+    shot_a[:, :960] = 220
+    shot_a[:, 960:] = 30
+    # Shot B (t >= 10.5s): IDENTICAL global HSV histogram (50% 220, 50% 30), flipped layout!
+    shot_b = np.zeros((800, 1920, 3), dtype=np.uint8)
+    shot_b[:, :960] = 30
+    shot_b[:, 960:] = 220
+
+    class _FakeReader:
+        def grab(self, ts: float):
+            return shot_a if ts < 10.5 else shot_b
+
+    seen_dims: list[tuple[int, int]] = []
+
+    class _FakeVlm:
+        parallel = 1
+        def is_available(self): return True
+        def ground_genitalia_frame(self, frame_bgr, *, max_dim=768):
+            h, w = frame_bgr.shape[:2]
+            seen_dims.append((w, h))
+            # Full frame (1920x800) misses the small bottom-edge penis; zoomed crop catches it!
+            if w == 1920 and h == 800:
+                return {"boxes": [], "description": "no genitalia visible at full frame"}
+            # Return box centered inside the crop corresponding to ~[620, 650, 740, 710]
+            return {
+                "boxes": [{"norm_class": "MALE_GENITALIA_EXPOSED", "box": [240.0, 180.0, 360.0, 240.0]}],
+                "description": "bare male genitalia in zoomed crop",
+            }
+
+    res = post_stage3_verify_genitalia_candidates(
+        movie_path=tmp_path / "dummy.mp4",
+        cache_db=db,
+        run_id="r1",
+        candidates=[
+            {
+                "start_sec": 10.0,
+                "end_sec": 10.0,
+                "hits": [{"timestamp_sec": 10.0, "conf": 0.91, "box": [620.0, 650.0, 740.0, 710.0]}],
+            }
+        ],
+        vlm=_FakeVlm(),
+        reader=_FakeReader(),
+    )
+    assert res["confirmed"] == 1
+    assert len(seen_dims) == 2
+    assert seen_dims[0] == (1920, 800)
+    assert seen_dims[1][0] < 1920 and seen_dims[1][1] < 800
+
+    con = sqlite3.connect(str(db))
+    max_ts = con.execute("SELECT MAX(timestamp_sec) FROM frame_masks").fetchone()[0]
+    con.close()
+    # Must stop cleanly at the 10.5s same-room camera cut (never bleed to 12.5s!)
+    assert max_ts <= 10.55
+
+
+
 
 
 

@@ -1394,8 +1394,8 @@ def _group_rcb_hits_spatial(
     def _spatially_close(box_a: Sequence[float], box_b: Sequence[float]) -> bool:
         ax1, ay1, ax2, ay2 = [float(v) for v in box_a]
         bx1, by1, bx2, by2 = [float(v) for v in box_b]
-        pad_x = 0.20 * max(ax2 - ax1, bx2 - bx1, 32.0)
-        pad_y = 0.20 * max(ay2 - ay1, by2 - by1, 32.0)
+        pad_x = min(40.0, 0.20 * max(min(ax2 - ax1, bx2 - bx1), 32.0))
+        pad_y = min(40.0, 0.20 * max(min(ay2 - ay1, by2 - by1), 32.0))
         if min(ax2 + pad_x, bx2 + pad_x) > max(ax1 - pad_x, bx1 - pad_x) and min(
             ay2 + pad_y, by2 + pad_y
         ) > max(ay1 - pad_y, by1 - pad_y):
@@ -1524,6 +1524,37 @@ def post_stage3_verify_genitalia_candidates(
                 )
             ]
             g_desc = str(g.get("description") or "")
+            # Local zoomed crop fallback for small/edge R_CB8x hits (e.g. bottom-edge in 2.39:1 widescreen)
+            # where 768px full-frame downscaling shrinks the target below VLM token resolution.
+            if not g_boxes:
+                fh_e, fw_e = fr_enh.shape[:2]
+                bw_r = max(16.0, rx2 - rx1)
+                bh_r = max(16.0, ry2 - ry1)
+                if bw_r < 0.28 * fw_e and bh_r < 0.35 * fh_e:
+                    pad_cx = max(240.0, 2.0 * bw_r)
+                    pad_cy = max(180.0, 2.0 * bh_r)
+                    cx1 = max(0, int(round(rx1 - pad_cx)))
+                    cy1 = max(0, int(round(ry1 - pad_cy)))
+                    cx2 = min(fw_e, int(round(rx2 + pad_cx)))
+                    cy2 = min(fh_e, int(round(ry2 + pad_cy)))
+                    if (cx2 - cx1) >= 160 and (cy2 - cy1) >= 120:
+                        g_crop = vlm.ground_genitalia_frame(fr_enh[cy1:cy2, cx1:cx2], max_dim=640)
+                        for b in g_crop.get("boxes") or []:
+                            mb = [
+                                float(b["box"][0]) + cx1,
+                                float(b["box"][1]) + cy1,
+                                float(b["box"][2]) + cx1,
+                                float(b["box"][3]) + cy1,
+                            ]
+                            if (
+                                min(rx2 + r_pad_x, mb[2]) > max(rx1 - r_pad_x, mb[0])
+                                and min(ry2 + r_pad_y, mb[3]) > max(ry1 - r_pad_y, mb[1])
+                            ):
+                                nb = dict(b)
+                                nb["box"] = mb
+                                g_boxes.append(nb)
+                        if g_boxes:
+                            g_desc = str(g_crop.get("description") or g_desc)
             last_desc = g_desc
             checked_samples.append(
                 {
@@ -1605,24 +1636,31 @@ def post_stage3_verify_genitalia_candidates(
             sy = float(mask_h) / max(1.0, float(vid_h))
             chosen_ts = float(chosen_h["timestamp_sec"])
             chosen_fr = reader.grab(chosen_ts)
-            chosen_hist = None
-            if chosen_fr is not None:
-                hsv_c = cv2.cvtColor(cv2.resize(chosen_fr, (160, 90)), cv2.COLOR_BGR2HSV)
-                chosen_hist = cv2.calcHist([hsv_c], [0, 1], None, [16, 16], [0, 180, 0, 256])
-                cv2.normalize(chosen_hist, chosen_hist)
+
+            def _frame_sig(img_bgr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+                hsv = cv2.cvtColor(cv2.resize(img_bgr, (160, 90)), cv2.COLOR_BGR2HSV)
+                hist = cv2.calcHist([hsv], [0, 1], None, [16, 16], [0, 180, 0, 256])
+                cv2.normalize(hist, hist)
+                gray64 = cv2.resize(cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY), (64, 36)).astype(np.float32)
+                return hist, gray64
+
+            def _is_same_shot(sig_a: tuple[np.ndarray, np.ndarray], sig_b: tuple[np.ndarray, np.ndarray]) -> bool:
+                corr = float(cv2.compareHist(sig_a[0], sig_b[0], cv2.HISTCMP_CORREL))
+                if corr < 0.72:
+                    return False
+                mad = float(np.mean(np.abs(sig_a[1] - sig_b[1])))
+                return mad <= 28.0
+
+            chosen_sig = _frame_sig(chosen_fr) if chosen_fr is not None else None
             for h in hits:
                 ts = float(h["timestamp_sec"])
                 # Never paint unverified hits from another scene (must be <=2.5s AND same shot!)
                 if abs(ts - chosen_ts) > 2.5:
                     continue
-                if chosen_hist is not None and abs(ts - chosen_ts) > 0.05:
+                if chosen_sig is not None and abs(ts - chosen_ts) > 0.05:
                     h_fr = reader.grab(ts)
-                    if h_fr is not None:
-                        hsv_h = cv2.cvtColor(cv2.resize(h_fr, (160, 90)), cv2.COLOR_BGR2HSV)
-                        h_hist = cv2.calcHist([hsv_h], [0, 1], None, [16, 16], [0, 180, 0, 256])
-                        cv2.normalize(h_hist, h_hist)
-                        if float(cv2.compareHist(chosen_hist, h_hist, cv2.HISTCMP_CORREL)) < 0.72:
-                            continue
+                    if h_fr is not None and not _is_same_shot(chosen_sig, _frame_sig(h_fr)):
+                        continue
                 f_idx = int(round(ts * fps))
                 bx = [float(v) for v in h["box"]]
                 con.execute(
@@ -1631,20 +1669,30 @@ def post_stage3_verify_genitalia_candidates(
                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)",
                     (run_id, f_idx, ts, "adetailer_cb8x_vlm_verified", norm_cls, float(h["conf"]), bx[0], bx[1], bx[2], bx[3], tid),
                 )
-                # Union ONLY overlapping VLM-grounded boxes with bx (never span a giant rectangle across
-                # two separate people on opposite sides of the screen!). If none overlap bx, use the
-                # tight VLM-grounded box(es) directly.
-                pad_x = 0.35 * max(32.0, bx[2] - bx[0])
-                pad_y = 0.35 * max(32.0, bx[3] - bx[1])
-                ov_vlm = [
-                    [float(v) for v in b["box"]]
-                    for b in admitted_boxes
-                    if (
-                        min(bx[2] + pad_x, float(b["box"][2])) > max(bx[0] - pad_x, float(b["box"][0]))
-                        and min(bx[3] + pad_y, float(b["box"][3])) > max(bx[1] - pad_y, float(b["box"][1]))
-                    )
-                ]
-                boxes_to_mask = ([bx] + ov_vlm) if ov_vlm else [[float(v) for v in admitted_boxes[0]["box"]]]
+                # Union ONLY overlapping VLM-grounded boxes when on the verified frame (<=0.15s of chosen_ts);
+                # for other same-shot hits, use the hit's own R_CB8x box directly so boxes from a different
+                # moment never drag the mask off-target.
+                if abs(ts - chosen_ts) <= 0.15:
+                    pad_x = 0.35 * max(32.0, bx[2] - bx[0])
+                    pad_y = 0.35 * max(32.0, bx[3] - bx[1])
+                    ov_vlm = [
+                        [float(v) for v in b["box"]]
+                        for b in admitted_boxes
+                        if (
+                            min(bx[2] + pad_x, float(b["box"][2])) > max(bx[0] - pad_x, float(b["box"][0]))
+                            and min(bx[3] + pad_y, float(b["box"][3])) > max(bx[1] - pad_y, float(b["box"][1]))
+                        )
+                    ]
+                    boxes_to_mask = ([bx] + ov_vlm) if ov_vlm else [[float(v) for v in admitted_boxes[0]["box"]]]
+                else:
+                    # Skip unverified secondary R_CB8x hits that are >2.2x larger than the VLM-grounded box
+                    # (prevents an adjacent arm/labcoat FP box from bloating the shot mask).
+                    ref_b = admitted_boxes[0]["box"]
+                    ref_w = max(48.0, float(ref_b[2]) - float(ref_b[0]))
+                    ref_h = max(48.0, float(ref_b[3]) - float(ref_b[1]))
+                    if (bx[2] - bx[0]) > 2.2 * ref_w or (bx[3] - bx[1]) > 2.2 * ref_h:
+                        continue
+                    boxes_to_mask = [bx]
                 ux1 = min(mb[0] for mb in boxes_to_mask)
                 uy1 = min(mb[1] for mb in boxes_to_mask)
                 ux2 = max(mb[2] for mb in boxes_to_mask)
@@ -1654,65 +1702,76 @@ def post_stage3_verify_genitalia_candidates(
                     m_out = np.zeros((mask_h, mask_w), dtype=np.bool_)
                     x1, y1, x2, y2 = [float(v) for v in b_xyxy]
                     bw, bh = max(24.0, x2 - x1), max(24.0, y2 - y1)
-                    ex1 = max(0, int(round((x1 - 0.18 * bw) * sx)))
-                    ey1 = max(0, int(round((y1 - 0.18 * bh) * sy)))
-                    ex2 = min(mask_w, max(ex1 + 2, int(round((x2 + 0.18 * bw) * sx))))
-                    ey2 = min(mask_h, max(ey1 + 2, int(round((y2 + 0.18 * bh) * sy))))
+                    ex1 = max(0, int(round((x1 - 0.24 * bw) * sx)))
+                    ey1 = max(0, int(round((y1 - 0.24 * bh) * sy)))
+                    ex2 = min(mask_w, max(ex1 + 2, int(round((x2 + 0.24 * bw) * sx))))
+                    ey2 = min(mask_h, max(ey1 + 2, int(round((y2 + 0.24 * bh) * sy))))
                     m_out[ey1:ey2, ex1:ex2] = True
                     return m_out
 
-                # Same-shot forward/backward extension (up to ±2.5s until camera cut) with template pan tracking
+                # Same-shot forward/backward extension (up to ±2.5s until camera cut) with
+                # structural shot-cut detection + fixed-anchor non-drifting template tracking.
                 anchor_fr = reader.grab(ts)
                 shot_keyframes: list[tuple[float, list[float]]] = [(ts, [ux1, uy1, ux2, uy2])]
+                edge_cut = {-1.0: False, 1.0: False}
                 if anchor_fr is not None:
-                    def _frame_hist(img_bgr: np.ndarray) -> np.ndarray:
-                        hsv = cv2.cvtColor(cv2.resize(img_bgr, (160, 90)), cv2.COLOR_BGR2HSV)
-                        hist = cv2.calcHist([hsv], [0, 1], None, [16, 16], [0, 180, 0, 256])
-                        cv2.normalize(hist, hist)
-                        return hist
-
-                    anchor_hist = _frame_hist(anchor_fr)
+                    anchor_sig = _frame_sig(anchor_fr)
                     anchor_gray = cv2.cvtColor(anchor_fr, cv2.COLOR_BGR2GRAY)
                     ax1 = max(0, min(vid_w - 24, int(round(ux1))))
                     ay1 = max(0, min(vid_h - 24, int(round(uy1))))
                     ax2 = max(ax1 + 24, min(vid_w, int(round(ux2))))
                     ay2 = max(ay1 + 24, min(vid_h, int(round(uy2))))
-                    tpl = anchor_gray[ay1:ay2, ax1:ax2]
+                    anchor_tpl = anchor_gray[ay1:ay2, ax1:ax2]
                     tw, th = ax2 - ax1, ay2 - ay1
 
                     for direction in (-1.0, 1.0):
                         cur_box = [ux1, uy1, ux2, uy2]
-                        cur_tpl = tpl
-                        for step_i in range(1, 11):  # up to 2.5s at 0.25s steps
+                        prev_sig = anchor_sig
+                        last_good_t = ts
+                        for step_i in range(1, 19):  # up to 4.5s at 0.25s steps
                             t_step = ts + direction * (step_i * 0.25)
                             if t_step < 0.0 or t_step > duration_sec:
                                 break
                             fr_s = reader.grab(t_step)
                             if fr_s is None:
                                 break
-                            sim = float(cv2.compareHist(anchor_hist, _frame_hist(fr_s), cv2.HISTCMP_CORREL))
-                            if sim < 0.72:
+                            sig_s = _frame_sig(fr_s)
+                            if not _is_same_shot(prev_sig, sig_s) or not _is_same_shot(anchor_sig, sig_s):
+                                # Binary-search exact cut boundary between last_good_t and t_step
+                                edge_cut[direction] = True
+                                lo_t, hi_t = last_good_t, t_step
+                                for _ in range(4):
+                                    mid_t = 0.5 * (lo_t + hi_t)
+                                    fr_m = reader.grab(mid_t)
+                                    if fr_m is not None and _is_same_shot(prev_sig, _frame_sig(fr_m)):
+                                        lo_t = mid_t
+                                    else:
+                                        hi_t = mid_t
+                                if abs(lo_t - last_good_t) > 0.02:
+                                    shot_keyframes.append((lo_t, list(cur_box)))
                                 break  # camera cut detected
-                            # Track slow pan via template match inside ±160px search window
+                            # Track slow pan via fixed anchor_tpl inside tight ±48x36px search window
                             g_s = cv2.cvtColor(fr_s, cv2.COLOR_BGR2GRAY)
-                            sx1 = max(0, int(round(cur_box[0])) - 160)
-                            sy1 = max(0, int(round(cur_box[1])) - 120)
-                            sx2 = min(vid_w, int(round(cur_box[2])) + 160)
-                            sy2 = min(vid_h, int(round(cur_box[3])) + 120)
+                            sx1 = max(0, int(round(cur_box[0])) - 48)
+                            sy1 = max(0, int(round(cur_box[1])) - 36)
+                            sx2 = min(vid_w, int(round(cur_box[2])) + 48)
+                            sy2 = min(vid_h, int(round(cur_box[3])) + 36)
                             roi = g_s[sy1:sy2, sx1:sx2]
-                            if cur_tpl.size > 0 and roi.shape[0] >= cur_tpl.shape[0] and roi.shape[1] >= cur_tpl.shape[1]:
-                                res_m = cv2.matchTemplate(roi, cur_tpl, cv2.TM_CCOEFF_NORMED)
+                            if anchor_tpl.size > 0 and roi.shape[0] >= anchor_tpl.shape[0] and roi.shape[1] >= anchor_tpl.shape[1]:
+                                res_m = cv2.matchTemplate(roi, anchor_tpl, cv2.TM_CCOEFF_NORMED)
                                 _, max_val, _, max_loc = cv2.minMaxLoc(res_m)
-                                if max_val >= 0.45:
+                                if max_val >= 0.72:
                                     nx1 = float(sx1 + max_loc[0])
                                     ny1 = float(sy1 + max_loc[1])
-                                    cur_box = [nx1, ny1, nx1 + float(tw), ny1 + float(th)]
-                                    cur_tpl = g_s[int(ny1) : int(ny1) + th, int(nx1) : int(nx1) + tw]
+                                    if abs(nx1 - cur_box[0]) <= 32.0 and abs(ny1 - cur_box[1]) <= 32.0:
+                                        cur_box = [nx1, ny1, nx1 + float(tw), ny1 + float(th)]
+                            prev_sig = sig_s
+                            last_good_t = t_step
                             shot_keyframes.append((t_step, list(cur_box)))
 
                 shot_keyframes.sort(key=lambda item: item[0])
-                min_ts_k = max(0.0, shot_keyframes[0][0] - 0.15)
-                max_ts_k = min(duration_sec, shot_keyframes[-1][0] + 0.15)
+                min_ts_k = max(0.0, shot_keyframes[0][0] - (0.0 if edge_cut[-1.0] else 0.15))
+                max_ts_k = min(duration_sec, shot_keyframes[-1][0] + (0.0 if edge_cut[1.0] else 0.15))
                 fi_start = int(round(min_ts_k * fps))
                 fi_end = int(round(max_ts_k * fps))
                 for fi in range(fi_start, fi_end + 1):
@@ -1736,7 +1795,10 @@ def post_stage3_verify_genitalia_candidates(
                             else new_mask
                         )
                         blob, mw, mh, bbox = encode_mask_zlib_bits(cur_m | add_m)
-                        tids_out = f"{etids},{tid}" if etids else str(tid)
+                        tid_parts = [p for p in etids.split(",") if p]
+                        if str(tid) not in tid_parts:
+                            tid_parts.append(str(tid))
+                        tids_out = ",".join(tid_parts)
                         con.execute(
                             "UPDATE frame_masks SET mask_zlib_bits=?, union_x0=?, union_y0=?, union_x1=?, union_y1=?, track_ids_csv=? "
                             "WHERE run_id=? AND frame_index=?",
