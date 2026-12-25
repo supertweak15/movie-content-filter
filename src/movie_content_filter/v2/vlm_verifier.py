@@ -132,9 +132,16 @@ _CLOTHED_CONTRADICTION_RE = re.compile(
     re.IGNORECASE,
 )
 _SWIMWEAR_CONTRADICTION_RE = re.compile(
-    r"\b(?:bikini(?:\s+top|\s+bottom)?|swimsuit|swimwear|bathing\s+suit|two-piece|one-piece|sports\s+bra|bralette|lingerie|panties|thong|underwear|briefs|boxers|loincloth|ear|earlobe|cheek|jaw|chin|armpit|fingers?|thumb|knuckles?)\b",
+    r"\b(?:bikini(?:\s+top|\s+bottom)?|swimsuit|swimwear|bathing\s+suit|two-piece|one-piece|sports\s+bra|bralette|lingerie|panties|thong|underwear|briefs|boxers|loincloth"
+    r"|form-fitting\s+outfits?|showgirls?|stage\s+costumes?|deep\s+neckline|fringed\s+top|revealing\s+a\s+bra|wearing\s+a\s+bra|cleavage"
+    r"|ear|earlobe|cheek|jaw|chin|armpit|fingers?|thumb|knuckles?)\b",
     re.IGNORECASE,
 )
+_RCB_GORE_CLOTHED_FP_RE = re.compile(
+    r"\b(?:bloodied|blood\s+and\s+hands|bleeding|wound|injured|injury|torn\s+shirt|clothing\s+being\s+pulled|pulled\s+up\s+shirt)\b",
+    re.IGNORECASE,
+)
+_RCB_MORGUE_OVERRIDE_RE = re.compile(r"\b(?:corpse|morgue|autopsy|gurney|cadaver)\b", re.IGNORECASE)
 _LOINCLOTH_WAISTBAND_RE = re.compile(
     r"\b(?:loincloth|waistband|minimal\s+cloth|cloth\s+tied\s+around\s+waist|tribal\s+wrap|woven\s+wrap|clothed\s+waist)\b",
     re.IGNORECASE,
@@ -1524,9 +1531,11 @@ def post_stage3_verify_genitalia_candidates(
                 )
             ]
             g_desc = str(g.get("description") or "")
-            # Local zoomed crop fallback for small/edge R_CB8x hits (e.g. bottom-edge in 2.39:1 widescreen)
-            # where 768px full-frame downscaling shrinks the target below VLM token resolution.
-            if not g_boxes:
+            # Local zoomed crop fallback for high-confidence (>=0.88) small/edge R_CB8x hits
+            # (e.g. bottom-edge in 2.39:1 widescreen) where 768px full-frame downscaling shrinks the
+            # target below VLM token resolution. Guarded against blood/wound/torn-shirt gore FPs
+            # (e.g. Casino beating/torture scenes, Charlie Wilson's War hospital scene).
+            if not g_boxes and float(sh.get("conf", 0.0)) >= 0.88:
                 fh_e, fw_e = fr_enh.shape[:2]
                 bw_r = max(16.0, rx2 - rx1)
                 bh_r = max(16.0, ry2 - ry1)
@@ -1539,22 +1548,27 @@ def post_stage3_verify_genitalia_candidates(
                     cy2 = min(fh_e, int(round(ry2 + pad_cy)))
                     if (cx2 - cx1) >= 160 and (cy2 - cy1) >= 120:
                         g_crop = vlm.ground_genitalia_frame(fr_enh[cy1:cy2, cx1:cx2], max_dim=640)
-                        for b in g_crop.get("boxes") or []:
-                            mb = [
-                                float(b["box"][0]) + cx1,
-                                float(b["box"][1]) + cy1,
-                                float(b["box"][2]) + cx1,
-                                float(b["box"][3]) + cy1,
-                            ]
-                            if (
-                                min(rx2 + r_pad_x, mb[2]) > max(rx1 - r_pad_x, mb[0])
-                                and min(ry2 + r_pad_y, mb[3]) > max(ry1 - r_pad_y, mb[1])
-                            ):
-                                nb = dict(b)
-                                nb["box"] = mb
-                                g_boxes.append(nb)
-                        if g_boxes:
-                            g_desc = str(g_crop.get("description") or g_desc)
+                        crop_desc = str(g_crop.get("description") or "")
+                        is_gore_fp = bool(_RCB_GORE_CLOTHED_FP_RE.search(crop_desc)) and not bool(
+                            _RCB_MORGUE_OVERRIDE_RE.search(crop_desc)
+                        )
+                        if not is_gore_fp:
+                            for b in g_crop.get("boxes") or []:
+                                mb = [
+                                    float(b["box"][0]) + cx1,
+                                    float(b["box"][1]) + cy1,
+                                    float(b["box"][2]) + cx1,
+                                    float(b["box"][3]) + cy1,
+                                ]
+                                if (
+                                    min(rx2 + r_pad_x, mb[2]) > max(rx1 - r_pad_x, mb[0])
+                                    and min(ry2 + r_pad_y, mb[3]) > max(ry1 - r_pad_y, mb[1])
+                                ):
+                                    nb = dict(b)
+                                    nb["box"] = mb
+                                    g_boxes.append(nb)
+                            if g_boxes:
+                                g_desc = crop_desc or g_desc
             last_desc = g_desc
             checked_samples.append(
                 {
