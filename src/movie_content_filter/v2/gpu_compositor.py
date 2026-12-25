@@ -383,7 +383,7 @@ class PTSDecoderStream:
         scale_size: tuple[int, int] | None = None,
     ) -> None:
         vf_chain = f"scale={int(scale_size[0])}:{int(scale_size[1])},showinfo" if scale_size else "showinfo"
-        cmd = [ffmpeg_bin, "-hide_banner", "-loglevel", "info"]
+        cmd = [ffmpeg_bin, "-hide_banner", "-loglevel", "info", "-err_detect", "ignore_err", "-fflags", "+discardcorrupt"]
         if use_nvdec:
             cmd += ["-hwaccel", "cuda"]
         cmd += [

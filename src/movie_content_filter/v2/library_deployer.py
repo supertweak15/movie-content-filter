@@ -558,6 +558,7 @@ def _render_smart_segment_copy(
                 if mode == "nvdec_nv12":
                     dcmd = [
                         ffmpeg_bin, "-hide_banner", "-loglevel", "info",
+                        "-err_detect", "ignore_err", "-fflags", "+discardcorrupt",
                         "-hwaccel", "cuda", "-hwaccel_output_format", "cuda",
                         "-copyts", "-i", str(p_in),
                         "-an", "-sn", "-fps_mode", "passthrough",
@@ -565,7 +566,7 @@ def _render_smart_segment_copy(
                         "-f", "rawvideo", "-pix_fmt", "nv12", "pipe:1",
                     ]
                     return subprocess.Popen(dcmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE), nv12_bytes, "nv12"
-                dcmd = [ffmpeg_bin, "-hide_banner", "-loglevel", "info"]
+                dcmd = [ffmpeg_bin, "-hide_banner", "-loglevel", "info", "-err_detect", "ignore_err", "-fflags", "+discardcorrupt"]
                 if mode == "nvdec_bgr":
                     dcmd += ["-hwaccel", "cuda"]
                 dcmd += [
@@ -1232,6 +1233,31 @@ def render_full_edited_media(
 
         if enc_rc != 0:
             raise RuntimeError(f"NVENC render failed (rc={enc_rc}): {enc_stderr[-800:]}")
+
+        # If NVDEC aborted mid-movie on a corrupt NAL unit (e.g. Kneecap @ 647.9s: 15,551 / 151,732 frames),
+        # automatically retry with software CPU decode (which decodes cleanly past corrupt H.264 NAL units).
+        if decoder_used == "nvdec" and total_est_frames >= 240 and frames_decoded < int(total_est_frames * 0.95):
+            try:
+                out.unlink(missing_ok=True)
+            except OSError:
+                pass
+            if progress_cb:
+                progress_cb(
+                    0.0,
+                    f"NVDEC truncated at {frames_decoded}/{total_est_frames} frames (corrupt NAL); retrying with software decode...",
+                )
+            return render_full_edited_media(
+                movie_path=src,
+                cache_db_path=cache_db_path,
+                run_id=run_id,
+                output_path=out,
+                ffmpeg_bin=ffmpeg_bin,
+                ffprobe_bin=ffprobe_bin,
+                prefer_nvdec=False,
+                prefer_nvenc=prefer_nvenc,
+                use_smart_segment_copy=False,
+                progress_cb=progress_cb,
+            )
 
         elapsed = round(time.perf_counter() - t0, 3)
         if progress_cb:
