@@ -529,11 +529,13 @@ def _render_smart_segment_copy(
                 raise RuntimeError(f"Smart BLUR segment {idx} has 0 video packets in {p_in.name}")
             part_p0 = p_pts[0]
             part_start_rel, part_end_rel = seg_csv_bounds[idx]
-            # Matroska (.mkv) shifts part_0000 by +p0_pts[0] (typically +0.083s = 2 B-frames) because MKV
-            # cannot store negative DTS, and ffmpeg -segment_list csv carries that +ts_offset into every
-            # subsequent segment (idx > 0). Subtract ts_offset and snap to the exact source IDR keyframe
-            # in `keyframes` (0.000ms error!) so blurs never shift 2 frames early/miss the last 2 frames!
-            part_start_src = part_start_rel - (ts_offset if idx > 0 else 0.0) + (src_first_pts if idx == 0 else 0.0)
+            # Matroska (.mkv) shifts part_0000 by +p0_pts[0] (~0.083s B-frame DTS shift), and ffmpeg
+            # -segment_list csv carries that B-frame shift into idx > 0. For HEVC MPEG-TS (.ts),
+            # p0_pts[0] ALSO includes MPEG-TS's 1.40s muxdelay (~1.483s), which seg.csv does NOT include!
+            # Strip the 1.40s TS muxdelay before subtracting so BOTH .mkv and .ts snap to the exact
+            # source IDR keyframe in `keyframes` (0.000ms error!).
+            csv_bframe_shift = (ts_offset - 1.4) if (use_hevc_ts and ts_offset >= 1.2) else ts_offset
+            part_start_src = part_start_rel - (csv_bframe_shift if idx > 0 else 0.0) + (src_first_pts if idx == 0 else 0.0)
             if keyframes:
                 ki = bisect.bisect_left(keyframes, part_start_src)
                 cand_kfs = [keyframes[j] for j in (ki - 1, ki) if 0 <= j < len(keyframes)]
