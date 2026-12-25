@@ -947,7 +947,26 @@ def render_full_edited_media(
             )
 
     if len(prof_events) == 0 and len(pts_records) == 0:
-        raise ValidationFailedError("Cache run has 0 profanity events and 0 blur masks; nothing to render.")
+        # Movie passed analysis with 0 profanity mutes and 0 nudity blur masks:
+        # save a bit-exact lossless copy as *_censored so Plex & SafeVision mark it COMPLETE
+        # and never re-scan or re-process it on future runs.
+        if progress_cb:
+            progress_cb(5.0, "0 edits needed — saving bit-exact lossless copy as censored")
+        shutil.copy2(str(src), str(out))
+        elapsed = round(time.perf_counter() - t0, 3)
+        if progress_cb:
+            progress_cb(100.0, f"Lossless no-edit copy complete in {elapsed:.1f}s")
+        return {
+            "render_mode": "NO_EDITS_LOSSLESS_COPY",
+            "decoder_used": "copy",
+            "encoder_used": "copy",
+            "frames_decoded": 0,
+            "frames_blurred": 0,
+            "profanity_mutes": 0,
+            "elapsed_seconds": elapsed,
+            "avg_fps": 0.0,
+            "output_path": str(out),
+        }
 
     duration_sec = float(orig_probe["duration"] or movie.duration_seconds or 1.0)
     audio_filter = build_profanity_audio_filter(prof_events, seek_start_sec=0.0, window_duration_sec=None)
