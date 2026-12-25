@@ -3151,14 +3151,30 @@ def post_stage3_targeted_vlm_recovery(
             ver = vlm.verify_frame(crop_img, [float(bx[0]), float(bx[1]), float(bx[2]), float(bx[3])], det_class=norm_cls)
             if _is_infant_or_child_reason(ver.reason):
                 continue
+            combined_desc = f"{desc_str} {ver.reason}"
             if from_gen_fallback:
-                # Never let "shirtless_male" veto MALE_GENITALIA_EXPOSED — a naked man IS a shirtless male!
-                # Reject only on high-confidence clothed/non-nude veto (>=0.85).
-                if ver.is_clothed_or_non_nude and (not ver.is_exposed) and float(ver.confidence) >= 0.85:
+                # Never let "shirtless_male" veto MALE_GENITALIA_EXPOSED in a nude shower,
+                # but reject on clothed/non-nude (>=0.80) OR any swimwear/bikini/trunks mention!
+                if (
+                    (ver.is_clothed_or_non_nude and (not ver.is_exposed) and float(ver.confidence) >= 0.80)
+                    or _SWIMWEAR_CONTRADICTION_RE.search(combined_desc)
+                ):
                     continue
             else:
                 if (not ver.strictly_exposed) or ver.confidence < 0.78:
                     continue
+                # Reject beach/swimsuit/bikini Zoom8B hallucinations (e.g. Baywatch red swimsuits)
+                if _SWIMWEAR_CONTRADICTION_RE.search(desc_str) and not _EXPLICIT_EXPOSED_OVERRIDE_RE.search(ver.reason):
+                    continue
+                if norm_cls == "NIPPLE_EXPOSED":
+                    # Run 768px full-person gender check on Zoom8B NIPPLE_EXPOSED boxes so shirtless men
+                    # (e.g. Baywatch lifeguards lifting shirts) are never added by Zoom8B!
+                    if bool(getattr(vlm, "_external_base_url", "")) or (
+                        getattr(vlm, "_proc", None) is not None and vlm._proc.poll() is None
+                    ):
+                        sex_r = vlm.verify_person_sex_for_chest(crop_img, [float(bx[0]), float(bx[1]), float(bx[2]), float(bx[3])])
+                        if sex_r.get("person_sex") == "male" and float(sex_r.get("confidence", 0.0)) >= 0.88:
+                            continue
             mapped.append(
                 {
                     "label": b["label"],
