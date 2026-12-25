@@ -138,7 +138,11 @@ _SWIMWEAR_CONTRADICTION_RE = re.compile(
     re.IGNORECASE,
 )
 _RCB_GORE_CLOTHED_FP_RE = re.compile(
-    r"\b(?:bloodied|blood\s+and\s+hands|bleeding|wound|injured|injury|torn\s+shirt|clothing\s+being\s+pulled|pulled\s+up\s+shirt)\b",
+    r"\b(?:bloodied(?:\s+top|\s+torso|\s+woman|\s+shirt)?|blood-covered|covered\s+in\s+blood|blood\s+and\s+hands|bleeding|wound|injured|injury|torn\s+(?:shirt|top)|clothing\s+being\s+pulled|pulled\s+up\s+shirt)\b",
+    re.IGNORECASE,
+)
+_ZOOM_CLOTHED_TOP_FP_RE = re.compile(
+    r"\b(?:in\s+a\s+(?:dark|black|white|red|blue|lace|bloodied|torn|fringed)\s+top|wearing\s+a\s+(?:black|white|dark|red|lace)?\s*(?:bra|lace\s+top|top|slip|camisole|shirt|dress|nightgown))\b",
     re.IGNORECASE,
 )
 _RCB_MORGUE_OVERRIDE_RE = re.compile(r"\b(?:corpse|morgue|autopsy|gurney|cadaver)\b", re.IGNORECASE)
@@ -3257,6 +3261,12 @@ def post_stage3_targeted_vlm_recovery(
                     continue
             else:
                 if (not ver.strictly_exposed) or ver.confidence < 0.78:
+                    continue
+                # Reject explicit clothed-top/bra/bloodied-top Zoom8B hallucinations unconditionally
+                # (e.g. Gone Girl 00:43:02 "in a dark top", 02:05:08-25 "in a bloodied top" / "wearing a black bra and panties")
+                if _ZOOM_CLOTHED_TOP_FP_RE.search(desc_str) or (
+                    _RCB_GORE_CLOTHED_FP_RE.search(desc_str) and not _RCB_MORGUE_OVERRIDE_RE.search(desc_str)
+                ):
                     continue
                 # Reject beach/swimsuit/bikini Zoom8B hallucinations (e.g. Baywatch red swimsuits)
                 if _SWIMWEAR_CONTRADICTION_RE.search(desc_str) and not _EXPLICIT_EXPOSED_OVERRIDE_RE.search(ver.reason):
