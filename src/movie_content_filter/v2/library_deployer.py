@@ -529,11 +529,23 @@ def _render_smart_segment_copy(
                 raise RuntimeError(f"Smart BLUR segment {idx} has 0 video packets in {p_in.name}")
             part_p0 = p_pts[0]
             part_start_rel, part_end_rel = seg_csv_bounds[idx]
+            # Matroska (.mkv) shifts part_0000 by +p0_pts[0] (typically +0.083s = 2 B-frames) because MKV
+            # cannot store negative DTS, and ffmpeg -segment_list csv carries that +ts_offset into every
+            # subsequent segment (idx > 0). Subtract ts_offset and snap to the exact source IDR keyframe
+            # in `keyframes` (0.000ms error!) so blurs never shift 2 frames early/miss the last 2 frames!
+            part_start_src = part_start_rel - (ts_offset if idx > 0 else 0.0) + (src_first_pts if idx == 0 else 0.0)
+            if keyframes:
+                ki = bisect.bisect_left(keyframes, part_start_src)
+                cand_kfs = [keyframes[j] for j in (ki - 1, ki) if 0 <= j < len(keyframes)]
+                if cand_kfs:
+                    nearest_kf = min(cand_kfs, key=lambda kv: abs(kv - part_start_src))
+                    if abs(nearest_kf - part_start_src) <= 0.25:
+                        part_start_src = nearest_kf
             # Verify the split part actually covers the planned [seg_s, seg_e] mask span (no GOP skip!)
-            if part_start_rel > seg_s + 0.50 or part_end_rel < seg_e - 0.50:
+            if part_start_src > seg_s + 0.50 or part_end_rel < seg_e - 0.50:
                 raise RuntimeError(
                     f"Smart BLUR segment {idx} PTS mismatch: planned [{seg_s:.2f}s, {seg_e:.2f}s] "
-                    f"but split part covers [{part_start_rel:.2f}s, {part_end_rel:.2f}s]"
+                    f"but split part covers [{part_start_src:.2f}s, {part_end_rel:.2f}s]"
                 )
             seg_path = seg_dir / f"blur_{idx:04d}{part_ext}"
 
@@ -688,9 +700,9 @@ def _render_smart_segment_copy(
                     if wr_broken[0]:
                         continue
                     if dec_pts is not None:
-                        cur_pts_ms = int(round((part_start_rel + (dec_pts - part_p0) + src_first_pts) * 1000.0))
+                        cur_pts_ms = int(round((part_start_src + (dec_pts - part_p0)) * 1000.0))
                     else:
-                        cur_pts_ms = int(round((part_start_rel + (p_pts[min(seg_f_idx, len(p_pts) - 1)] - part_p0) + src_first_pts) * 1000.0))
+                        cur_pts_ms = int(round((part_start_src + (p_pts[min(seg_f_idx, len(p_pts) - 1)] - part_p0)) * 1000.0))
                     rec, _ = pts_index.lookup(cur_pts_ms, max_delta_ms=half_frame_ms)
                     if rec is not None:
                         if cur_pix == "nv12":
