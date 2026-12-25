@@ -142,7 +142,7 @@ _RCB_GORE_CLOTHED_FP_RE = re.compile(
     re.IGNORECASE,
 )
 _ZOOM_CLOTHED_TOP_FP_RE = re.compile(
-    r"\b(?:in\s+a\s+(?:dark|black|white|red|blue|lace|bloodied|torn|fringed)\s+top|wearing\s+a\s+(?:black|white|dark|red|lace)?\s*(?:bra|lace\s+top|top|slip|camisole|shirt|dress|nightgown))\b",
+    r"\b(?:in\s+a\s+(?:dark|black|white|red|blue|lace|bloodied|torn|fringed|halter|tank|crop|tube)?\s*(?:halter\s+top|tank\s+top|crop\s+top|tube\s+top|top)|wearing\s+a\s+(?:black|white|dark|red|lace)?\s*(?:bra|lace\s+top|halter\s+top|tank\s+top|top|slip|camisole|shirt|dress|nightgown))\b",
     re.IGNORECASE,
 )
 _RCB_MORGUE_OVERRIDE_RE = re.compile(r"\b(?:corpse|morgue|autopsy|gurney|cadaver)\b", re.IGNORECASE)
