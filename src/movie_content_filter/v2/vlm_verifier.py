@@ -2514,24 +2514,40 @@ def _cut_aware_hold_bounds(
     post_sec = float(hold_half_sec)
     ref = reader.grab(ts) if reader is not None else None
     if ref is not None and hold_half_sec > 0.05:
-        if ts - hold_half_sec >= 0.0 and not _frames_same_shot(ref, reader.grab(ts - hold_half_sec)):
-            lo, hi = 0.0, float(hold_half_sec)
-            for _ in range(4):
-                mid = 0.5 * (lo + hi)
-                if _frames_same_shot(ref, reader.grab(max(0.0, ts - mid))):
-                    lo = mid
+        step = 0.75
+        # Walk outward in 0.75s steps so we never skip over a brief cutaway shot, then binary-search exact cut.
+        for sign in (-1.0, 1.0):
+            cur = 0.0
+            limit = float(hold_half_sec)
+            broke_at: float | None = None
+            while cur < limit - 1e-3:
+                nxt = min(limit, cur + step)
+                t_chk = ts + sign * nxt
+                if t_chk < 0.0 or t_chk > duration_sec:
+                    broke_at = nxt
+                    break
+                if not _frames_same_shot(ref, reader.grab(t_chk)):
+                    broke_at = nxt
+                    break
+                cur = nxt
+            if broke_at is not None:
+                lo, hi = cur, broke_at
+                for _ in range(4):
+                    mid = 0.5 * (lo + hi)
+                    t_chk = max(0.0, min(duration_sec, ts + sign * mid))
+                    if _frames_same_shot(ref, reader.grab(t_chk)):
+                        lo = mid
+                    else:
+                        hi = mid
+                if sign < 0:
+                    pre_sec = lo
                 else:
-                    hi = mid
-            pre_sec = lo
-        if ts + hold_half_sec <= duration_sec and not _frames_same_shot(ref, reader.grab(ts + hold_half_sec)):
-            lo, hi = 0.0, float(hold_half_sec)
-            for _ in range(4):
-                mid = 0.5 * (lo + hi)
-                if _frames_same_shot(ref, reader.grab(min(duration_sec, ts + mid))):
-                    lo = mid
+                    post_sec = lo
+            else:
+                if sign < 0:
+                    pre_sec = limit
                 else:
-                    hi = mid
-            post_sec = lo
+                    post_sec = limit
     fi_start = int(round(max(0.0, ts - pre_sec) * fps))
     fi_end = int(round(min(duration_sec, ts + post_sec) * fps))
     return fi_start, fi_end
@@ -3475,7 +3491,7 @@ def post_stage3_targeted_vlm_recovery(
                 ey2 = min(mask_h, max(ey1 + 2, int(round((y2 + 0.20 * bh) * sy))))
                 new_mask[ey1:ey2, ex1:ex2] = True
 
-            eff_hold = max(float(hold_half_sec), 0.85)
+            eff_hold = max(float(hold_half_sec), 3.0)
             fi_start, fi_end = _cut_aware_hold_bounds(reader, ts, eff_hold, fps, duration_sec)
             for fi in range(fi_start, fi_end + 1):
                 fts = fi / fps
@@ -3666,7 +3682,7 @@ def post_stage3_buttocks_triggered_vlm_ground(
                 ey2 = min(mask_h, max(ey1 + 2, int(round((y2 + 0.12 * bh) * sy))))
                 new_mask[ey1:ey2, ex1:ex2] = True
 
-            eff_hold = max(float(hold_half_sec), 0.85)
+            eff_hold = max(float(hold_half_sec), 3.0)
             fi_start, fi_end = _cut_aware_hold_bounds(reader, ts, eff_hold, fps, duration_sec)
             for fi in range(fi_start, fi_end + 1):
                 fts = fi / fps
