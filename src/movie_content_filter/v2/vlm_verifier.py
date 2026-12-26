@@ -142,7 +142,9 @@ _RCB_GORE_CLOTHED_FP_RE = re.compile(
     re.IGNORECASE,
 )
 _ZOOM_CLOTHED_TOP_FP_RE = re.compile(
-    r"\b(?:in\s+a\s+(?:dark|black|white|red|blue|lace|bloodied|torn|fringed|halter|tank|crop|tube)?\s*(?:halter\s+top|tank\s+top|crop\s+top|tube\s+top|top)|wearing\s+a\s+(?:black|white|dark|red|lace)?\s*(?:bra|lace\s+top|halter\s+top|tank\s+top|top|slip|camisole|shirt|dress|nightgown))\b",
+    r"\b(?:in\s+a\s+(?:dark|black|white|red|blue|lace|bloodied|torn|fringed|halter|tank|crop|tube)?\s*(?:halter\s+top|tank\s+top|crop\s+top|tube\s+top|top)"
+    r"|wearing\s+a\s+(?:black|white|dark|red|lace)?\s*(?:bra|lace\s+top|halter\s+top|tank\s+top|top|slip|camisole|shirt|dress|nightgown)"
+    r"|under\s+pants|with\s+suspenders|below\s+waistband)\b",
     re.IGNORECASE,
 )
 _RCB_MORGUE_OVERRIDE_RE = re.compile(r"\b(?:corpse|morgue|autopsy|gurney|cadaver)\b", re.IGNORECASE)
@@ -3254,10 +3256,11 @@ def post_stage3_targeted_vlm_recovery(
             combined_desc = f"{desc_str} {ver.reason}"
             if from_gen_fallback:
                 # Never let "shirtless_male" veto MALE_GENITALIA_EXPOSED in a nude shower,
-                # but reject on clothed/non-nude (>=0.80) OR any swimwear/bikini/trunks mention!
+                # but reject on clothed/non-nude (>=0.80) OR any swimwear/pants/suspenders/waistband mention!
                 if (
                     (ver.is_clothed_or_non_nude and (not ver.is_exposed) and float(ver.confidence) >= 0.80)
                     or _SWIMWEAR_CONTRADICTION_RE.search(combined_desc)
+                    or _ZOOM_CLOTHED_TOP_FP_RE.search(combined_desc)
                 ):
                     continue
             else:
@@ -4192,8 +4195,9 @@ def post_stage3_vlm_prune(
                 high_cert_clothed = bool(dec.frame_verdicts) and all(
                     v.is_clothed_or_non_nude and not v.is_exposed and v.confidence >= 0.95 for v in dec.frame_verdicts
                 )
-                if not ((cand["max_conf"] < 0.62 or cand["det_count"] <= 2) and high_cert_clothed):
-                    # Guard dark intimate close-ups inside active nudity scenes from clothed over-pruning
+                if not ((cand["max_conf"] < 0.62 or (cand["det_count"] <= 2 and cand["max_conf"] < 0.70)) and high_cert_clothed):
+                    # Guard dark intimate close-ups & high-conf (>=0.70) tracks inside active nudity scenes
+                    # (e.g. Schindler's List 00:44:47 B&W silhouette conf=0.781) from clothed over-pruning!
                     continue
             # Ledger-verified zero-TP-loss weak isolated FP guard:
             # - single-keyframe weak detections (det_count == 1, max_conf < 0.35), OR
