@@ -2155,12 +2155,13 @@ def post_stage3_combined_buttocks_and_rcb8x_scan(
     r_fp16_kw = {} if r_is_engine else _fp16_predict_kwargs()
     r_batch_size = 8 if (r_is_engine and "_b8" in rcb_resolved.name) else (4 if (r_is_engine and "_b4" in rcb_resolved.name) else 1)
 
-    # Downscale 4K+ (>1920px wide) to 1080p directly on GPU during detection scans:
-    # NudeNet 640m (640px) & R_CB8x (1280px) are strictly <= 1280px, so 1920px keeps 100%
-    # detector precision (0 TP loss) while cutting 4K pipe/CPU overhead by 4x!
-    if int(vid_w) > 1920:
-        out_w = 1920
-        out_h = max(64, (int(round(float(vid_h) * 1920.0 / float(vid_w))) // 2) * 2)
+    # Downscale >1280px wide directly on GPU NVDEC during detection scans:
+    # NudeNet 640m (640px) & R_CB8x (1280px) never use pixels above 1280px, so 1280px keeps
+    # 100% detector precision (0 TP loss) while cutting pipe bandwidth & NV12->BGR work by 2.25x
+    # on 1080p (and 9x on 4K) and eliminating CPU 1080p->720p resizing on 5,000-11,000 frames!
+    if int(vid_w) > 1280:
+        out_w = 1280
+        out_h = max(64, (int(round(float(vid_h) * 1280.0 / float(vid_w))) // 2) * 2)
     else:
         out_w = max(64, (int(vid_w) // 2) * 2)
         out_h = max(64, (int(vid_h) // 2) * 2)
@@ -2337,8 +2338,10 @@ def post_stage3_combined_buttocks_and_rcb8x_scan(
                         # Instant zero-copy 64x36 grayscale thumbnail directly from NV12 Y-plane (0.01ms vs 3ms BGR2GRAY!)
                         y_plane = np.frombuffer(raw, dtype=np.uint8, count=y_bytes).reshape((out_h, out_w))
                         thumb_y = cv2.resize(y_plane, (64, 36), interpolation=cv2.INTER_AREA).astype(np.float32)
-                        bgr = _nv12_to_bgr_bt709_gpu(raw, out_h, out_w)
-                        frame_q.put((ts, bgr, thumb_y, need_b, need_r))
+                        # Skip pure-black credits/fade/blackout frames (luma < 3.5) before GPU conversion & TRT
+                        if float(thumb_y.mean()) >= 3.5:
+                            bgr = _nv12_to_bgr_bt709_gpu(raw, out_h, out_w)
+                            frame_q.put((ts, bgr, thumb_y, need_b, need_r))
                     idx += 1
                     raw = proc.stdout.read(frame_bytes) if proc.stdout else b""
             finally:

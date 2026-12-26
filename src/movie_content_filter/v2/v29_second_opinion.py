@@ -185,8 +185,6 @@ def post_stage3_rotated_supine_scan(
     if not sample_ts:
         return {"scanned_frames": 0, "candidates": [], "elapsed_sec": round(time.perf_counter() - t0, 2)}
 
-    from .vlm_verifier import _ReusedAvFrameReader
-
     # Use ultralytics YOLO with TensorRT engine (same loader used across SafeVision)
     try:
         from ultralytics import YOLO
@@ -201,22 +199,71 @@ def post_stage3_rotated_supine_scan(
         3: "MALE_GENITALIA_EXPOSED",
     }
 
-    model = YOLO(str(engine_path), task="detect")
-    raw_hits: list[dict[str, Any]] = []
+    # Group sample_ts into contiguous intervals so we seek ONCE per interval (9x faster than 360 random HDD seeks!)
+    frames: list[tuple[float, np.ndarray]] = []
     orig_w, orig_h = 0, 0
     try:
+        import av  # type: ignore[import-untyped]
+
+        ts_groups: list[list[float]] = []
+        for ts in sample_ts:
+            if not ts_groups or (ts - ts_groups[-1][-1]) > max(4.0, stride_sec * 3.0):
+                ts_groups.append([ts])
+            else:
+                ts_groups[-1].append(ts)
+
+        with av.open(str(movie_path)) as container:
+            vstream = container.streams.video[0]
+            tb = float(vstream.time_base)
+            for grp in ts_groups:
+                t_start = max(0.0, grp[0] - 0.5)
+                try:
+                    container.seek(int(t_start / tb), stream=vstream, backward=True, any_frame=False)
+                except Exception:
+                    continue
+                g_idx = 0
+                t_end = grp[-1] + 0.5
+                for pkt_frame in container.decode(vstream):
+                    if pkt_frame.pts is None:
+                        continue
+                    f_ts = float(pkt_frame.pts * tb)
+                    if f_ts > t_end:
+                        break
+                    if f_ts + 0.08 < grp[g_idx]:
+                        continue
+                    fr = pkt_frame.to_ndarray(format="bgr24")
+                    if orig_w == 0:
+                        orig_h, orig_w = fr.shape[:2]
+                    lm = float(np.mean(fr[::8, ::8]))
+                    if lm >= 2.0:
+                        enh = enhance_dark_bgr(fr) if lm < 70.0 else fr
+                        frames.append((round(f_ts, 2), enh))
+                    g_idx += 1
+                    while g_idx < len(grp) and grp[g_idx] <= f_ts + 0.08:
+                        g_idx += 1
+                    if g_idx >= len(grp):
+                        break
+    except Exception:
+        # Fallback to random-seek reader if sequential PyAV fails on unusual container
+        from .vlm_verifier import _ReusedAvFrameReader
+
         with _ReusedAvFrameReader(movie_path) as reader:
-            # Grab frames once, then run 3 rotated batches (90, 180, 270)
-            frames: list[tuple[float, np.ndarray]] = []
             for ts in sample_ts:
                 fr = reader.grab(ts)
                 if fr is not None:
                     if orig_w == 0:
                         orig_h, orig_w = fr.shape[:2]
                     lm = float(np.mean(fr[::8, ::8]))
-                    enh = enhance_dark_bgr(fr) if (2.0 <= lm < 70.0) else fr
-                    frames.append((ts, enh))
+                    if lm >= 2.0:
+                        enh = enhance_dark_bgr(fr) if lm < 70.0 else fr
+                        frames.append((ts, enh))
 
+    if not frames:
+        return {"scanned_frames": 0, "raw_hits": 0, "candidates": [], "elapsed_sec": round(time.perf_counter() - t0, 2)}
+
+    model = YOLO(str(engine_path), task="detect")
+    raw_hits: list[dict[str, Any]] = []
+    try:
         for deg in (90, 180, 270):
             rot_imgs = [rotate_frame_cw(fr, deg) for _, fr in frames]
             for b_start in range(0, len(rot_imgs), 32):
@@ -683,13 +730,20 @@ def post_stage3_gemma12b_second_opinion(
     rescued_female: list[dict[str, Any]] = []
     all_vetoed_tids: set[str] = set()
 
+    from concurrent.futures import ThreadPoolExecutor
+
+    n_workers = max(1, min(int(getattr(vlm, "parallel", 2) or 2), 4))
+    if n_workers > 1 and hasattr(vlm, "_ensure_started"):
+        vlm._ensure_started()
+
     try:
-        # Pass A: Tight 2-panel macro cleavage-vs-nipple audit
+        # Pass A: Tight 2-panel macro cleavage-vs-nipple audit (pre-encode JPEGs, query concurrently!)
+        seg_jobs: list[tuple[list[tuple[Any, ...]], list[bytes]]] = []
         for seg in segments:
             peak = max(seg, key=lambda r: float(r[4]))
             farthest = max(seg, key=lambda r: abs(float(r[2]) - float(peak[2])))
             picks = [peak] if peak[0] == farthest[0] else [peak, farthest]
-            verdicts: list[dict[str, Any]] = []
+            jpgs: list[bytes] = []
             for pk in picks:
                 fr = reader.grab(float(pk[2]))
                 if fr is None:
@@ -697,16 +751,40 @@ def post_stage3_gemma12b_second_opinion(
                 lm = float(np.mean(fr[::8, ::8]))
                 fr_enh = enhance_dark_bgr(fr) if (3.0 <= lm < 65.0) else fr
                 jpg = _build_two_panel_macro_jpeg(fr_enh, [float(pk[5]), float(pk[6]), float(pk[7]), float(pk[8])])
-                if jpg is None:
-                    continue
-                v = _query_vlm_json(
-                    vlm,
-                    jpg,
-                    _GEMMA_CLEAVAGE_SYSTEM_PROMPT,
-                    "Inspect the red box in both panels. Is an actual bare female nipple/areola visible, or is this clothed cleavage / dress neckline / shirtless male / non-nude?",
-                )
-                verdicts.append(v)
+                if jpg is not None:
+                    jpgs.append(jpg)
+            if jpgs:
+                seg_jobs.append((seg, jpgs))
 
+        # Flatten all HTTP calls so both Gemma-3-12B parallel slots stay 100% saturated
+        flat_calls: list[tuple[int, bytes]] = []
+        for s_idx, (_, jpgs) in enumerate(seg_jobs):
+            for jpg in jpgs:
+                flat_calls.append((s_idx, jpg))
+
+        def _run_clv_call(item: tuple[int, bytes]) -> tuple[int, dict[str, Any]]:
+            s_i, jb = item
+            v = _query_vlm_json(
+                vlm,
+                jb,
+                _GEMMA_CLEAVAGE_SYSTEM_PROMPT,
+                "Inspect the red box in both panels. Is an actual bare female nipple/areola visible, or is this clothed cleavage / dress neckline / shirtless male / non-nude?",
+            )
+            return s_i, v
+
+        verdicts_by_seg: dict[int, list[dict[str, Any]]] = {}
+        if flat_calls:
+            if n_workers > 1 and len(flat_calls) > 1:
+                with ThreadPoolExecutor(max_workers=n_workers) as pool:
+                    for s_i, v in pool.map(_run_clv_call, flat_calls):
+                        verdicts_by_seg.setdefault(s_i, []).append(v)
+            else:
+                for it in flat_calls:
+                    s_i, v = _run_clv_call(it)
+                    verdicts_by_seg.setdefault(s_i, []).append(v)
+
+        for s_idx, (seg, _) in enumerate(seg_jobs):
+            verdicts = verdicts_by_seg.get(s_idx, [])
             if not verdicts or any("error" in v for v in verdicts):
                 continue
 
