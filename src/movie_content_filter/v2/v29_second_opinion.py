@@ -631,9 +631,10 @@ _GEMMA_CLEAVAGE_SYSTEM_PROMPT = (
 
 _GEMMA_GENDER_RESCUE_SYSTEM_PROMPT = (
     "You are an ultra-precise movie content-filtering visual auditor. "
-    "An earlier model thought the bare chest inside the red box belonged to a shirtless man, "
-    "but this frame occurs inside an active female-nudity scene. "
-    "Note that adult women may have very short pixie haircuts or be lying flat on their back (supine). "
+    "Look carefully at the full person whose bare chest is inside the red box. "
+    "Determine strictly from visual anatomy, facial features, and body structure whether this person is "
+    "an adult FEMALE (note: women can have very short pixie haircuts or be lying flat on their back) "
+    "or an adult MALE. "
     "Respond ONLY with valid JSON: "
     '{"is_adult_female": boolean, "visible_nipple_or_areola": boolean, "is_shirtless_male": boolean, '
     '"confidence": float_0_to_1, "reason": "short phrase"}.'
@@ -882,13 +883,13 @@ def post_stage3_gemma12b_second_opinion(
             if not verdicts or any("error" in v for v in verdicts):
                 continue
 
-            # Inside +-20s of confirmed VLM/genitalia/buttocks nudity OR on dark frames (luma < 65),
-            # require higher 0.95 certainty so dark/blood-painted/offset TPs (e.g. Rosemary's Baby 00:46:35)
-            # are never over-pruned while bright clothed dresses (Romeo & Juliet, bikinis) still veto at 0.90!
+            # Inside +-20s of confirmed VLM/genitalia/buttocks nudity OR on pitch-dark frames (luma < 32),
+            # require higher 0.95 certainty so dark/blood-painted/offset TPs (e.g. Rosemary's Baby luma=22)
+            # are never over-pruned while indoor/candlelit clothed dresses (Romeo & Juliet luma=45-60) veto at 0.90!
             seg_t0, seg_t1 = float(seg[0][2]), float(seg[-1][2])
             idx_a = bisect.bisect_left(vlm_anchor_ts, seg_t0 - 20.0)
             near_active = idx_a < len(vlm_anchor_ts) and vlm_anchor_ts[idx_a] <= seg_t1 + 20.0
-            is_dark_seg = min_luma < 65.0
+            is_dark_seg = min_luma < 32.0
             req_clv_conf = max(0.95, float(cleavage_veto_min_conf)) if (near_active or is_dark_seg) else float(cleavage_veto_min_conf)
 
             # Veto ONLY when ALL sampled frames unanimously agree no nipple is visible & clothed/male >= req_clv_conf
