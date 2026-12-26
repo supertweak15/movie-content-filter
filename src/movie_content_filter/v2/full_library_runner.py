@@ -688,12 +688,15 @@ class FullLibraryOrchestrator:
         total = len(all_items)
         now = utc_now_iso()
 
-        existing_ids = {
-            str(r["media_id"])
-            for r in self._conn.execute("SELECT media_id FROM full_library_jobs").fetchall()
+        existing_rows = {
+            str(r["media_id"]): dict(r)
+            for r in self._conn.execute(
+                "SELECT job_id, media_id, status, run_profanity, run_nudity_blur, processing_mode FROM full_library_jobs"
+            ).fetchall()
         }
 
         inserted = 0
+        upgraded = 0
         for idx, item in enumerate(all_items, start=1):
             if idx % 200 == 0 or idx == total:
                 self.emit_dashboard(
@@ -703,7 +706,58 @@ class FullLibraryOrchestrator:
                     current_item_pct=round(100.0 * idx / max(1, total), 1),
                     latest_action=f"Indexed {idx}/{total} library items (movies={summary['movies_count']}, tv_eps={summary['tv_episodes_count']})",
                 )
-            if item.media_id in existing_ids:
+            if item.media_id in existing_rows:
+                ex = existing_rows[item.media_id]
+                # If an existing QUEUED item did not have nudity blur enabled yet, check if fresh
+                # Kometa labels (movie or series-level for TV) now require nudity blurring.
+                if ex["status"] == "QUEUED" and not int(ex["run_nudity_blur"] or 0):
+                    is_tv_ex = item.media_type == "tv"
+                    cls_ex = MovieClassification(
+                        movie_path=str(item.file_path),
+                        content_rating=item.content_rating,
+                        nudity_level=item.nudity_level,
+                        kometa_labels=tuple(item.kometa_labels),
+                        media_type=item.media_type,
+                        series_content_rating=getattr(item, "series_content_rating", "") if is_tv_ex else "",
+                        series_kometa_labels=tuple(getattr(item, "series_kometa_labels", ())) if is_tv_ex else (),
+                    )
+                    dec_ex = evaluate_eligibility(cls_ex, self.policy)
+                    if dec_ex.run_nudity_blur:
+                        new_run_prof = bool(ex["run_profanity"]) or dec_ex.run_profanity
+                        new_mode = "BOTH" if new_run_prof else "BLUR_ONLY"
+                        if not is_tv_ex:
+                            new_prio = 20 if dec_ex.normalized_nudity in {"SEVERE", "STRONG"} else 25
+                        else:
+                            new_prio = 40
+                        merged_labels = list(dict.fromkeys(
+                            list(item.kometa_labels) + (list(getattr(item, "series_kometa_labels", ())) if is_tv_ex else [])
+                        ))
+                        with self._lock, self._conn:
+                            self._conn.execute(
+                                """
+                                UPDATE full_library_jobs
+                                SET nudity_level = ?,
+                                    kometa_labels_json = ?,
+                                    run_profanity = ?,
+                                    run_nudity_blur = 1,
+                                    processing_mode = ?,
+                                    priority = ?,
+                                    reason = ?,
+                                    updated_utc = ?
+                                WHERE job_id = ? AND status = 'QUEUED'
+                                """,
+                                (
+                                    dec_ex.nudity_level,
+                                    json.dumps(merged_labels),
+                                    int(new_run_prof),
+                                    new_mode,
+                                    new_prio,
+                                    f"Upgraded via Kometa sync ({dec_ex.nudity_level}): {dec_ex.reason}",
+                                    now,
+                                    int(ex["job_id"]),
+                                ),
+                            )
+                        upgraded += 1
                 continue
 
             fpath = Path(item.file_path)
@@ -832,6 +886,8 @@ class FullLibraryOrchestrator:
                 plex_rating_key=item.plex_rating_key,
                 media_type=item.media_type,
                 series_title=series_title,
+                series_content_rating=getattr(item, "series_content_rating", "") if is_tv else "",
+                series_kometa_labels=tuple(getattr(item, "series_kometa_labels", ())) if is_tv else (),
                 season_number=season_num,
                 episode_number=episode_num,
                 cache_db_path=item.cache_db_path,
