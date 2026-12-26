@@ -732,6 +732,7 @@ class FullLibraryOrchestrator:
                         merged_labels = list(dict.fromkeys(
                             list(item.kometa_labels) + (list(getattr(item, "series_kometa_labels", ())) if is_tv_ex else [])
                         ))
+                        resolved_nud_label = dec_ex.normalized_nudity.title() if dec_ex.normalized_nudity else item.nudity_level
                         with self._lock, self._conn:
                             self._conn.execute(
                                 """
@@ -747,12 +748,12 @@ class FullLibraryOrchestrator:
                                 WHERE job_id = ? AND status = 'QUEUED'
                                 """,
                                 (
-                                    dec_ex.nudity_level,
+                                    resolved_nud_label,
                                     json.dumps(merged_labels),
                                     int(new_run_prof),
                                     new_mode,
                                     new_prio,
-                                    f"Upgraded via Kometa sync ({dec_ex.nudity_level}): {dec_ex.reason}",
+                                    f"Upgraded via Kometa sync ({resolved_nud_label}): {'; '.join(dec_ex.reasons)}",
                                     now,
                                     int(ex["job_id"]),
                                 ),
