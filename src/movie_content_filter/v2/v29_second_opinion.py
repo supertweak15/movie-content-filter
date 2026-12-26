@@ -292,6 +292,45 @@ def post_stage3_rotated_supine_scan(
     }
 
 
+def _read_video_meta_from_cache(con: sqlite3.Connection, run_id: str) -> tuple[int, int, float]:
+    """Safely read (width, height, fps) from cache SQLite regardless of movies table schema."""
+    vid_w, vid_h, fps = 1920, 1080, 23.976
+    try:
+        cols = {r[1] for r in con.execute("PRAGMA table_info(movies)").fetchall()}
+        w_col = "width" if "width" in cols else ("video_width" if "video_width" in cols else None)
+        h_col = "height" if "height" in cols else ("video_height" if "video_height" in cols else None)
+        f_col = "fps" if "fps" in cols else ("video_fps" if "video_fps" in cols else None)
+        sel = [c for c in (w_col, h_col, f_col) if c]
+        if sel:
+            row = con.execute(
+                f"SELECT {', '.join(sel)} FROM movies m JOIN analysis_runs r ON m.movie_id = r.movie_id WHERE r.run_id=?",
+                (run_id,),
+            ).fetchone()
+            if row:
+                d = dict(zip(sel, row))
+                if w_col and d.get(w_col):
+                    vid_w = int(d[w_col])
+                if h_col and d.get(h_col):
+                    vid_h = int(d[h_col])
+                if f_col and d.get(f_col):
+                    fps = float(d[f_col])
+    except sqlite3.Error:
+        pass
+    # Fallback: infer exact fps from frame_masks if available
+    try:
+        fm = con.execute(
+            "SELECT frame_index, timestamp_sec FROM frame_masks WHERE run_id=? AND timestamp_sec > 10.0 LIMIT 1",
+            (run_id,),
+        ).fetchone()
+        if fm and fm[0] and fm[1]:
+            est = float(fm[0]) / float(fm[1])
+            if 15.0 <= est <= 120.0:
+                fps = est
+    except sqlite3.Error:
+        pass
+    return vid_w, vid_h, fps
+
+
 def post_stage3_verify_rotated_supine(
     *,
     movie_path: Path,
@@ -310,15 +349,7 @@ def post_stage3_verify_rotated_supine(
         return {"checked": 0, "confirmed": 0, "frames_added": 0, "elapsed_sec": 0.0, "events": []}
 
     con = sqlite3.connect(str(cache_db), timeout=30)
-    vid_w, vid_h, fps = 1920, 1080, 23.976
-    meta_row = con.execute(
-        "SELECT width, height, fps FROM movies m JOIN analysis_runs r ON m.movie_id = r.movie_id WHERE r.run_id=?",
-        (run_id,),
-    ).fetchone()
-    if meta_row and meta_row[0] and meta_row[1]:
-        vid_w, vid_h = int(meta_row[0]), int(meta_row[1])
-        if meta_row[2]:
-            fps = float(meta_row[2])
+    vid_w, vid_h, fps = _read_video_meta_from_cache(con, run_id)
 
     # Determine mask resolution from existing masks (or default 320x180)
     m_row = con.execute(
@@ -606,13 +637,26 @@ def post_stage3_gemma12b_second_opinion(
     }
 
     segments: list[list[tuple[Any, ...]]] = []
+    vlm_anchor_ts: list[float] = []
     for row in det_rows:
         if str(row[10]) in _VLM_DETECTORS:
+            vlm_anchor_ts.append(float(row[2]))
             continue
         if not segments or (float(row[2]) - float(segments[-1][-1][2])) > 2.5:
             segments.append([row])
         else:
             segments[-1].append(row)
+
+    # Also include confirmed genitalia/buttocks timestamps as active-scene anchors
+    try:
+        for r_anc in con.execute(
+            "SELECT timestamp_sec FROM nudity_detections WHERE run_id=? AND class_name != 'NIPPLE_EXPOSED'",
+            (run_id,),
+        ).fetchall():
+            vlm_anchor_ts.append(float(r_anc[0]))
+    except sqlite3.OperationalError:
+        pass
+    vlm_anchor_ts.sort()
 
     disputed_list = list(disputed_male_vetoes or [])
     if not segments and not disputed_list:
@@ -666,11 +710,18 @@ def post_stage3_gemma12b_second_opinion(
             if not verdicts or any("error" in v for v in verdicts):
                 continue
 
-            # Veto ONLY when ALL sampled frames unanimously agree no nipple is visible & clothed/male >= 0.90
+            # Inside +-20s of confirmed VLM/genitalia/buttocks nudity, require higher 0.95 certainty
+            # so dark/blood-painted/offset active-scene TPs (e.g. Rosemary's Baby 00:46:35) are never over-pruned!
+            seg_t0, seg_t1 = float(seg[0][2]), float(seg[-1][2])
+            idx_a = bisect.bisect_left(vlm_anchor_ts, seg_t0 - 20.0)
+            near_active = idx_a < len(vlm_anchor_ts) and vlm_anchor_ts[idx_a] <= seg_t1 + 20.0
+            req_clv_conf = max(0.95, float(cleavage_veto_min_conf)) if near_active else float(cleavage_veto_min_conf)
+
+            # Veto ONLY when ALL sampled frames unanimously agree no nipple is visible & clothed/male >= req_clv_conf
             unanimous_non_nude = all(
                 (not bool(v.get("visible_nipple_or_areola")))
                 and (bool(v.get("is_clothed_cleavage_or_non_nude")) or bool(v.get("is_shirtless_male")))
-                and float(v.get("confidence", 0.0)) >= cleavage_veto_min_conf
+                and float(v.get("confidence", 0.0)) >= req_clv_conf
                 for v in verdicts
             )
             if unanimous_non_nude:
@@ -723,15 +774,7 @@ def post_stage3_gemma12b_second_opinion(
                 )
 
         # Pass B: Disputed VLM_SHIRTLESS_MALE_VETO rescue inside active female-nudity scenes
-        vid_w, vid_h, fps = 1920, 1080, 23.976
-        meta_row = con.execute(
-            "SELECT width, height, fps FROM movies m JOIN analysis_runs r ON m.movie_id = r.movie_id WHERE r.run_id=?",
-            (run_id,),
-        ).fetchone()
-        if meta_row and meta_row[0] and meta_row[1]:
-            vid_w, vid_h = int(meta_row[0]), int(meta_row[1])
-            if meta_row[2]:
-                fps = float(meta_row[2])
+        vid_w, vid_h, fps = _read_video_meta_from_cache(con, run_id)
         m_row = con.execute(
             "SELECT mask_width, mask_height, blur_kernel, safety_dilation, feather FROM frame_masks WHERE run_id=? LIMIT 1",
             (run_id,),
