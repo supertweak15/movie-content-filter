@@ -4304,10 +4304,7 @@ def post_stage3_vlm_prune(
                 if (
                     dec.reason == "VLM_SHIRTLESS_MALE_VETO"
                     and cand["peak_class"] == "NIPPLE_EXPOSED"
-                    and (
-                        cand["det_count"] >= 5
-                        or _near_strong_nudity(cand["start_sec"], cand["end_sec"], guard_sec=25.0)
-                    )
+                    and _near_strong_nudity(cand["start_sec"], cand["end_sec"], guard_sec=25.0)
                     and cand.get("picks")
                 ):
                     pk0 = cand["picks"][0]
