@@ -62,6 +62,7 @@ def _run_phase1(args: argparse.Namespace) -> int:
     from .vlm_verifier import (
         post_stage3_combined_buttocks_and_rcb8x_scan,
     )
+    from .v29_second_opinion import post_stage3_rotated_supine_scan
 
     movie_path = Path(args.movie)
     qual_dir = Path(args.qual_dir)
@@ -135,9 +136,24 @@ def _run_phase1(args: argparse.Namespace) -> int:
     _write_worker_progress(
         qual_dir,
         1,
+        "Rotated Supine TRT Scan (90/180/270)",
+        97.0,
+        "Scanning dark-enhanced 90/180/270-deg rotated active scenes + +-60s tails",
+    )
+    supine_scan = post_stage3_rotated_supine_scan(
+        movie_path=movie_path,
+        cache_db=cache_db,
+        run_id=run_id,
+        extra_seed_timestamps=[float(h["timestamp_sec"]) for h in (bscan.get("buttocks_hits") or [])],
+        tail_expand_sec=60.0,
+        stride_sec=1.0,
+    )
+    _write_worker_progress(
+        qual_dir,
+        1,
         "Phase 1 Complete",
         100.0,
-        f"Buttocks={len(bscan.get('buttocks_hits', []))}, R_CB8x={len(rcb.get('candidates', []))} cands ({bscan.get('elapsed_sec', 0)}s)",
+        f"Buttocks={len(bscan.get('buttocks_hits', []))}, R_CB8x={len(rcb.get('candidates', []))}, Supine={len(supine_scan.get('candidates', []))} ({bscan.get('elapsed_sec', 0)}s)",
     )
 
     state: dict[str, Any] = {
@@ -147,6 +163,7 @@ def _run_phase1(args: argparse.Namespace) -> int:
         "cand_windows": [list(w) for w in cand_windows],
         "bscan": bscan,
         "rcb": rcb,
+        "supine": supine_scan,
         "stage1_3_sec": stage1_3_sec,
         "phase1_total_sec": round(time.perf_counter() - t0, 2),
     }
@@ -170,6 +187,10 @@ def _run_phase2(args: argparse.Namespace) -> int:
         post_stage3_verify_and_blur_buttocks,
         post_stage3_verify_genitalia_candidates,
         post_stage3_vlm_prune,
+    )
+    from .v29_second_opinion import (
+        post_stage3_gemma12b_second_opinion,
+        post_stage3_verify_rotated_supine,
     )
 
     movie_path = Path(args.movie)
@@ -330,6 +351,15 @@ def _run_phase2(args: argparse.Namespace) -> int:
                     for t in ((prune4.get("tracks") or []) + (prune.get("tracks") or []))
                     if "start_sec" in t and "end_sec" in t
                 ]
+                supine_ver = post_stage3_verify_rotated_supine(
+                    movie_path=movie_path,
+                    cache_db=db,
+                    run_id=rid,
+                    candidates=(p1.get("supine") or {}).get("candidates", []),
+                    vlm=vlm8,
+                    reader=reader,
+                    out_json=qual_dir / "supine-vlm-verified.json",
+                )
                 trec = post_stage3_targeted_vlm_recovery(
                     movie_path=movie_path,
                     cache_db=db,
@@ -425,6 +455,15 @@ def _run_phase2(args: argparse.Namespace) -> int:
                     for t in ((prune4.get("tracks") or []) + (prune.get("tracks") or []))
                     if "start_sec" in t and "end_sec" in t
                 ]
+                supine_ver = post_stage3_verify_rotated_supine(
+                    movie_path=movie_path,
+                    cache_db=db,
+                    run_id=rid,
+                    candidates=(p1.get("supine") or {}).get("candidates", []),
+                    vlm=vlm,
+                    reader=reader,
+                    out_json=qual_dir / "supine-vlm-verified.json",
+                )
                 trec = post_stage3_targeted_vlm_recovery(
                     movie_path=movie_path,
                     cache_db=db,
@@ -438,6 +477,22 @@ def _run_phase2(args: argparse.Namespace) -> int:
                     vetoed_intervals=vetoed_spans,
                     out_json=qual_dir / "vlm-targeted-recovery.json",
                 )
+        # Gemma-3-12B-it-abliterated second-opinion audit (runs ONLY after Qwen3-VL-8B unloads -> 100% VRAM free!)
+        _write_worker_progress(
+            qual_dir,
+            2,
+            "Gemma-3-12B Second-Opinion Audit",
+            92.0,
+            "Checking surviving NIPPLE_EXPOSED cleavage & disputed active-scene gender vetoes",
+        )
+        gemma_res = post_stage3_gemma12b_second_opinion(
+            movie_path=movie_path,
+            cache_db=db,
+            run_id=rid,
+            reader=reader,
+            disputed_male_vetoes=prune.get("disputed_male_vetoes") or [],
+            out_json=qual_dir / "gemma12b-second-opinion.json",
+        )
     mp = mp8
     _write_worker_progress(qual_dir, 2, "Phase 2 Complete", 100.0, f"Zoom8B +{trec['frames_added']}f; syncing final masks")
 
@@ -449,6 +504,13 @@ def _run_phase2(args: argparse.Namespace) -> int:
         "buttocks_ground": {"hits": bgnd["vlm_hits"], "frames_added": bgnd["frames_added"]},
         "rcb8x_vlm": {"checked": gver["checked"], "confirmed": gver["confirmed"], "frames_added": gver["frames_added"]},
         "zoom8b": {"hits": trec["hits"], "frames_added": trec["frames_added"]},
+        "supine_vlm": {"checked": supine_ver["checked"], "confirmed": supine_ver["confirmed"], "frames_added": supine_ver["frames_added"]},
+        "gemma12b": {
+            "checked_cleavage": gemma_res.get("checked_cleavage", 0),
+            "vetoed_cleavage": gemma_res.get("vetoed_cleavage", 0),
+            "checked_male_rescue": gemma_res.get("checked_male_rescue", 0),
+            "rescued_female": gemma_res.get("rescued_female", 0),
+        },
         "vlm_prune": {"checked": prune["checked"], "vetoed": prune["vetoed"]},
     }
     (qual_dir / "v29_phase2_state.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")

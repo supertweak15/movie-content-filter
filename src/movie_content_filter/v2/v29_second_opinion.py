@@ -1,0 +1,830 @@
+"""SafeVision v2.9 Second-Opinion VLM (Gemma-3-12B) & Rotation-Invariant Supine Recovery.
+
+Solves three hard edge cases that single-VLM + upright-YOLO pipelines miss:
+1. Clothed plunging cleavage / Renaissance gown FPs (e.g. Romeo and Juliet 00:41-00:51):
+   Gemma-3-12B-it-abliterated (Google SigLIP 896x896 vision encoder — distinct architecture
+   from Qwen3-VL-8B) inspects a 2-panel (full context + tight 384px macro crop) view of
+   surviving non-VLM NIPPLE_EXPOSED tracks to verify whether an actual bare nipple/areola
+   is visible vs. clothed cleavage above a neckline.
+2. Short-haired / supine female misclassified as shirtless male inside an active female-nudity
+   scene (e.g. Rosemary's Baby 00:46:20):
+   Disputed VLM_SHIRTLESS_MALE_VETO tracks within +-25s of confirmed female nudity get a
+   second-opinion gender check from Gemma-3-12B.
+3. Horizontal supine / upside-down bodies in dark scenes (e.g. Rosemary's Baby 00:46:02 &
+   00:47:33-00:47:39):
+   Phase 1 runs dark-enhanced 90/180/270-degree rotated EraX TensorRT inference at 1 FPS
+   across active nudity intervals expanded by +-60s (< 1s GPU time). Phase 2 verifies each
+   candidate with Qwen3-VL-8B on the UPRIGHT-rotated frame before inverse-rotating masks back.
+"""
+
+from __future__ import annotations
+
+import base64
+import bisect
+import json
+import os
+import sqlite3
+import time
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+
+from .cache import encode_mask_zlib_bits
+from .clip_verifier import enhance_dark_bgr
+
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
+DEFAULT_GEMMA12B_MODEL_PATH = (
+    PROJECT_ROOT / "models" / "vlm" / "mlabonne_gemma-3-12b-it-abliterated-Q4_K_M.gguf"
+)
+DEFAULT_GEMMA12B_MMPROJ_PATH = (
+    PROJECT_ROOT / "models" / "vlm" / "mmproj-mlabonne_gemma-3-12b-it-abliterated-f16.gguf"
+)
+DEFAULT_ERAX_TRT_ENGINE = (
+    PROJECT_ROOT / "models" / "trt" / "erax_nsfw_yolo11m_fp16_s512_b32.engine"
+)
+
+
+def resolve_gemma12b_vlm_paths(
+    model_path: Path | str | None = None,
+    mmproj_path: Path | str | None = None,
+) -> tuple[Path | None, Path | None]:
+    """Return (model_path, mmproj_path) for Gemma-3-12B-it-abliterated if installed, else (None, None)."""
+    mp = Path(model_path or os.environ.get("SAFEVISION_GEMMA12B_MODEL") or DEFAULT_GEMMA12B_MODEL_PATH)
+    mmp = Path(mmproj_path or os.environ.get("SAFEVISION_GEMMA12B_MMPROJ") or DEFAULT_GEMMA12B_MMPROJ_PATH)
+    if mp.is_file() and mmp.is_file():
+        return mp, mmp
+    return None, None
+
+
+# ---------------------------------------------------------------------------
+# Rotation-invariant geometry helpers (90 / 180 / 270 degrees clockwise)
+# ---------------------------------------------------------------------------
+
+def rotate_frame_cw(frame_bgr: np.ndarray, deg: int) -> np.ndarray:
+    """Rotate a BGR frame clockwise by 0, 90, 180, or 270 degrees."""
+    d = int(deg) % 360
+    if d == 90:
+        return cv2.rotate(frame_bgr, cv2.ROTATE_90_CLOCKWISE)
+    if d == 180:
+        return cv2.rotate(frame_bgr, cv2.ROTATE_180)
+    if d == 270:
+        return cv2.rotate(frame_bgr, cv2.ROTATE_90_COUNTERCLOCKWISE)
+    return frame_bgr
+
+
+def inverse_rotate_box(
+    box: list[float] | tuple[float, float, float, float],
+    orig_w: int,
+    orig_h: int,
+    deg: int,
+) -> list[float]:
+    """Map [x1, y1, x2, y2] from a CW-rotated image back to original (orig_w, orig_h) coordinates."""
+    x1, y1, x2, y2 = float(box[0]), float(box[1]), float(box[2]), float(box[3])
+    d = int(deg) % 360
+    if d == 0:
+        ox1, oy1, ox2, oy2 = x1, y1, x2, y2
+    elif d == 90:
+        # CW 90: (x, y) -> (orig_h - 1 - y, x)  ==>  inv: orig_x = y_rot, orig_y = orig_h - x_rot
+        ox1, ox2 = min(y1, y2), max(y1, y2)
+        oy1, oy2 = min(orig_h - x1, orig_h - x2), max(orig_h - x1, orig_h - x2)
+    elif d == 180:
+        # 180: (x, y) -> (orig_w - x, orig_h - y)
+        ox1, ox2 = min(orig_w - x1, orig_w - x2), max(orig_w - x1, orig_w - x2)
+        oy1, oy2 = min(orig_h - y1, orig_h - y2), max(orig_h - y1, orig_h - y2)
+    elif d == 270:
+        # CW 270 (CCW 90): (x, y) -> (y, orig_w - 1 - x)  ==>  inv: orig_x = orig_w - y_rot, orig_y = x_rot
+        ox1, ox2 = min(orig_w - y1, orig_w - y2), max(orig_w - y1, orig_w - y2)
+        oy1, oy2 = min(x1, x2), max(x1, x2)
+    else:
+        raise ValueError(f"Unsupported rotation angle: {deg}")
+
+    ox1 = max(0.0, min(float(orig_w), ox1))
+    oy1 = max(0.0, min(float(orig_h), oy1))
+    ox2 = max(ox1 + 1.0, min(float(orig_w), ox2))
+    oy2 = max(oy1 + 1.0, min(float(orig_h), oy2))
+    return [round(ox1, 1), round(oy1, 1), round(ox2, 1), round(oy2, 1)]
+
+
+def _merge_intervals(intervals: list[tuple[float, float]], gap_sec: float = 2.0) -> list[tuple[float, float]]:
+    if not intervals:
+        return []
+    srt = sorted((min(a, b), max(a, b)) for a, b in intervals)
+    out = [srt[0]]
+    for a, b in srt[1:]:
+        if a <= out[-1][1] + gap_sec:
+            out[-1] = (out[-1][0], max(out[-1][1], b))
+        else:
+            out.append((a, b))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Phase 1: Rotation-Invariant Supine / Upside-Down EraX TRT Scan
+# ---------------------------------------------------------------------------
+
+def post_stage3_rotated_supine_scan(
+    *,
+    movie_path: Path,
+    cache_db: Path,
+    run_id: str,
+    extra_seed_timestamps: list[float] | tuple[float, ...] = (),
+    tail_expand_sec: float = 60.0,
+    stride_sec: float = 1.0,
+    nipple_conf: float = 0.38,
+    genitalia_conf: float = 0.45,
+    max_scan_frames: int = 360,
+    engine_path: Path = DEFAULT_ERAX_TRT_ENGINE,
+) -> dict[str, Any]:
+    """Scan dark-enhanced 90/180/270-deg rotated frames across active nudity scenes + +-60s tails.
+
+    Recovers horizontal supine and upside-down POV nudity (e.g. Rosemary's Baby 00:46:02 &
+    00:47:33-00:47:39) that upright YOLO misses, in ~1 second via TensorRT FP16 batch=32.
+    """
+    t0 = time.perf_counter()
+    if not engine_path.is_file():
+        return {"scanned_frames": 0, "candidates": [], "elapsed_sec": 0.0, "reason": "no_erax_trt"}
+
+    con = sqlite3.connect(str(cache_db), timeout=30)
+    det_ts = [
+        float(r[0])
+        for r in con.execute(
+            "SELECT timestamp_sec FROM nudity_detections WHERE run_id=? ORDER BY timestamp_sec ASC",
+            (run_id,),
+        ).fetchall()
+    ]
+    mask_ts = sorted(
+        float(r[0])
+        for r in con.execute(
+            "SELECT timestamp_sec FROM frame_masks WHERE run_id=? ORDER BY timestamp_sec ASC",
+            (run_id,),
+        ).fetchall()
+    )
+    con.close()
+
+    all_seeds = sorted(det_ts + [float(x) for x in extra_seed_timestamps])
+    if not all_seeds:
+        return {"scanned_frames": 0, "candidates": [], "elapsed_sec": 0.0}
+
+    raw_intervals = [(max(0.0, s - tail_expand_sec), s + tail_expand_sec) for s in all_seeds]
+    expanded = _merge_intervals(raw_intervals, gap_sec=4.0)
+
+    # Sample at stride_sec, skipping timestamps already covered by an existing mask within +-0.5s
+    sample_ts: list[float] = []
+    for a, b in expanded:
+        t = a
+        while t <= b and len(sample_ts) < max_scan_frames:
+            idx = bisect.bisect_left(mask_ts, t - 0.5)
+            already_covered = idx < len(mask_ts) and mask_ts[idx] <= t + 0.5
+            if not already_covered:
+                sample_ts.append(round(t, 2))
+            t += stride_sec
+
+    if not sample_ts:
+        return {"scanned_frames": 0, "candidates": [], "elapsed_sec": round(time.perf_counter() - t0, 2)}
+
+    from .vlm_verifier import _ReusedAvFrameReader
+
+    # Use ultralytics YOLO with TensorRT engine (same loader used across SafeVision)
+    try:
+        from ultralytics import YOLO
+    except Exception as exc:
+        return {"scanned_frames": 0, "candidates": [], "elapsed_sec": 0.0, "error": str(exc)}
+
+    # EraX class mapping (0=ANUS, 1=GENITALIA, 2=NIPPLE, 3=PENIS, 4=MAKE_LOVE)
+    _ERAX_CLASS_MAP = {
+        0: "ANUS_EXPOSED",
+        1: "FEMALE_GENITALIA_EXPOSED",
+        2: "NIPPLE_EXPOSED",
+        3: "MALE_GENITALIA_EXPOSED",
+    }
+
+    model = YOLO(str(engine_path), task="detect")
+    raw_hits: list[dict[str, Any]] = []
+    orig_w, orig_h = 0, 0
+    try:
+        with _ReusedAvFrameReader(movie_path) as reader:
+            # Grab frames once, then run 3 rotated batches (90, 180, 270)
+            frames: list[tuple[float, np.ndarray]] = []
+            for ts in sample_ts:
+                fr = reader.grab(ts)
+                if fr is not None:
+                    if orig_w == 0:
+                        orig_h, orig_w = fr.shape[:2]
+                    lm = float(np.mean(fr[::8, ::8]))
+                    enh = enhance_dark_bgr(fr) if (2.0 <= lm < 70.0) else fr
+                    frames.append((ts, enh))
+
+        for deg in (90, 180, 270):
+            rot_imgs = [rotate_frame_cw(fr, deg) for _, fr in frames]
+            for b_start in range(0, len(rot_imgs), 32):
+                batch_imgs = rot_imgs[b_start : b_start + 32]
+                batch_ts = [frames[b_start + i][0] for i in range(len(batch_imgs))]
+                preds = model.predict(
+                    batch_imgs,
+                    imgsz=512,
+                    conf=min(nipple_conf, genitalia_conf),
+                    verbose=False,
+                )
+                for ts_val, res in zip(batch_ts, preds):
+                    boxes = res.boxes
+                    if boxes is None or len(boxes) == 0:
+                        continue
+                    xyxy = boxes.xyxy.cpu().numpy()
+                    confs = boxes.conf.cpu().numpy()
+                    clss = boxes.cls.cpu().numpy().astype(int)
+                    for bx, cf, ci in zip(xyxy, confs, clss):
+                        cname = _ERAX_CLASS_MAP.get(int(ci))
+                        if not cname:
+                            continue
+                        min_c = nipple_conf if cname == "NIPPLE_EXPOSED" else genitalia_conf
+                        if float(cf) < min_c:
+                            continue
+                        rot_box = [round(float(v), 1) for v in bx]
+                        orig_box = inverse_rotate_box(rot_box, orig_w, orig_h, deg)
+                        raw_hits.append(
+                            {
+                                "timestamp_sec": ts_val,
+                                "rot_deg": deg,
+                                "class_name": cname,
+                                "conf": round(float(cf), 4),
+                                "rot_box": rot_box,
+                                "orig_box": orig_box,
+                            }
+                        )
+    finally:
+        del model
+        try:
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+
+    # Cluster hits within <= 2.5s into candidate events (keep peak rotation per cluster)
+    raw_hits.sort(key=lambda h: h["timestamp_sec"])
+    clusters: list[list[dict[str, Any]]] = []
+    for h in raw_hits:
+        if not clusters or (h["timestamp_sec"] - clusters[-1][-1]["timestamp_sec"]) > 2.5:
+            clusters.append([h])
+        else:
+            clusters[-1].append(h)
+
+    candidates: list[dict[str, Any]] = []
+    for cl in clusters:
+        peak = max(cl, key=lambda h: float(h["conf"]))
+        candidates.append(
+            {
+                "start_sec": cl[0]["timestamp_sec"],
+                "end_sec": cl[-1]["timestamp_sec"],
+                "peak": peak,
+                "hits": cl,
+            }
+        )
+
+    return {
+        "scanned_frames": len(sample_ts),
+        "raw_hits": len(raw_hits),
+        "candidates": candidates,
+        "elapsed_sec": round(time.perf_counter() - t0, 2),
+    }
+
+
+def post_stage3_verify_rotated_supine(
+    *,
+    movie_path: Path,
+    cache_db: Path,
+    run_id: str,
+    candidates: list[dict[str, Any]],
+    vlm: Any,
+    reader: Any,
+    min_admit_confidence: float = 0.85,
+    pad_sec: float = 0.65,
+    out_json: Path | None = None,
+) -> dict[str, Any]:
+    """Verify rotated supine candidates with Qwen3-VL-8B on the UPRIGHT-rotated frame."""
+    t0 = time.perf_counter()
+    if not candidates or vlm is None:
+        return {"checked": 0, "confirmed": 0, "frames_added": 0, "elapsed_sec": 0.0, "events": []}
+
+    con = sqlite3.connect(str(cache_db), timeout=30)
+    vid_w, vid_h, fps = 1920, 1080, 23.976
+    meta_row = con.execute(
+        "SELECT width, height, fps FROM movies m JOIN analysis_runs r ON m.movie_id = r.movie_id WHERE r.run_id=?",
+        (run_id,),
+    ).fetchone()
+    if meta_row and meta_row[0] and meta_row[1]:
+        vid_w, vid_h = int(meta_row[0]), int(meta_row[1])
+        if meta_row[2]:
+            fps = float(meta_row[2])
+
+    # Determine mask resolution from existing masks (or default 320x180)
+    m_row = con.execute(
+        "SELECT mask_width, mask_height, blur_kernel, safety_dilation, feather FROM frame_masks WHERE run_id=? LIMIT 1",
+        (run_id,),
+    ).fetchone()
+    mask_w, mask_h = (int(m_row[0]), int(m_row[1])) if m_row else (320, max(180, int(round(320 * vid_h / max(1, vid_w)))))
+    blur_k = int(m_row[2]) if m_row else 401
+    dil_px = int(m_row[3]) if m_row else 18
+    fth_px = int(m_row[4]) if m_row else 12
+
+    max_tid_row = con.execute(
+        "SELECT COALESCE(MAX(track_id), 0) FROM nudity_detections WHERE run_id=?",
+        (run_id,),
+    ).fetchone()
+    next_tid = int(max_tid_row[0] or 0) + 1
+
+    confirmed = 0
+    frames_added = 0
+    events_log: list[dict[str, Any]] = []
+    sx = float(mask_w) / max(1.0, float(vid_w))
+    sy = float(mask_h) / max(1.0, float(vid_h))
+
+    for cand in candidates:
+        pk = cand["peak"]
+        fr = reader.grab(float(pk["timestamp_sec"]))
+        if fr is None:
+            continue
+        lm = float(np.mean(fr[::8, ::8]))
+        fr_enh = enhance_dark_bgr(fr) if (2.0 <= lm < 70.0) else fr
+        rot_fr = rotate_frame_cw(fr_enh, int(pk["rot_deg"]))
+        v = vlm.verify_frame(
+            rot_fr,
+            pk["rot_box"],
+            det_class=str(pk["class_name"]),
+            conf=float(pk["conf"]),
+        )
+        admitted = bool(
+            v.is_exposed
+            and (not v.is_clothed_or_non_nude)
+            and (not v.is_shirtless_male)
+            and (not v.is_uncertain)
+            and (not v.error)
+            and float(v.confidence) >= min_admit_confidence
+        )
+        events_log.append(
+            {
+                "start_sec": cand["start_sec"],
+                "end_sec": cand["end_sec"],
+                "peak_sec": pk["timestamp_sec"],
+                "rot_deg": pk["rot_deg"],
+                "class_name": pk["class_name"],
+                "yolo_conf": pk["conf"],
+                "vlm_conf": round(float(v.confidence), 3),
+                "vlm_exposed": bool(v.is_exposed),
+                "vlm_reason": v.reason,
+                "status": "confirmed" if admitted else "rejected",
+            }
+        )
+        if not admitted:
+            continue
+
+        confirmed += 1
+        tid = next_tid
+        next_tid += 1
+        hits = cand.get("hits") or [pk]
+        for h in hits:
+            ts = float(h["timestamp_sec"])
+            fi = int(round(ts * fps))
+            bx = h["orig_box"]
+            con.execute(
+                "INSERT INTO nudity_detections (run_id, frame_index, timestamp_sec, detector, class_name, confidence, x0, y0, x1, y1, track_id) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (run_id, fi, ts, "erax_rotated_supine_vlm", str(h["class_name"]), float(h["conf"]), bx[0], bx[1], bx[2], bx[3], tid),
+            )
+
+        # Write smooth frame_masks across [start_sec - pad_sec, end_sec + pad_sec] using union of cluster boxes
+        t_start = max(0.0, float(cand["start_sec"]) - pad_sec)
+        t_end = float(cand["end_sec"]) + pad_sec
+        f_start = int(round(t_start * fps))
+        f_end = int(round(t_end * fps))
+        # Build union mask in mask coords with 25% safety padding
+        m_arr = np.zeros((mask_h, mask_w), dtype=np.bool_)
+        for h in hits:
+            x0, y0, x1, y1 = h["orig_box"]
+            bw, bh = max(24.0, x1 - x0), max(24.0, y1 - y0)
+            mx0 = max(0, int(round((x0 - 0.25 * bw) * sx)))
+            my0 = max(0, int(round((y0 - 0.25 * bh) * sy)))
+            mx1 = min(mask_w, max(mx0 + 2, int(round((x1 + 0.25 * bw) * sx))))
+            my1 = min(mask_h, max(my0 + 2, int(round((y1 + 0.25 * bh) * sy))))
+            m_arr[my0:my1, mx0:mx1] = True
+        if not np.any(m_arr):
+            continue
+        blob, _, _, ubox = encode_mask_zlib_bits(m_arr)
+        for fi in range(f_start, f_end + 1):
+            ts_f = fi / fps
+            pts_ms = int(round(ts_f * 1000.0))
+            ex_row = con.execute(
+                "SELECT 1 FROM frame_masks WHERE run_id=? AND frame_index=?",
+                (run_id, fi),
+            ).fetchone()
+            if ex_row is None:
+                con.execute(
+                    "INSERT INTO frame_masks (run_id, frame_index, pts_ms, timestamp_sec, mask_width, mask_height, "
+                    "mask_encoding, mask_zlib_bits, union_x0, union_y0, union_x1, union_y1, blur_kernel, safety_dilation, feather, track_ids_csv) "
+                    "VALUES (?, ?, ?, ?, ?, ?, 'zlib_packbits', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (run_id, fi, pts_ms, ts_f, mask_w, mask_h, blob, ubox[0], ubox[1], ubox[2], ubox[3], blur_k, dil_px, fth_px, str(tid)),
+                )
+                frames_added += 1
+
+    con.commit()
+    con.close()
+    res = {
+        "checked": len(candidates),
+        "confirmed": confirmed,
+        "frames_added": frames_added,
+        "elapsed_sec": round(time.perf_counter() - t0, 2),
+        "events": events_log,
+    }
+    if out_json is not None:
+        out_json.write_text(json.dumps(res, indent=2), encoding="utf-8")
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Phase 2B: Gemma-3-12B Second-Opinion Verifier (Cleavage-vs-Nipple + Gender)
+# ---------------------------------------------------------------------------
+
+_GEMMA_CLEAVAGE_SYSTEM_PROMPT = (
+    "You are an ultra-precise movie content-filtering visual auditor. "
+    "You inspect a 2-panel image: LEFT shows full scene context with a red box; "
+    "RIGHT shows a tight high-resolution zoom of the exact red box. "
+    "Respond ONLY with valid JSON: "
+    '{"visible_nipple_or_areola": boolean, "is_clothed_cleavage_or_non_nude": boolean, '
+    '"is_shirtless_male": boolean, "confidence": float_0_to_1, "reason": "short phrase"}. '
+    "CRITICAL RULES:\n"
+    "1. visible_nipple_or_areola is TRUE ONLY if an actual bare female nipple/areola or fully unclothed bare female breast is physically visible inside the red box.\n"
+    "2. Plunging necklines, Renaissance/period gowns, corsets, low-cut dresses, bikinis, bras, and upper-chest cleavage where the nipple/areola is covered by fabric MUST have visible_nipple_or_areola=false and is_clothed_cleavage_or_non_nude=true.\n"
+    "3. Bare shirtless men MUST have visible_nipple_or_areola=false and is_shirtless_male=true.\n"
+    "4. If genuinely blurry/dark/ambiguous, set confidence <= 0.70."
+)
+
+_GEMMA_GENDER_RESCUE_SYSTEM_PROMPT = (
+    "You are an ultra-precise movie content-filtering visual auditor. "
+    "An earlier model thought the bare chest inside the red box belonged to a shirtless man, "
+    "but this frame occurs inside an active female-nudity scene. "
+    "Note that adult women may have very short pixie haircuts or be lying flat on their back (supine). "
+    "Respond ONLY with valid JSON: "
+    '{"is_adult_female": boolean, "visible_nipple_or_areola": boolean, "is_shirtless_male": boolean, '
+    '"confidence": float_0_to_1, "reason": "short phrase"}.'
+)
+
+
+def _build_two_panel_macro_jpeg(
+    frame_bgr: np.ndarray,
+    box: list[float],
+    *,
+    panel_size: int = 384,
+    jpeg_quality: int = 88,
+) -> bytes | None:
+    """Create side-by-side [context with red box | tight 2.2x zoomed macro crop] JPEG."""
+    h, w = frame_bgr.shape[:2]
+    x1, y1, x2, y2 = [float(v) for v in box]
+    bw, bh = max(16.0, x2 - x1), max(16.0, y2 - y1)
+    cx, cy = 0.5 * (x1 + x2), 0.5 * (y1 + y2)
+
+    # Left panel: full frame resized with red box
+    ctx = frame_bgr.copy()
+    cv2.rectangle(
+        ctx,
+        (max(0, int(round(x1))), max(0, int(round(y1)))),
+        (min(w - 1, int(round(x2))), min(h - 1, int(round(y2)))),
+        (0, 0, 255),
+        max(2, int(round(max(w, h) / 480.0))),
+    )
+    scale = float(panel_size) / float(max(1, max(w, h)))
+    lw, lh = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
+    left = np.zeros((panel_size, panel_size, 3), dtype=np.uint8)
+    ly0 = (panel_size - lh) // 2
+    lx0 = (panel_size - lw) // 2
+    left[ly0 : ly0 + lh, lx0 : lx0 + lw] = cv2.resize(ctx, (lw, lh), interpolation=cv2.INTER_AREA)
+
+    # Right panel: tight 2.2x padded square crop centered on box
+    side = max(bw, bh) * 2.2
+    side = max(side, 96.0)
+    rx0 = max(0, int(round(cx - 0.5 * side)))
+    ry0 = max(0, int(round(cy - 0.5 * side)))
+    rx1 = min(w, int(round(cx + 0.5 * side)))
+    ry1 = min(h, int(round(cy + 0.5 * side)))
+    crop = frame_bgr[ry0:ry1, rx0:rx1].copy()
+    if crop.size == 0:
+        return None
+    # Draw tight box inside crop
+    cv2.rectangle(
+        crop,
+        (max(0, int(round(x1 - rx0))), max(0, int(round(y1 - ry0)))),
+        (min(crop.shape[1] - 1, int(round(x2 - rx0))), min(crop.shape[0] - 1, int(round(y2 - ry0)))),
+        (0, 0, 255),
+        2,
+    )
+    right = cv2.resize(crop, (panel_size, panel_size), interpolation=cv2.INTER_CUBIC)
+    combo = np.concatenate([left, right], axis=1)
+    ok, buf = cv2.imencode(".jpg", combo, [int(cv2.IMWRITE_JPEG_QUALITY), int(jpeg_quality)])
+    return buf.tobytes() if ok else None
+
+
+def _query_vlm_json(vlm: Any, jpeg_bytes: bytes, system_prompt: str, user_prompt: str) -> dict[str, Any]:
+    """Query an already-started LlamaServerVlmVerifier endpoint and parse JSON response."""
+    if not vlm._ensure_started():
+        return {"error": "vlm_unavailable"}
+    b64 = base64.b64encode(jpeg_bytes).decode("ascii")
+    payload = {
+        "model": "local-vlm",
+        "temperature": 0.0,
+        "max_tokens": 180,
+        "response_format": {"type": "json_object"},
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                    {"type": "text", "text": user_prompt},
+                ],
+            },
+        ],
+    }
+    req = urllib.request.Request(
+        f"{vlm._active_url}/v1/chat/completions",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=getattr(vlm, "request_timeout_sec", 60.0)) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+        content = str(body["choices"][0]["message"]["content"]).strip()
+        s_i = content.find("{")
+        e_i = content.rfind("}")
+        if s_i < 0 or e_i <= s_i:
+            return {"error": "no_json", "raw": content[:120]}
+        return json.loads(content[s_i : e_i + 1])
+    except Exception as exc:
+        return {"error": f"{type(exc).__name__}: {exc}"}
+
+
+def post_stage3_gemma12b_second_opinion(
+    *,
+    movie_path: Path,
+    cache_db: Path,
+    run_id: str,
+    reader: Any,
+    vlm: Any | None = None,
+    disputed_male_vetoes: list[dict[str, Any]] | None = None,
+    cleavage_veto_min_conf: float = 0.90,
+    female_rescue_min_conf: float = 0.85,
+    out_json: Path | None = None,
+) -> dict[str, Any]:
+    """Run Gemma-3-12B-it-abliterated second-opinion audit on surviving NIPPLE_EXPOSED tracks
+    and disputed active-scene VLM_SHIRTLESS_MALE_VETO tracks.
+
+    Gracefully no-ops if Gemma-3-12B GGUF is not installed.
+    """
+    t0 = time.perf_counter()
+    con = sqlite3.connect(str(cache_db), timeout=30)
+    # 1. Gather surviving non-VLM Stage-3 NIPPLE_EXPOSED segments
+    try:
+        det_rows = con.execute(
+            "SELECT id, frame_index, timestamp_sec, class_name, confidence, x0, y0, x1, y1, track_id, detector "
+            "FROM nudity_detections WHERE run_id=? AND class_name='NIPPLE_EXPOSED' ORDER BY timestamp_sec ASC",
+            (run_id,),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        con.close()
+        return {"checked_cleavage": 0, "vetoed_cleavage": 0, "checked_male_rescue": 0, "rescued_female": 0, "elapsed_sec": 0.0}
+
+    _VLM_DETECTORS = {
+        "qwen3_vl_ground",
+        "qwen3_vl_8b_ground",
+        "qwen3_vl_buttocks_ground",
+        "qwen3_vl_targeted_recovery",
+        "trt640m_buttocks_vlm_verified",
+        "adetailer_cb8x_vlm_verified",
+        "erax_rotated_supine_vlm",
+    }
+
+    segments: list[list[tuple[Any, ...]]] = []
+    for row in det_rows:
+        if str(row[10]) in _VLM_DETECTORS:
+            continue
+        if not segments or (float(row[2]) - float(segments[-1][-1][2])) > 2.5:
+            segments.append([row])
+        else:
+            segments[-1].append(row)
+
+    disputed_list = list(disputed_male_vetoes or [])
+    if not segments and not disputed_list:
+        con.close()
+        return {"checked_cleavage": 0, "vetoed_cleavage": 0, "checked_male_rescue": 0, "rescued_female": 0, "elapsed_sec": 0.0}
+
+    own_vlm = vlm is None
+    if own_vlm:
+        mp, mmp = resolve_gemma12b_vlm_paths()
+        if mp is None or mmp is None:
+            con.close()
+            return {"status": "NOT_INSTALLED", "checked_cleavage": 0, "vetoed_cleavage": 0, "checked_male_rescue": 0, "rescued_female": 0, "elapsed_sec": 0.0}
+        from .vlm_verifier import LlamaServerVlmVerifier
+        vlm = LlamaServerVlmVerifier(
+            model_path=mp,
+            mmproj_path=mmp,
+            n_gpu_layers=99,
+            offload_mmproj=True,
+            ctx_size=2048,
+            parallel=2,
+        )
+
+    vetoed_cleavage: list[dict[str, Any]] = []
+    rescued_female: list[dict[str, Any]] = []
+    all_vetoed_tids: set[str] = set()
+
+    try:
+        # Pass A: Tight 2-panel macro cleavage-vs-nipple audit
+        for seg in segments:
+            peak = max(seg, key=lambda r: float(r[4]))
+            farthest = max(seg, key=lambda r: abs(float(r[2]) - float(peak[2])))
+            picks = [peak] if peak[0] == farthest[0] else [peak, farthest]
+            verdicts: list[dict[str, Any]] = []
+            for pk in picks:
+                fr = reader.grab(float(pk[2]))
+                if fr is None:
+                    continue
+                lm = float(np.mean(fr[::8, ::8]))
+                fr_enh = enhance_dark_bgr(fr) if (3.0 <= lm < 65.0) else fr
+                jpg = _build_two_panel_macro_jpeg(fr_enh, [float(pk[5]), float(pk[6]), float(pk[7]), float(pk[8])])
+                if jpg is None:
+                    continue
+                v = _query_vlm_json(
+                    vlm,
+                    jpg,
+                    _GEMMA_CLEAVAGE_SYSTEM_PROMPT,
+                    "Inspect the red box in both panels. Is an actual bare female nipple/areola visible, or is this clothed cleavage / dress neckline / shirtless male / non-nude?",
+                )
+                verdicts.append(v)
+
+            if not verdicts or any("error" in v for v in verdicts):
+                continue
+
+            # Veto ONLY when ALL sampled frames unanimously agree no nipple is visible & clothed/male >= 0.90
+            unanimous_non_nude = all(
+                (not bool(v.get("visible_nipple_or_areola")))
+                and (bool(v.get("is_clothed_cleavage_or_non_nude")) or bool(v.get("is_shirtless_male")))
+                and float(v.get("confidence", 0.0)) >= cleavage_veto_min_conf
+                for v in verdicts
+            )
+            if unanimous_non_nude:
+                tids = sorted({int(r[9]) for r in seg if r[9] is not None})
+                all_vetoed_tids.update(str(t) for t in tids)
+                if tids:
+                    ph = ",".join("?" for _ in tids)
+                    con.execute(
+                        f"DELETE FROM nudity_detections WHERE run_id=? AND track_id IN ({ph})",
+                        [run_id] + tids,
+                    )
+                vetoed_cleavage.append(
+                    {
+                        "start_sec": round(float(seg[0][2]), 2),
+                        "end_sec": round(float(seg[-1][2]), 2),
+                        "det_count": len(seg),
+                        "max_conf": round(max(float(r[4]) for r in seg), 4),
+                        "gemma_conf": round(min(float(v.get("confidence", 0.0)) for v in verdicts), 3),
+                        "gemma_reasons": [str(v.get("reason", "")) for v in verdicts],
+                    }
+                )
+
+        # Clean up orphan frame_masks for any newly vetoed cleavage tracks
+        if all_vetoed_tids:
+            rem_det_ts = sorted(
+                float(r[0])
+                for r in con.execute(
+                    "SELECT timestamp_sec FROM nudity_detections WHERE run_id=?",
+                    (run_id,),
+                ).fetchall()
+            )
+            all_fm = con.execute(
+                "SELECT frame_index, timestamp_sec, track_ids_csv FROM frame_masks WHERE run_id=?",
+                (run_id,),
+            ).fetchall()
+            del_fis: list[int] = []
+            for fi_m, ts_m, tcsv in all_fm:
+                rtids = {t.strip() for t in str(tcsv or "").split(",") if t.strip()}
+                if rtids and rtids.issubset(all_vetoed_tids):
+                    del_fis.append(int(fi_m))
+                elif rem_det_ts:
+                    t_val = float(ts_m)
+                    idx_b = bisect.bisect_left(rem_det_ts, t_val - 3.0)
+                    if idx_b >= len(rem_det_ts) or rem_det_ts[idx_b] > t_val + 3.0:
+                        del_fis.append(int(fi_m))
+            if del_fis:
+                con.executemany(
+                    "DELETE FROM frame_masks WHERE run_id=? AND frame_index=?",
+                    [(run_id, fi_m) for fi_m in del_fis],
+                )
+
+        # Pass B: Disputed VLM_SHIRTLESS_MALE_VETO rescue inside active female-nudity scenes
+        vid_w, vid_h, fps = 1920, 1080, 23.976
+        meta_row = con.execute(
+            "SELECT width, height, fps FROM movies m JOIN analysis_runs r ON m.movie_id = r.movie_id WHERE r.run_id=?",
+            (run_id,),
+        ).fetchone()
+        if meta_row and meta_row[0] and meta_row[1]:
+            vid_w, vid_h = int(meta_row[0]), int(meta_row[1])
+            if meta_row[2]:
+                fps = float(meta_row[2])
+        m_row = con.execute(
+            "SELECT mask_width, mask_height, blur_kernel, safety_dilation, feather FROM frame_masks WHERE run_id=? LIMIT 1",
+            (run_id,),
+        ).fetchone()
+        mask_w, mask_h = (int(m_row[0]), int(m_row[1])) if m_row else (320, max(180, int(round(320 * vid_h / max(1, vid_w)))))
+        blur_k = int(m_row[2]) if m_row else 401
+        dil_px = int(m_row[3]) if m_row else 18
+        fth_px = int(m_row[4]) if m_row else 12
+        sx = float(mask_w) / max(1.0, float(vid_w))
+        sy = float(mask_h) / max(1.0, float(vid_h))
+        max_tid_row = con.execute(
+            "SELECT COALESCE(MAX(track_id), 0) FROM nudity_detections WHERE run_id=?",
+            (run_id,),
+        ).fetchone()
+        next_tid = int(max_tid_row[0] or 0) + 1
+
+        for dm in disputed_list:
+            pk_ts = float(dm["peak_sec"])
+            pk_box = [float(v) for v in dm["peak_box"]]
+            fr = reader.grab(pk_ts)
+            if fr is None:
+                continue
+            lm = float(np.mean(fr[::8, ::8]))
+            fr_enh = enhance_dark_bgr(fr) if (3.0 <= lm < 65.0) else fr
+            jpg = _build_two_panel_macro_jpeg(fr_enh, pk_box)
+            if jpg is None:
+                continue
+            v = _query_vlm_json(
+                vlm,
+                jpg,
+                _GEMMA_GENDER_RESCUE_SYSTEM_PROMPT,
+                "Is the bare-chested person in the red box an adult FEMALE (including short-haired/supine women) or an adult MALE?",
+            )
+            if "error" in v:
+                continue
+            if (
+                bool(v.get("is_adult_female"))
+                and bool(v.get("visible_nipple_or_areola"))
+                and (not bool(v.get("is_shirtless_male")))
+                and float(v.get("confidence", 0.0)) >= female_rescue_min_conf
+            ):
+                tid = next_tid
+                next_tid += 1
+                t0_r = float(dm["start_sec"])
+                t1_r = float(dm["end_sec"])
+                fi_pk = int(round(pk_ts * fps))
+                con.execute(
+                    "INSERT INTO nudity_detections (run_id, frame_index, timestamp_sec, detector, class_name, confidence, x0, y0, x1, y1, track_id) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (run_id, fi_pk, pk_ts, "gemma12b_female_rescue", "NIPPLE_EXPOSED", float(dm.get("max_conf", 0.7)), pk_box[0], pk_box[1], pk_box[2], pk_box[3], tid),
+                )
+                x0, y0, x1, y1 = pk_box
+                bw, bh = max(24.0, x1 - x0), max(24.0, y1 - y0)
+                m_arr = np.zeros((mask_h, mask_w), dtype=np.bool_)
+                mx0 = max(0, int(round((x0 - 0.30 * bw) * sx)))
+                my0 = max(0, int(round((y0 - 0.30 * bh) * sy)))
+                mx1 = min(mask_w, max(mx0 + 2, int(round((x1 + 0.30 * bw) * sx))))
+                my1 = min(mask_h, max(my0 + 2, int(round((y1 + 0.30 * bh) * sy))))
+                m_arr[my0:my1, mx0:mx1] = True
+                if np.any(m_arr):
+                    blob, _, _, ubox = encode_mask_zlib_bits(m_arr)
+                    for fi in range(int(round(max(0.0, t0_r - 0.3) * fps)), int(round((t1_r + 0.3) * fps)) + 1):
+                        ts_f = fi / fps
+                        if con.execute("SELECT 1 FROM frame_masks WHERE run_id=? AND frame_index=?", (run_id, fi)).fetchone() is None:
+                            con.execute(
+                                "INSERT INTO frame_masks (run_id, frame_index, pts_ms, timestamp_sec, mask_width, mask_height, "
+                                "mask_encoding, mask_zlib_bits, union_x0, union_y0, union_x1, union_y1, blur_kernel, safety_dilation, feather, track_ids_csv) "
+                                "VALUES (?, ?, ?, ?, ?, ?, 'zlib_packbits', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                                (run_id, fi, int(round(ts_f * 1000.0)), ts_f, mask_w, mask_h, blob, ubox[0], ubox[1], ubox[2], ubox[3], blur_k, dil_px, fth_px, str(tid)),
+                            )
+                rescued_female.append(
+                    {
+                        "start_sec": round(t0_r, 2),
+                        "end_sec": round(t1_r, 2),
+                        "gemma_conf": round(float(v.get("confidence", 0.0)), 3),
+                        "gemma_reason": str(v.get("reason", "")),
+                    }
+                )
+    finally:
+        if own_vlm and vlm is not None:
+            vlm.close()
+
+    con.commit()
+    con.close()
+    res = {
+        "checked_cleavage": len(segments),
+        "vetoed_cleavage": len(vetoed_cleavage),
+        "checked_male_rescue": len(disputed_list),
+        "rescued_female": len(rescued_female),
+        "elapsed_sec": round(time.perf_counter() - t0, 2),
+        "vetoed_cleavage_tracks": vetoed_cleavage,
+        "rescued_female_tracks": rescued_female,
+    }
+    if out_json is not None:
+        out_json.write_text(json.dumps(res, indent=2), encoding="utf-8")
+    return res

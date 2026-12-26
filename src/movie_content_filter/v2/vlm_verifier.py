@@ -4206,6 +4206,7 @@ def post_stage3_vlm_prune(
             return any(s0 <= i1 + guard_sec and s1 >= i0 - guard_sec for i0, i1 in strong_intervals)
 
         all_vetoed_tids: set[str] = set()
+        disputed_male_vetoes: list[dict[str, Any]] = []
         for cand, dec in all_results:
             # Fail-open guard: never let "dark, indistinct/shadowy/empty" veto a strong Stage 3 track (>=0.72, >=15 dets)
             if (
@@ -4281,6 +4282,22 @@ def post_stage3_vlm_prune(
                         "vlm_reasons": [v.reason for v in dec.frame_verdicts if v.reason],
                     }
                 )
+                if (
+                    dec.reason == "VLM_SHIRTLESS_MALE_VETO"
+                    and cand["peak_class"] == "NIPPLE_EXPOSED"
+                    and _near_strong_nudity(cand["start_sec"], cand["end_sec"], guard_sec=25.0)
+                    and cand.get("picks")
+                ):
+                    pk0 = cand["picks"][0]
+                    disputed_male_vetoes.append(
+                        {
+                            "start_sec": round(cand["start_sec"], 2),
+                            "end_sec": round(cand["end_sec"], 2),
+                            "peak_sec": float(pk0[2]),
+                            "peak_box": [float(pk0[5]), float(pk0[6]), float(pk0[7]), float(pk0[8])],
+                            "max_conf": cand["max_conf"],
+                        }
+                    )
         # Remove ALL orphan SAM/NVOF propagation tails belonging exclusively to the UNION of all
         # vetoed track_ids, AND scrub vetoed-track pixels out of mixed frames that contain BOTH
         # a vetoed track (e.g. shirtless male chest) and a surviving track (e.g. buttocks/genitalia).
@@ -4454,6 +4471,7 @@ def post_stage3_vlm_prune(
         "vetoed": len(vetoed_tracks),
         "elapsed_sec": round(time.perf_counter() - t0, 2),
         "tracks": vetoed_tracks,
+        "disputed_male_vetoes": disputed_male_vetoes,
     }
     if out_json is not None:
         out_json.write_text(json.dumps(res, indent=2), encoding="utf-8")
