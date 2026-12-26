@@ -863,6 +863,73 @@ def test_rcb8x_verify_local_crop_fallback_and_same_room_shot_cut(tmp_path: Path)
     assert max_ts <= 10.55
 
 
+def test_gore_severed_and_animal_nonhuman_regex_guards() -> None:
+    from movie_content_filter.v2.vlm_verifier import (
+        _ANIMAL_NONHUMAN_RE,
+        _RCB_GORE_CLOTHED_FP_RE,
+    )
+
+    assert _RCB_GORE_CLOTHED_FP_RE.search("A bloody, severed male genitalia is being held and examined.")
+    assert _RCB_GORE_CLOTHED_FP_RE.search("Woman holding raw liver in kitchen")
+    assert _ANIMAL_NONHUMAN_RE.search("visible horse's bare back and tail, no human nudity")
+    assert not _ANIMAL_NONHUMAN_RE.search("bare adult female buttocks visible, no clothing covering")
+
+
+def test_weak_isolated_nipple_and_fgen_uncertain_veto_preserves_multiframe_anus(tmp_path) -> None:
+    import numpy as np
+    from movie_content_filter.v2.vlm_verifier import (
+        LlamaServerVlmVerifier,
+        VlmFrameVerdict,
+        post_stage3_vlm_prune,
+    )
+
+    run_id = "run_weak_iso"
+    rows = []
+    # Track 1: Rush camera-style NIPPLE_EXPOSED (6 dets, max_conf=0.412) -> MUST veto when VLM is uncertain
+    for i in range(6):
+        rows.append((run_id, 100 + i, 100.0 + i * 0.3, "NIPPLE_EXPOSED", 0.412, 10, 10, 50, 50, 1, "c4_fp_filtered"))
+    # Track 2: Pulp Fiction 01:24:05-style FEMALE_GENITALIA_EXPOSED (4 dets, max_conf=0.455) -> MUST veto
+    for i in range(4):
+        rows.append((run_id, 500 + i, 500.0 + i * 0.3, "FEMALE_GENITALIA_EXPOSED", 0.455, 10, 10, 50, 50, 2, "c4_fp_filtered"))
+    # Track 3: Deadpool 2 01:45:19-style ANUS_EXPOSED (5 dets, max_conf=0.274) -> MUST survive!
+    for i in range(5):
+        rows.append((run_id, 900 + i, 900.0 + i * 0.3, "ANUS_EXPOSED", 0.274, 10, 10, 50, 50, 3, "c4_fp_filtered"))
+
+    db_path, movie_path = _make_prune_db(tmp_path, rows)
+
+    class _FakeReader:
+        def grab(self, sec: float):
+            return np.full((64, 64, 3), 100, dtype=np.uint8)
+
+        def close(self) -> None:
+            pass
+
+    vlm = LlamaServerVlmVerifier(parallel=1)
+    vlm.is_available = lambda: True  # type: ignore[method-assign]
+    vlm.verify_frame = lambda *a, **kw: VlmFrameVerdict(  # type: ignore[method-assign]
+        exposed_female_breast=False,
+        exposed_genitalia=False,
+        is_shirtless_male=False,
+        is_clothed_or_non_nude=False,
+        confidence=0.60,
+        reason="unclear object",
+        is_uncertain=True,
+    )
+
+    res = post_stage3_vlm_prune(
+        movie_path=movie_path,
+        cache_db=db_path,
+        run_id=run_id,
+        vlm=vlm,
+        reader=_FakeReader(),
+    )
+    assert res["checked"] == 3
+    assert res["vetoed"] == 2
+    vetoed_starts = {t["start_sec"] for t in res["tracks"]}
+    assert vetoed_starts == {100.0, 500.0}
+
+
+
 
 
 

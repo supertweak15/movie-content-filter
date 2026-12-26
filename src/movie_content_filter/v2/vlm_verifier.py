@@ -138,7 +138,12 @@ _SWIMWEAR_CONTRADICTION_RE = re.compile(
     re.IGNORECASE,
 )
 _RCB_GORE_CLOTHED_FP_RE = re.compile(
-    r"\b(?:bloodied(?:\s+top|\s+torso|\s+woman|\s+shirt)?|blood-covered|covered\s+in\s+blood|blood\s+and\s+hands|bleeding|wound|injured|injury|torn\s+(?:shirt|top)|clothing\s+being\s+pulled|pulled\s+up\s+shirt)\b",
+    r"\b(?:bloodied(?:\s+top|\s+torso|\s+woman|\s+shirt)?|blood-covered|covered\s+in\s+blood|blood\s+and\s+hands|bleeding|wound|injured|injury|torn\s+(?:shirt|top)|clothing\s+being\s+pulled|pulled\s+up\s+shirt"
+    r"|bloody,?\s+severed|severed\s+(?:body\s+part|organ|flesh|meat|male\s+genitalia|genitalia)|raw\s+(?:meat|liver|organ))\b",
+    re.IGNORECASE,
+)
+_ANIMAL_NONHUMAN_RE = re.compile(
+    r"\b(?:horse|horses|equine|animal|animals|dog|dogs|cow|cows|cattle|deer|goat|sheep|pig|pigs|statue|sculpture|mannequin)\b",
     re.IGNORECASE,
 )
 _ZOOM_CLOTHED_TOP_FP_RE = re.compile(
@@ -2843,12 +2848,23 @@ def post_stage3_verify_and_blur_buttocks(
         if b_pool is not None:
             b_pool.shutdown(wait=True)
 
+    animal_reject_times: list[float] = [
+        float(pk["timestamp_sec"])
+        for _, pk, v in all_b_results
+        if (not v.exposed_female_buttocks) and _ANIMAL_NONHUMAN_RE.search(str(v.reason or ""))
+    ]
+
     for ev_hits, peak, v in all_b_results:
             is_child = _is_infant_or_child_reason(v.reason)
             is_clothed_contradiction = bool(_CLOTHED_CONTRADICTION_RE.search(str(v.reason or "")))
+            is_adjacent_animal = (
+                len(ev_hits) <= 2
+                and any(abs(float(peak["timestamp_sec"]) - at) <= 10.0 for at in animal_reject_times)
+            )
             admitted = bool(
                 (not is_child)
                 and (not is_clothed_contradiction)
+                and (not is_adjacent_animal)
                 and v.exposed_female_buttocks
                 and (not v.is_uncertain)
                 and (not v.error)
@@ -2860,9 +2876,21 @@ def post_stage3_verify_and_blur_buttocks(
                 "peak_sec": peak["timestamp_sec"],
                 "yolo_conf": peak["conf"],
                 "vlm_conf": round(v.confidence, 3),
-                "vlm_buttocks": bool(v.exposed_female_buttocks and not is_child and not is_clothed_contradiction),
+                "vlm_buttocks": bool(v.exposed_female_buttocks and not is_child and not is_clothed_contradiction and not is_adjacent_animal),
                 "vlm_reason": v.reason,
-                "status": "confirmed" if admitted else ("rejected_child" if is_child else ("rejected_clothed" if is_clothed_contradiction else "rejected")),
+                "status": (
+                    "confirmed"
+                    if admitted
+                    else (
+                        "rejected_child"
+                        if is_child
+                        else (
+                            "rejected_clothed"
+                            if is_clothed_contradiction
+                            else ("rejected_adjacent_animal" if is_adjacent_animal else "rejected")
+                        )
+                    )
+                ),
             }
             log_events.append(rec)
             if not admitted:
@@ -4201,15 +4229,19 @@ def post_stage3_vlm_prune(
                     continue
             # Ledger-verified zero-TP-loss weak isolated FP guard:
             # - single-keyframe weak detections (det_count == 1, max_conf < 0.35), OR
-            # - weak ANUS_EXPOSED (det_count <= 2, max_conf < 0.45)
+            # - weak ANUS_EXPOSED (det_count <= 2, max_conf < 0.45), OR
+            # - weak NIPPLE_EXPOSED (det_count <= 6, max_conf < 0.46), OR
+            # - weak FEMALE_GENITALIA_EXPOSED (det_count <= 4, max_conf < 0.46)
             # outside ±16s of confirmed nudity where VLM sees zero exposed nudity and zero errors.
             is_weak_singleton = cand["det_count"] == 1 and cand["max_conf"] < 0.35
             is_weak_anus = cand["peak_class"] == "ANUS_EXPOSED" and cand["det_count"] <= 2 and cand["max_conf"] < 0.45
+            is_weak_nipple = cand["peak_class"] == "NIPPLE_EXPOSED" and 2 <= cand["det_count"] <= 6 and cand["max_conf"] < 0.46
+            is_weak_fgen = cand["peak_class"] == "FEMALE_GENITALIA_EXPOSED" and 2 <= cand["det_count"] <= 4 and cand["max_conf"] < 0.46
             if (
                 enable_weak_singleton_veto
                 and not dec.vetoed
                 and not near_strong
-                and (is_weak_singleton or is_weak_anus)
+                and (is_weak_singleton or is_weak_anus or is_weak_nipple or is_weak_fgen)
                 and dec.frame_verdicts
                 and not any(v.is_exposed or v.strictly_exposed or v.error for v in dec.frame_verdicts)
                 and all(
