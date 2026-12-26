@@ -146,7 +146,7 @@ def _run_phase1(args: argparse.Namespace) -> int:
         run_id=run_id,
         extra_seed_timestamps=[float(h["timestamp_sec"]) for h in (bscan.get("buttocks_hits") or [])],
         tail_expand_sec=60.0,
-        stride_sec=1.0,
+        stride_sec=2.0,
     )
     _write_worker_progress(
         qual_dir,
@@ -206,7 +206,10 @@ def _run_phase2(args: argparse.Namespace) -> int:
     t0 = time.perf_counter()
     mp8, mmp8 = _resolve_post_stage3_vlm_paths(prefer_8b=True)
     mp4, mmp4 = _resolve_post_stage3_vlm_paths(prefer_8b=False)
-    use_hybrid_4b = (mp4 != mp8) and mp4.is_file() and mmp4.is_file()
+    rcb_all_p1 = (p1.get("rcb") or {}).get("candidates", [])
+    # Skip booting Qwen3-VL-4B when R_CB8x candidates <= 12 (saves ~20-30s server startup/load;
+    # Qwen3-VL-8B at parallel=6 handles <=12 candidates faster than a separate 4B load!).
+    use_hybrid_4b = (mp4 != mp8) and mp4.is_file() and mmp4.is_file() and (len(rcb_all_p1) > 12)
     prune4: dict[str, Any] = {"checked": 0, "vetoed": 0}
 
     with _ReusedAvFrameReader(movie_path) as reader:
@@ -475,6 +478,7 @@ def _run_phase2(args: argparse.Namespace) -> int:
                     genitalia_window_stride_sec=0.0,
                     genitalia_global_stride_sec=0.0,
                     vetoed_intervals=vetoed_spans,
+                    extra_seed_timestamps=(p1.get("bscan") or {}).get("macro_breast_ts") or (),
                     out_json=qual_dir / "vlm-targeted-recovery.json",
                 )
         # Gemma-3-12B-it-abliterated second-opinion audit (runs ONLY after Qwen3-VL-8B unloads -> 100% VRAM free!)
