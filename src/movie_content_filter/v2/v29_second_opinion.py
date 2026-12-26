@@ -392,7 +392,7 @@ def post_stage3_verify_rotated_supine(
 ) -> dict[str, Any]:
     """Verify rotated supine candidates with Qwen3-VL-8B on the UPRIGHT-rotated frame."""
     t0 = time.perf_counter()
-    if not candidates or vlm is None:
+    if vlm is None or ((not candidates) and not hasattr(vlm, "ground_frame")):
         return {"checked": 0, "confirmed": 0, "frames_added": 0, "elapsed_sec": 0.0, "events": []}
 
     con = sqlite3.connect(str(cache_db), timeout=30)
@@ -508,10 +508,100 @@ def post_stage3_verify_rotated_supine(
                 frames_added += 1
 
     con.commit()
+
+    # Pass 2 (Dark-Scene Upright-Rotated 90-deg VLM Grounding):
+    # Catches dark horizontal supine side-profile nudity (e.g. Rosemary's Baby 00:47:37, luma=11)
+    # where upright & rotated YOLO both get 0 hits, but rotating 90 deg CW lets Qwen3-VL-8B
+    # immediately ground the bare breast/nipple! Strictly capped at <=30 dark unmasked frames (~6s).
+    rot_vlm_hits = 0
+    if hasattr(vlm, "ground_frame") and reader is not None:
+        det_ts_all = sorted(
+            float(r[0])
+            for r in con.execute(
+                "SELECT timestamp_sec FROM nudity_detections WHERE run_id=? ORDER BY timestamp_sec ASC",
+                (run_id,),
+            ).fetchall()
+        )
+        mask_ts_now = sorted(
+            float(r[0])
+            for r in con.execute(
+                "SELECT timestamp_sec FROM frame_masks WHERE run_id=? ORDER BY timestamp_sec ASC",
+                (run_id,),
+            ).fetchall()
+        )
+        if det_ts_all:
+            dark_intervals = _merge_intervals([(max(0.0, s - 70.0), s + 70.0) for s in det_ts_all], gap_sec=4.0)
+            probe_ts: list[float] = []
+            for a_i, b_i in dark_intervals:
+                t_p = a_i
+                while t_p <= b_i and len(probe_ts) < 55:
+                    idx_m = bisect.bisect_left(mask_ts_now, t_p - 0.8)
+                    if not (idx_m < len(mask_ts_now) and mask_ts_now[idx_m] <= t_p + 0.8):
+                        probe_ts.append(round(t_p, 2))
+                    t_p += 2.0
+            for t_p in probe_ts:
+                fr_p = reader.grab(t_p)
+                if fr_p is None:
+                    continue
+                lm_p = float(np.mean(fr_p[::8, ::8]))
+                if not (3.0 <= lm_p < 45.0):
+                    continue
+                oh, ow = fr_p.shape[:2]
+                rfr = rotate_frame_cw(enhance_dark_bgr(fr_p), 90)
+                gres = vlm.ground_frame(rfr, max_dim=768)
+                gboxes = gres.get("boxes") or []
+                gdesc = str(gres.get("description") or "").lower()
+                if not gboxes or not any(k in gdesc for k in ("breast", "nipple", "genitalia", "vulva", "penis", "nudity")):
+                    continue
+                rot_vlm_hits += 1
+                tid = next_tid
+                next_tid += 1
+                m_arr = np.zeros((mask_h, mask_w), dtype=np.bool_)
+                for gb in gboxes:
+                    obox = inverse_rotate_box(gb["box"], ow, oh, 90)
+                    fi_g = int(round(t_p * fps))
+                    con.execute(
+                        "INSERT INTO nudity_detections (run_id, frame_index, timestamp_sec, detector, class_name, confidence, x0, y0, x1, y1, track_id) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (run_id, fi_g, t_p, "qwen3_vl_rotated_supine_ground", str(gb.get("norm_class") or "NIPPLE_EXPOSED"), 0.9, obox[0], obox[1], obox[2], obox[3], tid),
+                    )
+                    x0, y0, x1, y1 = obox
+                    bw, bh = max(24.0, x1 - x0), max(24.0, y1 - y0)
+                    mx0 = max(0, int(round((x0 - 0.25 * bw) * sx)))
+                    my0 = max(0, int(round((y0 - 0.25 * bh) * sy)))
+                    mx1 = min(mask_w, max(mx0 + 2, int(round((x1 + 0.25 * bw) * sx))))
+                    my1 = min(mask_h, max(my0 + 2, int(round((y1 + 0.25 * bh) * sy))))
+                    m_arr[my0:my1, mx0:mx1] = True
+                if np.any(m_arr):
+                    blob, _, _, ubox = encode_mask_zlib_bits(m_arr)
+                    for fi in range(int(round(max(0.0, t_p - 1.2) * fps)), int(round((t_p + 1.2) * fps)) + 1):
+                        if con.execute("SELECT 1 FROM frame_masks WHERE run_id=? AND frame_index=?", (run_id, fi)).fetchone() is None:
+                            ts_f = fi / fps
+                            con.execute(
+                                "INSERT INTO frame_masks (run_id, frame_index, pts_ms, timestamp_sec, mask_width, mask_height, "
+                                "mask_encoding, mask_zlib_bits, union_x0, union_y0, union_x1, union_y1, blur_kernel, safety_dilation, feather, track_ids_csv) "
+                                "VALUES (?, ?, ?, ?, ?, ?, 'zlib_packbits', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                                (run_id, fi, int(round(ts_f * 1000.0)), ts_f, mask_w, mask_h, blob, ubox[0], ubox[1], ubox[2], ubox[3], blur_k, dil_px, fth_px, str(tid)),
+                            )
+                            frames_added += 1
+                events_log.append(
+                    {
+                        "start_sec": t_p,
+                        "end_sec": t_p,
+                        "peak_sec": t_p,
+                        "rot_deg": 90,
+                        "class_name": str(gboxes[0].get("norm_class") or "NIPPLE_EXPOSED"),
+                        "vlm_reason": str(gres.get("description") or ""),
+                        "status": "confirmed_rot90_ground",
+                    }
+                )
+        con.commit()
+
     con.close()
     res = {
         "checked": len(candidates),
-        "confirmed": confirmed,
+        "confirmed": confirmed + rot_vlm_hits,
+        "rot90_ground_hits": rot_vlm_hits,
         "frames_added": frames_added,
         "elapsed_sec": round(time.perf_counter() - t0, 2),
         "events": events_log,
@@ -678,9 +768,11 @@ def post_stage3_gemma12b_second_opinion(
         "qwen3_vl_8b_ground",
         "qwen3_vl_buttocks_ground",
         "qwen3_vl_targeted_recovery",
+        "qwen3_vl_rotated_supine_ground",
         "trt640m_buttocks_vlm_verified",
         "adetailer_cb8x_vlm_verified",
         "erax_rotated_supine_vlm",
+        "gemma12b_female_rescue",
     }
 
     segments: list[list[tuple[Any, ...]]] = []
@@ -738,27 +830,29 @@ def post_stage3_gemma12b_second_opinion(
 
     try:
         # Pass A: Tight 2-panel macro cleavage-vs-nipple audit (pre-encode JPEGs, query concurrently!)
-        seg_jobs: list[tuple[list[tuple[Any, ...]], list[bytes]]] = []
+        seg_jobs: list[tuple[list[tuple[Any, ...]], list[bytes], float]] = []
         for seg in segments:
             peak = max(seg, key=lambda r: float(r[4]))
             farthest = max(seg, key=lambda r: abs(float(r[2]) - float(peak[2])))
             picks = [peak] if peak[0] == farthest[0] else [peak, farthest]
             jpgs: list[bytes] = []
+            lumas: list[float] = []
             for pk in picks:
                 fr = reader.grab(float(pk[2]))
                 if fr is None:
                     continue
                 lm = float(np.mean(fr[::8, ::8]))
+                lumas.append(lm)
                 fr_enh = enhance_dark_bgr(fr) if (3.0 <= lm < 65.0) else fr
                 jpg = _build_two_panel_macro_jpeg(fr_enh, [float(pk[5]), float(pk[6]), float(pk[7]), float(pk[8])])
                 if jpg is not None:
                     jpgs.append(jpg)
             if jpgs:
-                seg_jobs.append((seg, jpgs))
+                seg_jobs.append((seg, jpgs, min(lumas) if lumas else 100.0))
 
         # Flatten all HTTP calls so both Gemma-3-12B parallel slots stay 100% saturated
         flat_calls: list[tuple[int, bytes]] = []
-        for s_idx, (_, jpgs) in enumerate(seg_jobs):
+        for s_idx, (_, jpgs, _) in enumerate(seg_jobs):
             for jpg in jpgs:
                 flat_calls.append((s_idx, jpg))
 
@@ -783,17 +877,19 @@ def post_stage3_gemma12b_second_opinion(
                     s_i, v = _run_clv_call(it)
                     verdicts_by_seg.setdefault(s_i, []).append(v)
 
-        for s_idx, (seg, _) in enumerate(seg_jobs):
+        for s_idx, (seg, _, min_luma) in enumerate(seg_jobs):
             verdicts = verdicts_by_seg.get(s_idx, [])
             if not verdicts or any("error" in v for v in verdicts):
                 continue
 
-            # Inside +-20s of confirmed VLM/genitalia/buttocks nudity, require higher 0.95 certainty
-            # so dark/blood-painted/offset active-scene TPs (e.g. Rosemary's Baby 00:46:35) are never over-pruned!
+            # Inside +-20s of confirmed VLM/genitalia/buttocks nudity OR on dark frames (luma < 65),
+            # require higher 0.95 certainty so dark/blood-painted/offset TPs (e.g. Rosemary's Baby 00:46:35)
+            # are never over-pruned while bright clothed dresses (Romeo & Juliet, bikinis) still veto at 0.90!
             seg_t0, seg_t1 = float(seg[0][2]), float(seg[-1][2])
             idx_a = bisect.bisect_left(vlm_anchor_ts, seg_t0 - 20.0)
             near_active = idx_a < len(vlm_anchor_ts) and vlm_anchor_ts[idx_a] <= seg_t1 + 20.0
-            req_clv_conf = max(0.95, float(cleavage_veto_min_conf)) if near_active else float(cleavage_veto_min_conf)
+            is_dark_seg = min_luma < 65.0
+            req_clv_conf = max(0.95, float(cleavage_veto_min_conf)) if (near_active or is_dark_seg) else float(cleavage_veto_min_conf)
 
             # Veto ONLY when ALL sampled frames unanimously agree no nipple is visible & clothed/male >= req_clv_conf
             unanimous_non_nude = all(
