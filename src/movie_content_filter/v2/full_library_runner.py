@@ -86,9 +86,146 @@ def resolve_default_render_tmp_dir() -> Path:
 
 DEFAULT_RENDER_TMP_DIR = resolve_default_render_tmp_dir()
 DEFAULT_LIBRARY_CONFIG = PROJECT_ROOT / "config" / "safevision-v2-libraries.json"
+DEFAULT_KOMETA_DIR = Path(os.environ.get("SAFEVISION_KOMETA_DIR", r"C:\SafeVision\Kometa"))
+DEFAULT_KOMETA_TIMEOUT_SEC = int(os.environ.get("SAFEVISION_KOMETA_TIMEOUT_SEC", "1800"))
 EXISTING_QUAL_CACHES = [
     PROJECT_ROOT / "reports" / "v2-qualification" / "american-pie-2_C4_clip_fix1_fix2_2026-12-02_22-21" / "safevision-v2-metadata.sqlite",
 ]
+
+
+def _find_kometa_python(kometa_dir: Path) -> str | None:
+    """Find a Python interpreter capable of running Kometa (has plexapi + ruamel.yaml + tmdbapis)."""
+    candidates: list[str] = []
+    env_py = os.environ.get("SAFEVISION_KOMETA_PYTHON", "").strip()
+    if env_py:
+        candidates.append(env_py)
+    for rel in (
+        Path(".venv") / "Scripts" / "python.exe",
+        Path("venv") / "Scripts" / "python.exe",
+        Path(".venv") / "bin" / "python",
+        Path("venv") / "bin" / "python",
+    ):
+        p = kometa_dir / rel
+        if p.is_file():
+            candidates.append(str(p))
+
+    if os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        if local_app:
+            for ver in ("Python311", "Python310", "Python312", "Python313"):
+                p = Path(local_app) / "Programs" / "Python" / ver / "python.exe"
+                if p.is_file():
+                    candidates.append(str(p))
+
+    which_py = shutil.which("python")
+    if which_py:
+        candidates.append(which_py)
+    candidates.append(sys.executable)
+
+    seen: set[str] = set()
+    for py_exe in candidates:
+        norm = os.path.normcase(os.path.abspath(py_exe))
+        if norm in seen or not Path(py_exe).is_file():
+            continue
+        seen.add(norm)
+        try:
+            chk = subprocess.run(
+                [py_exe, "-c", "import plexapi, ruamel.yaml, tmdbapis"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+                check=False,
+            )
+            if chk.returncode == 0:
+                return py_exe
+        except Exception:
+            continue
+    return None
+
+
+def run_kometa_pre_scan(
+    *,
+    kometa_dir: Path = DEFAULT_KOMETA_DIR,
+    log_path: Path | None = None,
+    timeout_sec: int = DEFAULT_KOMETA_TIMEOUT_SEC,
+) -> dict[str, Any]:
+    """Run Kometa (`kometa.py --run --config config/config.yml`) before library discovery.
+
+    Gracefully no-ops if Kometa is not installed on this machine (keeps SafeVision portable).
+    """
+    kdir = Path(kometa_dir)
+    script_path = kdir / "kometa.py"
+    config_path = kdir / "config" / "config.yml"
+    if not script_path.is_file() or not config_path.is_file():
+        return {
+            "status": "NOT_INSTALLED",
+            "reason": f"Kometa not found at {script_path}",
+        }
+
+    py_exe = _find_kometa_python(kdir)
+    if not py_exe:
+        return {
+            "status": "NO_PYTHON",
+            "reason": "No Python interpreter with Kometa dependencies (plexapi, ruamel.yaml, tmdbapis) found",
+        }
+
+    cmd = [py_exe, str(script_path), "--run", "--config", "config/config.yml"]
+    t0 = time.perf_counter()
+    try:
+        if log_path is not None:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            with log_path.open("w", encoding="utf-8", errors="replace") as lf:
+                proc = subprocess.run(
+                    cmd,
+                    cwd=str(kdir),
+                    stdout=lf,
+                    stderr=subprocess.STDOUT,
+                    timeout=timeout_sec,
+                    check=False,
+                )
+        else:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(kdir),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=timeout_sec,
+                check=False,
+            )
+        elapsed = round(time.perf_counter() - t0, 2)
+        if proc.returncode == 0:
+            return {
+                "status": "OK",
+                "returncode": 0,
+                "python": py_exe,
+                "elapsed_seconds": elapsed,
+                "log_path": str(log_path) if log_path else None,
+            }
+        return {
+            "status": "FAILED",
+            "returncode": int(proc.returncode),
+            "python": py_exe,
+            "elapsed_seconds": elapsed,
+            "reason": f"Kometa exited with code {proc.returncode}",
+            "log_path": str(log_path) if log_path else None,
+        }
+    except subprocess.TimeoutExpired:
+        return {
+            "status": "TIMEOUT",
+            "python": py_exe,
+            "elapsed_seconds": round(time.perf_counter() - t0, 2),
+            "reason": f"Kometa timed out after {timeout_sec}s",
+            "log_path": str(log_path) if log_path else None,
+        }
+    except Exception as exc:
+        return {
+            "status": "ERROR",
+            "python": py_exe,
+            "elapsed_seconds": round(time.perf_counter() - t0, 2),
+            "reason": f"{type(exc).__name__}: {exc}",
+            "log_path": str(log_path) if log_path else None,
+        }
 
 _QUEUE_SQL = """
 CREATE TABLE IF NOT EXISTS full_library_jobs (
@@ -211,6 +348,8 @@ class FullLibraryOrchestrator:
         tv_backup_root: Path = DEFAULT_TV_BACKUP_ROOT,
         update_plex: bool = True,
         pause_for_plex_playback: bool = False,
+        skip_kometa: bool = False,
+        kometa_dir: Path = DEFAULT_KOMETA_DIR,
     ) -> None:
         self.queue_db_path = Path(queue_db_path).resolve()
         self.reports_dir = Path(reports_dir).resolve()
@@ -233,6 +372,10 @@ class FullLibraryOrchestrator:
         self.update_plex = update_plex
         env_pause = os.environ.get("SAFEVISION_PAUSE_FOR_PLEX", "").strip().lower() in ("1", "true", "yes")
         self.pause_for_plex_playback = bool(pause_for_plex_playback or env_pause)
+        env_skip_kometa = os.environ.get("SAFEVISION_SKIP_KOMETA", "").strip().lower() in ("1", "true", "yes")
+        self.skip_kometa = bool(skip_kometa or env_skip_kometa)
+        self.kometa_dir = Path(kometa_dir)
+        self.kometa_log_path = self.reports_dir / "kometa-last-run.log"
 
         self.telemetry_path = self.reports_dir / "dashboard-telemetry.json"
         self.deploy_journal_path = self.reports_dir / "deployment-journal.jsonl"
@@ -494,7 +637,31 @@ class FullLibraryOrchestrator:
             time.sleep(10.0)
 
     def build_or_resume_queue(self) -> dict[str, int]:
-        """Discover all Movies and TV Episodes via MediaCatalog + live Plex/Kometa and populate queue."""
+        """Run Kometa (if installed), then discover all Movies and TV Episodes and populate queue."""
+        if not self.skip_kometa:
+            self.emit_dashboard(
+                state="RUNNING",
+                stage="Running Kometa Parental Label Sync",
+                current_item="Kometa (IMDb parental labels & collections)",
+                current_item_pct=2.0,
+                latest_action=f"Launching Kometa from {self.kometa_dir}",
+            )
+            kometa_res = run_kometa_pre_scan(
+                kometa_dir=self.kometa_dir,
+                log_path=self.kometa_log_path,
+            )
+            k_status = kometa_res.get("status")
+            if k_status == "OK":
+                self.emit_dashboard(
+                    state="RUNNING",
+                    stage="Kometa Parental Label Sync Complete",
+                    current_item="Kometa finished",
+                    current_item_pct=4.0,
+                    latest_action=f"Kometa completed in {kometa_res.get('elapsed_seconds', 0):.1f}s",
+                )
+            elif k_status != "NOT_INSTALLED":
+                self.warnings.append(f"Kometa pre-scan {k_status}: {kometa_res.get('reason', '')}")
+
         self.emit_dashboard(
             state="RUNNING",
             stage="Building Durable Full-Library Queue (Movies + TV Shows)",
@@ -1488,6 +1655,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--max-items", type=int, default=None, help="Optional cap for staged verification")
     parser.add_argument("--build-queue-only", action="store_true", help="Build/refresh queue without executing jobs")
     parser.add_argument("--pause-for-plex", action="store_true", help="Pause GPU processing during active Plex playback")
+    parser.add_argument("--skip-kometa", action="store_true", help="Skip running Kometa before building the library queue")
+    parser.add_argument("--kometa-dir", type=Path, default=DEFAULT_KOMETA_DIR, help="Path to Kometa installation directory")
     args = parser.parse_args(argv)
 
     orch = FullLibraryOrchestrator(
@@ -1496,6 +1665,8 @@ def main(argv: list[str] | None = None) -> None:
         movie_output_root=args.movie_output_root,
         movie_backup_root=args.movie_backup_root,
         pause_for_plex_playback=bool(args.pause_for_plex),
+        skip_kometa=bool(args.skip_kometa),
+        kometa_dir=args.kometa_dir,
     )
     try:
         if args.build_queue_only:
