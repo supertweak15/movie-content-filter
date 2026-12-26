@@ -1057,7 +1057,13 @@ class FullLibraryOrchestrator:
         if (not file_path.is_file()) and backup_path_str and Path(backup_path_str).is_file():
             file_path = Path(backup_path_str)
             is_backup_reprocess = True
-        force_fresh = "reprocess" in str(row["reason"] or "").lower()
+        _reason_l = str(row["reason"] or "").lower()
+        force_fresh = (
+            ("reprocess" in _reason_l)
+            or ("re-queue" in _reason_l)
+            or ("requeue" in _reason_l)
+            or (is_backup_reprocess and not row["existing_run_id"])
+        )
         cache_db_path = Path(str(row["cache_db_path"]))
         run_prof = bool(row["run_profanity"])
         run_blur = bool(row["run_nudity_blur"])
