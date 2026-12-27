@@ -883,14 +883,27 @@ def post_stage3_gemma12b_second_opinion(
             if not verdicts or any("error" in v for v in verdicts):
                 continue
 
-            # Inside +-20s of confirmed VLM/genitalia/buttocks nudity OR on pitch-dark frames (luma < 32),
-            # require higher 0.95 certainty so dark/blood-painted/offset TPs (e.g. Rosemary's Baby luma=22)
-            # are never over-pruned while indoor/candlelit clothed dresses (Romeo & Juliet luma=45-60) veto at 0.90!
+            # Inside +-20s of confirmed VLM/genitalia/buttocks nudity, require 0.95 certainty.
+            # On pitch-dark frames (luma < 32), also require 0.95 UNLESS Gemma explicitly sees
+            # clothing/cleavage/fabric/neckline on EVERY sampled frame (since frames are already
+            # brightened via enhance_dark_bgr before Gemma sees them — vetoes candlelit Renaissance
+            # gowns like Romeo & Juliet luma=13-29 while protecting Rosemary's Baby "clear skin texture").
             seg_t0, seg_t1 = float(seg[0][2]), float(seg[-1][2])
             idx_a = bisect.bisect_left(vlm_anchor_ts, seg_t0 - 20.0)
             near_active = idx_a < len(vlm_anchor_ts) and vlm_anchor_ts[idx_a] <= seg_t1 + 20.0
             is_dark_seg = min_luma < 32.0
-            req_clv_conf = max(0.95, float(cleavage_veto_min_conf)) if (near_active or is_dark_seg) else float(cleavage_veto_min_conf)
+            all_explicit_clothing = all(
+                any(
+                    tok in str(v.get("reason") or "").lower()
+                    for tok in ("clothing", "clothed", "fabric", "neckline", "cleavage", "dress", "gown", "bikini", "bra", "shirt", "top", "corset", "garment")
+                )
+                for v in verdicts
+            )
+            req_clv_conf = (
+                max(0.95, float(cleavage_veto_min_conf))
+                if (near_active or (is_dark_seg and not all_explicit_clothing))
+                else float(cleavage_veto_min_conf)
+            )
 
             # Veto ONLY when ALL sampled frames unanimously agree no nipple is visible & clothed/male >= req_clv_conf
             unanimous_non_nude = all(
