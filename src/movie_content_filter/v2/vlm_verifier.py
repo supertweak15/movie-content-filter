@@ -1715,7 +1715,12 @@ def post_stage3_verify_genitalia_candidates(
                 return mad <= 28.0
 
             chosen_sig = _frame_sig(chosen_fr) if chosen_fr is not None else None
-            for h in hits:
+            # Ensure a PTS-jitter-shifted confirmed frame (chosen_h) is ALWAYS painted even when
+            # the original unshifted hit timestamp landed 2 frames before a hard scene cut!
+            paint_hits = list(hits)
+            if not any(abs(float(h["timestamp_sec"]) - chosen_ts) <= 0.05 for h in paint_hits):
+                paint_hits.append(chosen_h)
+            for h in paint_hits:
                 ts = float(h["timestamp_sec"])
                 # Never paint unverified hits from another scene (must be <=2.5s AND same shot!)
                 if abs(ts - chosen_ts) > 2.5:
