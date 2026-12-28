@@ -1641,6 +1641,19 @@ def post_stage3_verify_genitalia_candidates(
                 fr = reader.grab(float(sh["timestamp_sec"]))
                 if fr is not None:
                     grabbed.append((sh, _enhance_dark_gen(fr)))
+            # For brief single-hit high-conf (>=0.85) R_CB8x flashes (e.g. 9-frame cut at 01:20:55
+            # in We're the Millers), NVDEC fps=2 vs PyAV seek PTS can differ by ~0.15-0.25s and land
+            # 2 frames before/after the cut! Include +-0.20s fallback frames so _eval_gen_cand catches
+            # the exact flash frame (zero extra VLM calls when the primary frame already hits!).
+            if len(sample_hits) == 1 and float(peak_hit.get("conf", 0.0)) >= 0.85:
+                base_ts = float(peak_hit["timestamp_sec"])
+                for dt in (0.20, -0.20):
+                    t_sh = max(0.0, min(duration_sec - 0.05, base_ts + dt))
+                    fr_sh = reader.grab(t_sh)
+                    if fr_sh is not None:
+                        sh_copy = dict(peak_hit)
+                        sh_copy["timestamp_sec"] = round(t_sh, 2)
+                        grabbed.append((sh_copy, _enhance_dark_gen(fr_sh)))
             if grabbed:
                 chunk_items.append((cand, grabbed))
         if not chunk_items:
