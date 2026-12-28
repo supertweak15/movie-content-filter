@@ -2039,13 +2039,22 @@ def post_stage3_prescreen_genitalia_candidates_4b(
     if not candidates or vlm4 is None or not vlm4.is_available():
         return list(candidates), 0
 
+    # Escalate high-confidence (>=0.80) or active-scene (+-30s of another candidate) R_CB8x hits
+    # directly to Qwen3-VL-8B so 4B never drops real genitalia (e.g. We're the Millers 01:20:55 conf=0.954!).
+    cand_times = [float(c.get("start_sec", 0.0)) for c in candidates]
+    auto_keep: list[tuple[int, dict[str, Any]]] = []
     work: list[tuple[int, dict[str, Any], np.ndarray | None, list[float]]] = []
     for idx, cand in enumerate(candidates):
         hits = cand.get("hits") or []
         if not hits:
             continue
         best = max(hits, key=lambda h: float(h.get("conf", 0.0)))
+        best_conf = float(best.get("conf", 0.0))
         ts = float(best.get("timestamp_sec", cand.get("start_sec", 0.0)))
+        near_other = any(j != idx and abs(cand_times[j] - ts) <= 30.0 for j in range(len(cand_times)))
+        if best_conf >= 0.80 or near_other:
+            auto_keep.append((idx, cand))
+            continue
         box = [float(x) for x in best.get("box", [0, 0, 10, 10])]
         fr = reader.grab(ts)
         work.append((idx, cand, fr, box))
@@ -2067,8 +2076,9 @@ def post_stage3_prescreen_genitalia_candidates_4b(
     else:
         res = [_eval_one(w) for w in work]
 
-    kept = [cand for _, cand, keep in sorted(res, key=lambda x: x[0]) if keep]
-    dropped = len(work) - len(kept)
+    all_kept = [(idx, cand) for idx, cand in auto_keep] + [(idx, cand) for idx, cand, keep in res if keep]
+    kept = [cand for _, cand in sorted(all_kept, key=lambda x: x[0])]
+    dropped = len(work) - sum(1 for _, _, keep in res if keep)
     return kept, dropped
 
 
