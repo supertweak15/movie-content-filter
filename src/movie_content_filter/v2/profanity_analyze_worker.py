@@ -17,7 +17,12 @@ import wave
 from pathlib import Path
 
 import numpy as np
-from faster_whisper import BatchedInferencePipeline, WhisperModel
+
+try:
+    from faster_whisper import BatchedInferencePipeline, WhisperModel
+except ImportError:
+    BatchedInferencePipeline = None  # type: ignore[assignment]
+    WhisperModel = None  # type: ignore[assignment]
 
 F_WORD_PATTERN = re.compile(
     r"^(?:(?:mother|mutha|mu|cluster|mind|skull|bum|rat|star|butt|mind|un|over|mind)?(?:f+[u|a|o|e|i|*#@\-]*c*k+|ph+[u|a|e|o|*#@\-]*c*k+|f+c+k+|f+k+|effing))"
@@ -50,8 +55,55 @@ _SRT_TS_RE = re.compile(
 _SRT_WORD_RE = re.compile(r"[A-Za-z*#@'\-]+")
 
 
-def _extract_srt_fword_cues(movie_path: Path | None) -> list[tuple[float, float]]:
-    """Return ``(start_sec, end_sec)`` cues containing an f-word from sidecar OR embedded English subtitles."""
+def _download_english_srt_subliminal(movie_path: Path, cache_dir: Path | None = None) -> str:
+    """Auto-download English .srt subtitles via subliminal when a movie/episode has none.
+
+    Saves the downloaded .srt into ``cache_dir`` (if provided) so repeat runs are instant.
+    Gracefully returns '' if offline, timed out, or subliminal is not installed.
+    """
+    import os
+
+    if os.environ.get("SAFEVISION_AUTO_DOWNLOAD_SUBS", "1").strip().lower() in ("0", "false", "no"):
+        return ""
+    if cache_dir is not None:
+        cached = cache_dir / f"{movie_path.stem}.auto.en.srt"
+        if cached.is_file():
+            try:
+                return cached.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                pass
+    try:
+        from babelfish import Language  # type: ignore[import-untyped]
+        from subliminal import Video, download_best_subtitles, region  # type: ignore[import-untyped]
+
+        if not region.is_configured:
+            region.configure("dogpile.cache.memory")
+        video = Video.fromname(str(movie_path))
+        if movie_path.is_file():
+            video.size = movie_path.stat().st_size
+        subs = download_best_subtitles([video], {Language("eng")})
+        got = subs.get(video) or []
+        if not got or not got[0].content:
+            return ""
+        txt = got[0].content.decode("utf-8", errors="ignore")
+        if cache_dir is not None and txt.strip():
+            try:
+                cache_dir.mkdir(parents=True, exist_ok=True)
+                (cache_dir / f"{movie_path.stem}.auto.en.srt").write_text(txt, encoding="utf-8")
+            except OSError:
+                pass
+        return txt
+    except Exception:
+        return ""
+
+
+def _extract_srt_fword_cues(
+    movie_path: Path | None,
+    *,
+    cache_dir: Path | None = None,
+    auto_download: bool = True,
+) -> list[tuple[float, float, str]]:
+    """Return ``(start_sec, end_sec, cue_text)`` cues containing an f-word from sidecar, embedded, or auto-downloaded English subtitles."""
     if movie_path is None:
         return []
     txt = ""
@@ -67,7 +119,7 @@ def _extract_srt_fword_cues(movie_path: Path | None) -> list[tuple[float, float]
                 txt = chosen.read_text(encoding="utf-8", errors="ignore")
             except OSError:
                 txt = ""
-    # Fallback: extract embedded English text subtitle track (SRT/ASS/MOV_TEXT) via FFmpeg (<0.5s CPU)
+    # Fallback 1: extract embedded English text subtitle track (SRT/ASS/MOV_TEXT) via FFmpeg (<0.5s CPU)
     if not txt and movie_path.is_file():
         import subprocess
         try:
@@ -87,18 +139,21 @@ def _extract_srt_fword_cues(movie_path: Path | None) -> list[tuple[float, float]
                 txt = proc.stdout.decode("utf-8", errors="ignore")
         except Exception:
             txt = ""
+    # Fallback 2: auto-download English .srt via subliminal (OpenSubtitles / Podnapisi / etc.)
+    if not txt and auto_download:
+        txt = _download_english_srt_subliminal(movie_path, cache_dir=cache_dir)
     if not txt:
         return []
-    cues: list[tuple[float, float]] = []
+    cues: list[tuple[float, float, str]] = []
     for block in re.split(r"\r?\n\r?\n", txt):
         m = _SRT_TS_RE.search(block)
         if not m:
             continue
-        body = " ".join(block.splitlines()[2:])
+        body = re.sub(r"<[^>]+>", "", " ".join(block.splitlines()[2:])).strip()
         if any(is_f_word(tok) for tok in _SRT_WORD_RE.findall(body)):
             s = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3)) + int(m.group(4)) / 1000.0
             e = int(m.group(5)) * 3600 + int(m.group(6)) * 60 + int(m.group(7)) + int(m.group(8)) / 1000.0
-            cues.append((s, max(s + 0.3, e)))
+            cues.append((s, max(s + 0.3, e), body[:200]))
     return cues
 
 
@@ -214,11 +269,13 @@ def _transcribe_wav(
         hits.extend(_collect_segment_hits(seg, time_offset=0.0, max_word_duration=max_word_duration))
 
     # Subtitle-guided unbatched (no-VAD) rescue pass for any English .srt f-word cue missed by batched VAD
-    srt_cues = _extract_srt_fword_cues(movie_path)
+    # (checks sidecar .srt -> embedded English subtitles -> automatic subliminal download!)
+    sub_cache_dir = progress_path.parent if progress_path is not None else None
+    srt_cues = _extract_srt_fword_cues(movie_path, cache_dir=sub_cache_dir, auto_download=True)
     if srt_cues:
         missed_cues = [
-            (cs, ce)
-            for cs, ce in srt_cues
+            (cs, ce, ctxt)
+            for cs, ce, ctxt in srt_cues
             if not any((cs - 3.5) <= h["start"] <= (ce + 3.5) for h in hits)
         ]
         if missed_cues:
@@ -228,7 +285,7 @@ def _transcribe_wav(
                     sr = wf.getframerate()
                     n_frames = wf.getnframes()
                     raw_model = getattr(model, "model", model)
-                    for cs, ce in missed_cues:
+                    for cs, ce, ctxt in missed_cues:
                         win_s = max(0.0, cs - 2.5)
                         win_e = min(n_frames / max(1.0, float(sr)), ce + 2.5)
                         if win_e <= win_s + 0.1:
@@ -238,13 +295,14 @@ def _transcribe_wav(
                         audio_f32 = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
                         if audio_f32.size < 1600:
                             continue
+                        cue_prompt = f"{ctxt} (fuck, fucking, motherfucker)" if ctxt else "Warning: explicit audio containing swearing: fuck, fuuuuck, fucked, fucking, motherfucker."
                         r_segs, _ = raw_model.transcribe(
                             audio_f32,
                             language="en",
                             beam_size=beam_size,
                             word_timestamps=True,
                             condition_on_previous_text=False,
-                            initial_prompt="Warning: explicit audio containing swearing: fuck, fuuuuck, fucked, fucking, motherfucker.",
+                            initial_prompt=cue_prompt,
                             vad_filter=False,
                         )
                         for r_seg in r_segs:
