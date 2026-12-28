@@ -178,14 +178,14 @@ def post_stage3_rotated_supine_scan(
     for a, b in expanded:
         t = a
         while t <= b and len(sample_ts) < max_scan_frames:
-            idx = bisect.bisect_left(mask_ts, t - 0.15)
-            already_covered = idx < len(mask_ts) and mask_ts[idx] <= t + 0.15
-            if not already_covered:
-                sample_ts.append(round(t, 2))
             idx_s = bisect.bisect_left(all_seeds, t)
             near_seed = (idx_s < len(all_seeds) and abs(all_seeds[idx_s] - t) <= 15.0) or (
                 idx_s > 0 and abs(all_seeds[idx_s - 1] - t) <= 15.0
             )
+            idx = bisect.bisect_left(mask_ts, t - 0.15)
+            already_covered = idx < len(mask_ts) and mask_ts[idx] <= t + 0.15
+            if (not already_covered) or near_seed:
+                sample_ts.append(round(t, 2))
             t += min(0.5, stride_sec) if near_seed else stride_sec
 
     if not sample_ts:
@@ -371,6 +371,42 @@ def post_stage3_rotated_supine_scan(
             except Exception:
                 pass
 
+    # Pass 1C: assdetailer-seg.pt on already-decoded raw active-scene frames (catches macro/neon/side-angle
+    # bare buttocks like The Town 00:17:24 that NudeNet 640m misses; verified by Qwen3-VL-8B in Phase 2!).
+    ass_hits: list[dict[str, Any]] = []
+    ass_pt = Path(__file__).resolve().parents[3] / "models" / "adetailer" / "assdetailer-seg.pt"
+    if ass_pt.is_file() and frames:
+        ass_model = YOLO(str(ass_pt))
+        try:
+            raw_list = [raw_fr for _, raw_fr, _ in frames]
+            for b_start in range(0, len(raw_list), 32):
+                batch_imgs = raw_list[b_start : b_start + 32]
+                batch_ts = [frames[b_start + i][0] for i in range(len(batch_imgs))]
+                preds = ass_model.predict(batch_imgs, imgsz=640, conf=0.42, verbose=False)
+                for ts_val, res in zip(batch_ts, preds):
+                    boxes = res.boxes
+                    if boxes is None or len(boxes) == 0:
+                        continue
+                    xyxy = boxes.xyxy.cpu().numpy()
+                    confs = boxes.conf.cpu().numpy()
+                    for bx, cf in zip(xyxy, confs):
+                        ass_hits.append(
+                            {
+                                "timestamp_sec": ts_val,
+                                "conf": round(float(cf), 4),
+                                "box": [round(float(v), 1) for v in bx],
+                                "source": "assdetailer_seg",
+                            }
+                        )
+        finally:
+            del ass_model
+            try:
+                import torch
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
+
     # Cluster hits within <= 2.5s into candidate events (keep peak rotation per cluster)
     raw_hits.sort(key=lambda h: h["timestamp_sec"])
     clusters: list[list[dict[str, Any]]] = []
@@ -396,6 +432,7 @@ def post_stage3_rotated_supine_scan(
         "scanned_frames": len(sample_ts),
         "raw_hits": len(raw_hits),
         "candidates": candidates,
+        "assdetailer_buttocks_hits": ass_hits,
         "elapsed_sec": round(time.perf_counter() - t0, 2),
     }
 

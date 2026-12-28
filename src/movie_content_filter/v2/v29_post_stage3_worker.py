@@ -169,6 +169,9 @@ def _run_phase1(args: argparse.Namespace) -> int:
         tail_expand_sec=60.0,
         stride_sec=2.0,
     )
+    ass_buttocks = supine_scan.get("assdetailer_buttocks_hits") or []
+    if ass_buttocks:
+        bscan.setdefault("buttocks_hits", []).extend(ass_buttocks)
     _write_worker_progress(
         qual_dir,
         1,
