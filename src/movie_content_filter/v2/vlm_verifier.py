@@ -1563,6 +1563,7 @@ def post_stage3_verify_genitalia_candidates(
             g_desc = str(g.get("description") or "")
             if (
                 (_GENITALIA_UPPER_BODY_FP_RE.search(g_desc) and not _GENITALIA_LOWER_BODY_GUARD_RE.search(g_desc))
+                or _SWIMWEAR_CONTRADICTION_RE.search(g_desc)
                 or bool(re.search(r"\bindistinct\s+(?:genital|area|shape|figure)\b", g_desc, re.IGNORECASE))
             ):
                 g_boxes = []
