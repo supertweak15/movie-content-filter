@@ -178,8 +178,8 @@ def post_stage3_rotated_supine_scan(
     for a, b in expanded:
         t = a
         while t <= b and len(sample_ts) < max_scan_frames:
-            idx = bisect.bisect_left(mask_ts, t - 0.5)
-            already_covered = idx < len(mask_ts) and mask_ts[idx] <= t + 0.5
+            idx = bisect.bisect_left(mask_ts, t - 0.15)
+            already_covered = idx < len(mask_ts) and mask_ts[idx] <= t + 0.15
             if not already_covered:
                 sample_ts.append(round(t, 2))
             idx_s = bisect.bisect_left(all_seeds, t)
