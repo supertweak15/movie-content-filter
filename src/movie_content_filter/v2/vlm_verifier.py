@@ -147,8 +147,8 @@ _ANIMAL_NONHUMAN_RE = re.compile(
     re.IGNORECASE,
 )
 _ZOOM_CLOTHED_TOP_FP_RE = re.compile(
-    r"\b(?:in\s+a\s+(?:dark|black|white|red|blue|lace|bloodied|torn|fringed|halter|tank|crop|tube)?\s*(?:halter\s+top|tank\s+top|crop\s+top|tube\s+top|top)"
-    r"|wearing\s+a\s+(?:black|white|dark|red|lace)?\s*(?:bra|lace\s+top|halter\s+top|tank\s+top|top|slip|camisole|shirt|dress|nightgown)"
+    r"\b(?:in\s+a\s+(?:dark|black|white|red|blue|pink|light-colored|lace|bloodied|torn|fringed|low-cut|halter|tank|crop|tube)?\s*(?:white|black|dark|red|blue)?\s*(?:halter\s+top|tank\s+top|crop\s+top|tube\s+top|low-cut\s+top|top|lace\s+bra|bra)"
+    r"|wearing\s+a\s+(?:black|white|dark|red|pink|light-colored|lace)?\s*(?:lace\s+bra|bra|lace\s+top|halter\s+top|tank\s+top|low-cut\s+top|top|slip|camisole|shirt|dress|nightgown)"
     r"|under\s+pants|with\s+suspenders|below\s+waistband)\b",
     re.IGNORECASE,
 )

@@ -539,19 +539,28 @@ def post_stage3_verify_rotated_supine(
                     if not (idx_m < len(mask_ts_now) and mask_ts_now[idx_m] <= t_p + 0.8):
                         probe_ts.append(round(t_p, 2))
                     t_p += 2.0
+            from .vlm_verifier import _SWIMWEAR_CONTRADICTION_RE, _ZOOM_CLOTHED_TOP_FP_RE
+
             for t_p in probe_ts:
                 fr_p = reader.grab(t_p)
                 if fr_p is None:
                     continue
                 lm_p = float(np.mean(fr_p[::8, ::8]))
-                if not (3.0 <= lm_p < 45.0):
+                # Only run 90-deg supine grounding on true pitch-dark frames (luma < 25, e.g. Rosemary's Baby luma=11-22),
+                # never on normal indoor rooms (luma 30-45) where rotating upright clothed people causes hallucinations!
+                if not (3.0 <= lm_p < 25.0):
                     continue
                 oh, ow = fr_p.shape[:2]
                 rfr = rotate_frame_cw(enhance_dark_bgr(fr_p), 90)
                 gres = vlm.ground_frame(rfr, max_dim=768)
                 gboxes = gres.get("boxes") or []
                 gdesc = str(gres.get("description") or "").lower()
-                if not gboxes or not any(k in gdesc for k in ("breast", "nipple", "genitalia", "vulva", "penis", "nudity")):
+                if (
+                    not gboxes
+                    or not any(k in gdesc for k in ("breast", "nipple", "genitalia", "vulva", "penis", "nudity"))
+                    or _ZOOM_CLOTHED_TOP_FP_RE.search(gdesc)
+                    or _SWIMWEAR_CONTRADICTION_RE.search(gdesc)
+                ):
                     continue
                 rot_vlm_hits += 1
                 tid = next_tid
@@ -899,6 +908,12 @@ def post_stage3_gemma12b_second_opinion(
                 )
                 for v in verdicts
             )
+            all_shirtless_male = all(bool(v.get("is_shirtless_male")) for v in verdicts)
+            # Never veto a track inside an active nudity scene (+-20s) for vague "clear skin and curve" /
+            # "skin tone and texture" reasons (protects side-profile bare breasts like The Housemaid 00:56:06
+            # where the nipple is clipped by the frame edge!); require explicit clothing/fabric or male chest!
+            if near_active and not (all_explicit_clothing or all_shirtless_male):
+                continue
             req_clv_conf = (
                 max(0.95, float(cleavage_veto_min_conf))
                 if (near_active or (is_dark_seg and not all_explicit_clothing))

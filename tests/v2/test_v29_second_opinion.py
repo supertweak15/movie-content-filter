@@ -179,3 +179,51 @@ def test_verify_rotated_supine_writes_masks_on_vlm_confirm(tmp_path: Path) -> No
     )
     assert res["confirmed"] == 1
     assert res["frames_added"] > 20
+
+
+def test_housemaid_active_scene_skin_curve_not_vetoed_and_clothed_top_regex(tmp_path: Path, monkeypatch) -> None:
+    import movie_content_filter.v2.v29_second_opinion as mod
+    from movie_content_filter.v2.vlm_verifier import _ZOOM_CLOTHED_TOP_FP_RE
+
+    for phrase in (
+        "A woman in a low-cut top with visible bare breasts.",
+        "A woman in a light-colored top with visible bare breasts.",
+        "A woman in a lace bra with visible bare breasts and nipples.",
+        "A woman in a torn white top with visible bare breasts",
+    ):
+        assert _ZOOM_CLOTHED_TOP_FP_RE.search(phrase), f"Expected match on: {phrase}"
+
+    db = _make_v29_db(tmp_path)
+    con = sqlite3.connect(str(db))
+    # Active VLM anchor at 3375s (00:56:15), and side-profile bare breast at 3366s (00:56:06)
+    con.execute("INSERT INTO nudity_detections (run_id, frame_index, timestamp_sec, detector, class_name, confidence, x0, y0, x1, y1, track_id) VALUES ('r1', 81000, 3375.0, 'qwen3_vl_targeted_recovery', 'NIPPLE_EXPOSED', 0.90, 500, 400, 600, 500, 10)")
+    con.execute("INSERT INTO nudity_detections (run_id, frame_index, timestamp_sec, detector, class_name, confidence, x0, y0, x1, y1, track_id) VALUES ('r1', 80784, 3366.0, 'c4_fp_filtered', 'NIPPLE_EXPOSED', 0.87, 1500, 500, 1900, 900, 11)")
+    con.execute("INSERT INTO frame_masks VALUES ('r1', 80784, 3366000, 3366.0, 320, 180, 'zlib_packbits', X'00', 0, 0, 10, 10, 401, 18, 12, '11')")
+    con.commit()
+    con.close()
+
+    class _FakeReader:
+        def grab(self, ts: float):
+            return np.full((1080, 1920, 3), 80, dtype=np.uint8)
+
+    monkeypatch.setattr(
+        mod,
+        "_query_vlm_json",
+        lambda *a, **kw: {
+            "visible_nipple_or_areola": False,
+            "is_clothed_cleavage_or_non_nude": True,
+            "is_shirtless_male": False,
+            "confidence": 0.95,
+            "reason": "clear skin and curve",
+        },
+    )
+    res = post_stage3_gemma12b_second_opinion(
+        movie_path=tmp_path / "dummy.mp4",
+        cache_db=db,
+        run_id="r1",
+        reader=_FakeReader(),
+        vlm=object(),
+    )
+    # MUST NOT veto 3366s (active-scene side-profile bare breast with no clothing reason!)
+    assert res["vetoed_cleavage"] == 0
+
