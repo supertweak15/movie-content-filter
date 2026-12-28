@@ -3134,18 +3134,24 @@ def post_stage3_targeted_vlm_recovery(
     # Exclude buttocks-only tracks so a buttocks hit never drags surrounding clothed/child scenes into Zoom8B,
     # and tighten expansion to +/-3.0s (instead of +/-10.0s) to stop bleeding into adjacent clothed scenes!
     buttocks_only_tids: set[str] = set()
+    nipple_tids: set[str] = set()
     tid_dets: dict[str, set[str]] = {}
-    for tid_r, det_r in con.execute(
-        "SELECT track_id, detector FROM nudity_detections WHERE run_id=?", (run_id,)
+    for tid_r, det_r, cls_r in con.execute(
+        "SELECT track_id, detector, class_name FROM nudity_detections WHERE run_id=?", (run_id,)
     ).fetchall():
         if tid_r is not None:
-            tid_dets.setdefault(str(tid_r), set()).add(str(det_r))
+            tid_s = str(tid_r)
+            tid_dets.setdefault(tid_s, set()).add(str(det_r))
+            if str(cls_r or "") == "NIPPLE_EXPOSED":
+                nipple_tids.add(tid_s)
     for tid_s, dset in tid_dets.items():
         if dset and dset.issubset({"trt640m_buttocks_vlm_verified", "qwen3_vl_buttocks_ground"}):
             buttocks_only_tids.add(tid_s)
 
     det_ts: list[float] = []
     buttocks_only_ts: list[float] = []
+    single_breast_probe_ts: list[float] = []
+    last_sb_ts = -999.0
     for ts_r, csv_r in con.execute(
         "SELECT timestamp_sec, track_ids_csv FROM frame_masks WHERE run_id=? ORDER BY timestamp_sec ASC", (run_id,)
     ).fetchall():
@@ -3153,7 +3159,18 @@ def post_stage3_targeted_vlm_recovery(
         if tids_here and all(t in buttocks_only_tids for t in tids_here):
             buttocks_only_ts.append(float(ts_r))
             continue
-        det_ts.append(float(ts_r))
+        f_ts_r = float(ts_r)
+        det_ts.append(f_ts_r)
+        # Collect sparse (0.75s-spaced, <=40 frames/movie) probes on single-track NIPPLE_EXPOSED
+        # masks so Zoom8B can union a missed second exposed breast on the same frame (e.g. The Town 00:17:19).
+        if (
+            len(tids_here) == 1
+            and tids_here[0] in nipple_tids
+            and (f_ts_r - last_sb_ts) >= 0.75
+            and len(single_breast_probe_ts) < 40
+        ):
+            single_breast_probe_ts.append(round(f_ts_r, 2))
+            last_sb_ts = f_ts_r
     # If a confirmed bare-buttocks segment occurs within 15s of an already-confirmed breast/genitalia
     # scene (e.g. Dallas Buyers Club 01:36:32 right after 01:36:22), keep it in active_intervals so
     # Zoom8B doesn't stop scanning mid-scene before 01:36:38, while isolated buttocks stay excluded.
@@ -3443,6 +3460,24 @@ def post_stage3_targeted_vlm_recovery(
                 cx1, cx2 = int(fw * 0.32), int(fw * 0.80)
                 active_scanned += 1
                 futs.append(pool.submit(_run_zoom_item, ts, fr[cy1:cy2, cx1:cx2], True, cx1, cy1))
+        # Second-breast union check on single-track NIPPLE_EXPOSED frames (e.g. The Town 00:17:19):
+        # catches an unblurred second breast right next to an already-masked breast.
+        sb_prev_thumb: np.ndarray | None = None
+        sb_prev_ts = -999.0
+        for sb_ts in single_breast_probe_ts:
+            if _in_vetoed_span(sb_ts, pad=1.5):
+                continue
+            fr_sb = reader.grab(sb_ts)
+            if fr_sb is None:
+                continue
+            th_sb = cv2.resize(cv2.cvtColor(fr_sb, cv2.COLOR_BGR2GRAY), (64, 36), interpolation=cv2.INTER_AREA).astype(np.float32)
+            if sb_prev_thumb is not None and (sb_ts - sb_prev_ts) <= 2.5 and float(np.mean(np.abs(th_sb - sb_prev_thumb))) < 2.2:
+                continue
+            sb_prev_thumb = th_sb
+            sb_prev_ts = sb_ts
+            sb_luma = float(np.mean(fr_sb[::8, ::8]))
+            active_scanned += 1
+            futs.append(pool.submit(_run_zoom_item, sb_ts, fr_sb, sb_luma < 85.0, 0, 0, False))
         zoom_results = [f.result() for f in futs]
 
     for ts, mapped_boxes, desc in zoom_results:
