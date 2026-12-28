@@ -4226,6 +4226,7 @@ def post_stage3_vlm_prune(
 
         all_vetoed_tids: set[str] = set()
         disputed_male_vetoes: list[dict[str, Any]] = []
+        disputed_clothed_vetoes: list[dict[str, Any]] = []
         for cand, dec in all_results:
             # Fail-open guard: never let "dark, indistinct/shadowy/empty" veto a strong Stage 3 track (>=0.72, >=15 dets)
             if (
@@ -4315,6 +4316,24 @@ def post_stage3_vlm_prune(
                             "peak_sec": float(pk0[2]),
                             "peak_box": [float(pk0[5]), float(pk0[6]), float(pk0[7]), float(pk0[8])],
                             "max_conf": cand["max_conf"],
+                        }
+                    )
+                elif (
+                    dec.reason == "VLM_CLOTHED_NONNUDE_VETO"
+                    and cand["peak_class"] == "NIPPLE_EXPOSED"
+                    and cand["det_count"] >= 8
+                    and cand["max_conf"] >= 0.45
+                    and cand.get("picks")
+                ):
+                    pk0 = cand["picks"][0]
+                    disputed_clothed_vetoes.append(
+                        {
+                            "start_sec": round(cand["start_sec"], 2),
+                            "end_sec": round(cand["end_sec"], 2),
+                            "peak_sec": float(pk0[2]),
+                            "peak_box": [float(pk0[5]), float(pk0[6]), float(pk0[7]), float(pk0[8])],
+                            "max_conf": cand["max_conf"],
+                            "det_count": cand["det_count"],
                         }
                     )
         # Remove ALL orphan SAM/NVOF propagation tails belonging exclusively to the UNION of all
@@ -4485,12 +4504,16 @@ def post_stage3_vlm_prune(
 
     con.commit()
     con.close()
+    # Keep top 6 strongest multi-frame clothed vetoes for Gemma-3-12B tight macro double-check
+    # (catches wardrobe-slip nipples like Roofman 01:19:36 where Qwen3-VL-8B saw the dark blue top!)
+    disputed_clothed_vetoes.sort(key=lambda x: (x["det_count"], x["max_conf"]), reverse=True)
     res = {
         "checked": len(candidates),
         "vetoed": len(vetoed_tracks),
         "elapsed_sec": round(time.perf_counter() - t0, 2),
         "tracks": vetoed_tracks,
         "disputed_male_vetoes": disputed_male_vetoes,
+        "disputed_clothed_vetoes": disputed_clothed_vetoes[:6],
     }
     if out_json is not None:
         out_json.write_text(json.dumps(res, indent=2), encoding="utf-8")

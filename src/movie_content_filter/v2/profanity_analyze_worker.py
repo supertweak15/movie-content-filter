@@ -51,21 +51,43 @@ _SRT_WORD_RE = re.compile(r"[A-Za-z*#@'\-]+")
 
 
 def _extract_srt_fword_cues(movie_path: Path | None) -> list[tuple[float, float]]:
-    """Return ``(start_sec, end_sec)`` cues containing an f-word from a sidecar English ``.srt``."""
-    if movie_path is None or not movie_path.parent.is_dir():
+    """Return ``(start_sec, end_sec)`` cues containing an f-word from sidecar OR embedded English subtitles."""
+    if movie_path is None:
         return []
-    srts = sorted(movie_path.parent.glob("*.srt"))
-    if not srts:
-        return []
-    # Prefer sidecar matching movie stem or English tag; fall back to first .srt
-    stem_low = movie_path.stem.lower()
-    chosen = next(
-        (s for s in srts if stem_low in s.stem.lower() or s.stem.lower().endswith((".en", ".eng", "_en", "english"))),
-        srts[0],
-    )
-    try:
-        txt = chosen.read_text(encoding="utf-8", errors="ignore")
-    except OSError:
+    txt = ""
+    if movie_path.parent.is_dir():
+        srts = sorted(movie_path.parent.glob("*.srt"))
+        if srts:
+            stem_low = movie_path.stem.lower()
+            chosen = next(
+                (s for s in srts if stem_low in s.stem.lower() or s.stem.lower().endswith((".en", ".eng", "_en", "english"))),
+                srts[0],
+            )
+            try:
+                txt = chosen.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                txt = ""
+    # Fallback: extract embedded English text subtitle track (SRT/ASS/MOV_TEXT) via FFmpeg (<0.5s CPU)
+    if not txt and movie_path.is_file():
+        import subprocess
+        try:
+            proc = subprocess.run(
+                [
+                    "ffmpeg", "-hide_banner", "-loglevel", "error",
+                    "-i", str(movie_path),
+                    "-map", "0:s:m:language:eng?", "-map", "0:s:0?",
+                    "-c:s", "srt", "-f", "srt", "pipe:1",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=12.0,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                txt = proc.stdout.decode("utf-8", errors="ignore")
+        except Exception:
+            txt = ""
+    if not txt:
         return []
     cues: list[tuple[float, float]] = []
     for block in re.split(r"\r?\n\r?\n", txt):
@@ -210,6 +232,49 @@ def _transcribe_wav(
                         win_s = max(0.0, cs - 2.5)
                         win_e = min(n_frames / max(1.0, float(sr)), ce + 2.5)
                         if win_e <= win_s + 0.1:
+                            continue
+                        wf.setpos(int(win_s * sr))
+                        pcm = wf.readframes(int((win_e - win_s) * sr))
+                        audio_f32 = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+                        if audio_f32.size < 1600:
+                            continue
+                        r_segs, _ = raw_model.transcribe(
+                            audio_f32,
+                            language="en",
+                            beam_size=beam_size,
+                            word_timestamps=True,
+                            condition_on_previous_text=False,
+                            initial_prompt="Warning: explicit audio containing swearing: fuck, fuuuuck, fucked, fucking, motherfucker.",
+                            vad_filter=False,
+                        )
+                        for r_seg in r_segs:
+                            hits.extend(_collect_segment_hits(r_seg, time_offset=win_s, max_word_duration=max_word_duration))
+            except Exception:
+                pass
+
+    # Profanity-burst unbatched (no-VAD) local rescan:
+    # When two f-words occur within 30s of each other (active swearing exchange, e.g. Roofman 00:26:24 & 00:26:44
+    # with a missed f-word in between at 00:26:35), rescan the gap unbatched with vad_filter=False (~0.4s/gap).
+    if len(hits) >= 2:
+        hits.sort(key=lambda x: x["start"])
+        burst_gaps: list[tuple[float, float]] = []
+        for idx_h in range(len(hits) - 1):
+            g0 = float(hits[idx_h]["end"])
+            g1 = float(hits[idx_h + 1]["start"])
+            if 3.0 <= (g1 - g0) <= 30.0:
+                burst_gaps.append((max(0.0, g0 - 1.0), g1 + 1.0))
+        if burst_gaps:
+            emit("burst_rescue", 97.0, duration, f"Rescanning {len(burst_gaps[:12])} profanity-burst gaps (no-VAD)")
+            try:
+                with wave.open(str(asr_wav), "rb") as wf:
+                    sr = wf.getframerate()
+                    n_frames = wf.getnframes()
+                    max_t = n_frames / max(1.0, float(sr))
+                    raw_model = getattr(model, "model", model)
+                    for g0, g1 in burst_gaps[:12]:
+                        win_s = max(0.0, g0)
+                        win_e = min(max_t, g1)
+                        if win_e <= win_s + 0.5:
                             continue
                         wf.setpos(int(win_s * sr))
                         pcm = wf.readframes(int((win_e - win_s) * sr))

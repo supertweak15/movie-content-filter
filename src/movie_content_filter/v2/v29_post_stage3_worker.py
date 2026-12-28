@@ -495,6 +495,7 @@ def _run_phase2(args: argparse.Namespace) -> int:
             run_id=rid,
             reader=reader,
             disputed_male_vetoes=prune.get("disputed_male_vetoes") or [],
+            disputed_clothed_vetoes=prune.get("disputed_clothed_vetoes") or [],
             out_json=qual_dir / "gemma12b-second-opinion.json",
         )
     mp = mp8
@@ -514,6 +515,8 @@ def _run_phase2(args: argparse.Namespace) -> int:
             "vetoed_cleavage": gemma_res.get("vetoed_cleavage", 0),
             "checked_male_rescue": gemma_res.get("checked_male_rescue", 0),
             "rescued_female": gemma_res.get("rescued_female", 0),
+            "checked_clothed_rescue": gemma_res.get("checked_clothed_rescue", 0),
+            "rescued_clothed": gemma_res.get("rescued_clothed", 0),
         },
         "vlm_prune": {"checked": prune["checked"], "vetoed": prune["vetoed"]},
     }

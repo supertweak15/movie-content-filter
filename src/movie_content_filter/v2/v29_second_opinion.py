@@ -751,8 +751,10 @@ def post_stage3_gemma12b_second_opinion(
     reader: Any,
     vlm: Any | None = None,
     disputed_male_vetoes: list[dict[str, Any]] | None = None,
+    disputed_clothed_vetoes: list[dict[str, Any]] | None = None,
     cleavage_veto_min_conf: float = 0.90,
     female_rescue_min_conf: float = 0.85,
+    clothed_rescue_min_conf: float = 0.92,
     out_json: Path | None = None,
 ) -> dict[str, Any]:
     """Run Gemma-3-12B-it-abliterated second-opinion audit on surviving NIPPLE_EXPOSED tracks
@@ -808,9 +810,10 @@ def post_stage3_gemma12b_second_opinion(
     vlm_anchor_ts.sort()
 
     disputed_list = list(disputed_male_vetoes or [])
-    if not segments and not disputed_list:
+    clothed_disputed_list = list(disputed_clothed_vetoes or [])
+    if not segments and not disputed_list and not clothed_disputed_list:
         con.close()
-        return {"checked_cleavage": 0, "vetoed_cleavage": 0, "checked_male_rescue": 0, "rescued_female": 0, "elapsed_sec": 0.0}
+        return {"checked_cleavage": 0, "vetoed_cleavage": 0, "checked_male_rescue": 0, "rescued_female": 0, "checked_clothed_rescue": 0, "rescued_clothed": 0, "elapsed_sec": 0.0}
 
     own_vlm = vlm is None
     if own_vlm:
@@ -830,6 +833,7 @@ def post_stage3_gemma12b_second_opinion(
 
     vetoed_cleavage: list[dict[str, Any]] = []
     rescued_female: list[dict[str, Any]] = []
+    rescued_clothed: list[dict[str, Any]] = []
     all_vetoed_tids: set[str] = set()
 
     from concurrent.futures import ThreadPoolExecutor
@@ -1056,6 +1060,72 @@ def post_stage3_gemma12b_second_opinion(
                         "gemma_reason": str(v.get("reason", "")),
                     }
                 )
+
+        # Pass C: Disputed multi-frame VLM_CLOTHED_NONNUDE_VETO macro zoom double-check
+        # (catches wardrobe-slip nipples like Roofman 01:19:36 where Qwen3-VL-8B saw the dark blue top
+        # and missed the slipped-out nipple at the edge of the frame; requires >=0.92 Gemma certainty!)
+        for dc in clothed_disputed_list:
+            pk_ts = float(dc["peak_sec"])
+            pk_box = [float(v) for v in dc["peak_box"]]
+            fr = reader.grab(pk_ts)
+            if fr is None:
+                continue
+            lm = float(np.mean(fr[::8, ::8]))
+            fr_enh = enhance_dark_bgr(fr) if (3.0 <= lm < 65.0) else fr
+            jpg = _build_two_panel_macro_jpeg(fr_enh, pk_box)
+            if jpg is None:
+                continue
+            v = _query_vlm_json(
+                vlm,
+                jpg,
+                _GEMMA_CLEAVAGE_SYSTEM_PROMPT,
+                "Inspect the tight zoomed red box on the right panel. Is an actual bare female nipple/areola physically slipped out and visible (even next to a top/dress/strap), or is it completely covered?",
+            )
+            if "error" in v:
+                continue
+            if (
+                bool(v.get("visible_nipple_or_areola"))
+                and (not bool(v.get("is_clothed_cleavage_or_non_nude")))
+                and (not bool(v.get("is_shirtless_male")))
+                and float(v.get("confidence", 0.0)) >= clothed_rescue_min_conf
+            ):
+                tid = next_tid
+                next_tid += 1
+                t0_r = float(dc["start_sec"])
+                t1_r = float(dc["end_sec"])
+                fi_pk = int(round(pk_ts * fps))
+                con.execute(
+                    "INSERT INTO nudity_detections (run_id, frame_index, timestamp_sec, detector, class_name, confidence, x0, y0, x1, y1, track_id) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (run_id, fi_pk, pk_ts, "gemma12b_clothed_slip_rescue", "NIPPLE_EXPOSED", float(dc.get("max_conf", 0.7)), pk_box[0], pk_box[1], pk_box[2], pk_box[3], tid),
+                )
+                x0, y0, x1, y1 = pk_box
+                bw, bh = max(24.0, x1 - x0), max(24.0, y1 - y0)
+                m_arr = np.zeros((mask_h, mask_w), dtype=np.bool_)
+                mx0 = max(0, int(round((x0 - 0.35 * bw) * sx)))
+                my0 = max(0, int(round((y0 - 0.35 * bh) * sy)))
+                mx1 = min(mask_w, max(mx0 + 2, int(round((x1 + 0.35 * bw) * sx))))
+                my1 = min(mask_h, max(my0 + 2, int(round((y1 + 0.35 * bh) * sy))))
+                m_arr[my0:my1, mx0:mx1] = True
+                if np.any(m_arr):
+                    blob, _, _, ubox = encode_mask_zlib_bits(m_arr)
+                    for fi in range(int(round(max(0.0, t0_r - 0.35) * fps)), int(round((t1_r + 0.35) * fps)) + 1):
+                        ts_f = fi / fps
+                        if con.execute("SELECT 1 FROM frame_masks WHERE run_id=? AND frame_index=?", (run_id, fi)).fetchone() is None:
+                            con.execute(
+                                "INSERT INTO frame_masks (run_id, frame_index, pts_ms, timestamp_sec, mask_width, mask_height, "
+                                "mask_encoding, mask_zlib_bits, union_x0, union_y0, union_x1, union_y1, blur_kernel, safety_dilation, feather, track_ids_csv) "
+                                "VALUES (?, ?, ?, ?, ?, ?, 'zlib_packbits', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                                (run_id, fi, int(round(ts_f * 1000.0)), ts_f, mask_w, mask_h, blob, ubox[0], ubox[1], ubox[2], ubox[3], blur_k, dil_px, fth_px, str(tid)),
+                            )
+                rescued_clothed.append(
+                    {
+                        "start_sec": round(t0_r, 2),
+                        "end_sec": round(t1_r, 2),
+                        "gemma_conf": round(float(v.get("confidence", 0.0)), 3),
+                        "gemma_reason": str(v.get("reason", "")),
+                    }
+                )
     finally:
         if own_vlm and vlm is not None:
             vlm.close()
@@ -1067,9 +1137,12 @@ def post_stage3_gemma12b_second_opinion(
         "vetoed_cleavage": len(vetoed_cleavage),
         "checked_male_rescue": len(disputed_list),
         "rescued_female": len(rescued_female),
+        "checked_clothed_rescue": len(clothed_disputed_list),
+        "rescued_clothed": len(rescued_clothed),
         "elapsed_sec": round(time.perf_counter() - t0, 2),
         "vetoed_cleavage_tracks": vetoed_cleavage,
         "rescued_female_tracks": rescued_female,
+        "rescued_clothed_tracks": rescued_clothed,
     }
     if out_json is not None:
         out_json.write_text(json.dumps(res, indent=2), encoding="utf-8")
