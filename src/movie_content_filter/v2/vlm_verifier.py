@@ -3573,6 +3573,19 @@ def post_stage3_targeted_vlm_recovery(
 
             eff_hold = max(float(hold_half_sec), 3.0)
             fi_start, fi_end = _cut_aware_hold_bounds(reader, ts, eff_hold, fps, duration_sec)
+            # If the camera panned smoothly so _cut_aware_hold_bounds stopped slightly before an
+            # already-existing continuous frame_mask track ended (e.g. last 4 frames of a 2-breast
+            # close-up pan in The Town 00:17:19), extend fi_end up to +0.5s while existing masks
+            # are already present (zero risk of bleeding into unmasked shots!).
+            max_ext = int(round(0.5 * fps))
+            for _ in range(max_ext):
+                nxt_fi = fi_end + 1
+                if con.execute(
+                    "SELECT 1 FROM frame_masks WHERE run_id=? AND frame_index=?", (run_id, nxt_fi)
+                ).fetchone() is not None:
+                    fi_end = nxt_fi
+                else:
+                    break
             for fi in range(fi_start, fi_end + 1):
                 fts = fi / fps
                 pts_ms = int(round(fts * 1000.0))
@@ -3764,6 +3777,19 @@ def post_stage3_buttocks_triggered_vlm_ground(
 
             eff_hold = max(float(hold_half_sec), 3.0)
             fi_start, fi_end = _cut_aware_hold_bounds(reader, ts, eff_hold, fps, duration_sec)
+            # If the camera panned smoothly so _cut_aware_hold_bounds stopped slightly before an
+            # already-existing continuous frame_mask track ended (e.g. last 4 frames of a 2-breast
+            # close-up pan in The Town 00:17:19), extend fi_end up to +0.5s while existing masks
+            # are already present (zero risk of bleeding into unmasked shots!).
+            max_ext = int(round(0.5 * fps))
+            for _ in range(max_ext):
+                nxt_fi = fi_end + 1
+                if con.execute(
+                    "SELECT 1 FROM frame_masks WHERE run_id=? AND frame_index=?", (run_id, nxt_fi)
+                ).fetchone() is not None:
+                    fi_end = nxt_fi
+                else:
+                    break
             for fi in range(fi_start, fi_end + 1):
                 fts = fi / fps
                 pts_ms = int(round(fts * 1000.0))
