@@ -150,10 +150,11 @@ _ANIMAL_NONHUMAN_RE = re.compile(
     re.IGNORECASE,
 )
 _ZOOM_CLOTHED_TOP_FP_RE = re.compile(
-    r"\b(?:in\s+a\s+(?:dark|black|white|red|blue|green|yellow|pink|purple|brown|grey|gray|orange|light-colored|lace|bloodied|torn|fringed|low-cut|revealing|halter|tank|crop|tube|leopard-print|patterned|floral|striped)?\s*(?:white|black|dark|red|blue|green)?\s*(?:halter\s+top|tank\s+top|crop\s+top|tube\s+top|low-cut\s+top|revealing\s+top|top|lace\s+bra|bra|jacket|dress|shirt)"
-    r"|in\s+(?:ornate|patterned|traditional|medieval|revealing)\s+(?:clothing|costumes?|outfits?|dresses?|gowns?|attire)"
+    r"\b(?:in\s+a\s+(?:dark|black|white|red|blue|green|yellow|pink|purple|brown|grey|gray|orange|light-colored|lace|bloodied|torn|fringed|low-cut|revealing|translucent|sheer|halter|tank|crop|tube|leopard-print|patterned|floral|striped)?\s*(?:white|black|dark|red|blue|green)?\s*(?:halter\s+top|tank\s+top|crop\s+top|tube\s+top|low-cut\s+top|revealing\s+top|top|lace\s+bra|bra|jacket|dress|shirt|outfit)"
+    r"|in\s+(?:ornate|patterned|traditional|medieval|revealing|translucent|sheer)\s+(?:clothing|costumes?|outfits?|dresses?|gowns?|attire)"
     r"|(?:with|and)\s+a\s+(?:red|blue|green|black|white|pink|dark|light-colored|leopard-print|patterned|low-cut|revealing)\s+(?:top|bra|shirt|dress)"
     r"|wearing\s+a\s+(?:black|white|dark|red|blue|green|pink|light-colored|lace|leopard-print|patterned|low-cut|revealing)?\s*(?:lace\s+bra|bra|lace\s+top|halter\s+top|tank\s+top|low-cut\s+top|revealing\s+top|top|slip|camisole|shirt|dress|nightgown)"
+    r"|(?:under|through)\s+a\s+(?:sheer|translucent|low-cut|black|white|dark|red|blue)\s+(?:garment|top|outfit|dress|fabric)"
     r"|under\s+pants|with\s+suspenders|below\s+waistband)\b",
     re.IGNORECASE,
 )
@@ -3152,7 +3153,7 @@ def post_stage3_targeted_vlm_recovery(
         # breast on the same frame (e.g. The Town 00:17:19).
         if str(cls_r or "") == "NIPPLE_EXPOSED":
             f_det_ts = float(det_ts_r)
-            if (f_det_ts - last_sb_ts) >= 0.75 and len(single_breast_probe_ts) < 40:
+            if (f_det_ts - last_sb_ts) >= 0.75 and len(single_breast_probe_ts) < 20:
                 single_breast_probe_ts.append(round(f_det_ts, 2))
                 last_sb_ts = f_det_ts
     for tid_s, dset in tid_dets.items():
@@ -3384,8 +3385,9 @@ def post_stage3_targeted_vlm_recovery(
                     and not _GENITALIA_LOWER_BODY_GUARD_RE.search(desc_str)
                 ):
                     continue
-                # Reject beach/swimsuit/bikini Zoom8B hallucinations (e.g. Baywatch red swimsuits)
-                if _SWIMWEAR_CONTRADICTION_RE.search(desc_str) and not _EXPLICIT_EXPOSED_OVERRIDE_RE.search(ver.reason):
+                # Reject beach/swimsuit/bikini/lingerie Zoom8B hallucinations unconditionally
+                # (e.g. Baywatch red swimsuits, We're the Millers white bikini/lingerie striptease)
+                if _SWIMWEAR_CONTRADICTION_RE.search(desc_str):
                     continue
                 if norm_cls == "NIPPLE_EXPOSED":
                     # Run 768px full-person gender check on Zoom8B NIPPLE_EXPOSED boxes so shirtless men

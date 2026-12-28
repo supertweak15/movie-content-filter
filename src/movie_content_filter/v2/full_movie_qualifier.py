@@ -1168,7 +1168,7 @@ def _analyze_chunk_c4_fp_filtered(
     if run_tiled and not erax_merged and not y26_dets and n > 0:
         sample_step = max(1, n // 6)
         min_chunk_luma = min(float(np.mean(frames[i][::8, ::8])) for i in range(0, n, sample_step))
-        if min_chunk_luma >= 72.0:
+        if min_chunk_luma >= 60.0:
             run_tiled = False
     if run_tiled:
         tiled_male_candidates, tiled_640m_candidates = run_tiled_pass(
