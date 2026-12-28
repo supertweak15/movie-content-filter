@@ -332,7 +332,7 @@ def post_stage3_rotated_supine_scan(
             for b_start in range(0, len(top_imgs), 32):
                 batch_imgs = top_imgs[b_start : b_start + 32]
                 batch_ts = [frames[b_start + i][0] for i in range(len(batch_imgs))]
-                preds = nn_model.predict(batch_imgs, imgsz=640, conf=0.21, rect=False, verbose=False)
+                preds = nn_model.predict(batch_imgs, imgsz=640, conf=0.16, rect=False, verbose=False)
                 for ts_val, res in zip(batch_ts, preds):
                     boxes = res.boxes
                     if boxes is None or len(boxes) == 0:
