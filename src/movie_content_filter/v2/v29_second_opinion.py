@@ -544,14 +544,24 @@ def post_stage3_verify_rotated_supine(
         t_end = float(cand["end_sec"]) + pad_sec
         f_start = int(round(t_start * fps))
         f_end = int(round(t_end * fps))
-        # Build union mask in mask coords with 25% safety padding
+        # Build union mask in mask coords with 25% safety padding (and for confirmed top-180
+        # upside-down arched breasts, widen horizontally toward frame center so the paired
+        # adjacent breast right beside it is also covered even if only one breast crossed threshold!)
         m_arr = np.zeros((mask_h, mask_w), dtype=np.bool_)
         for h in hits:
             x0, y0, x1, y1 = h["orig_box"]
             bw, bh = max(24.0, x1 - x0), max(24.0, y1 - y0)
-            mx0 = max(0, int(round((x0 - 0.25 * bw) * sx)))
+            pad_l = 0.25 * bw
+            pad_r = 0.25 * bw
+            if h.get("crop_rect") and str(h.get("class_name") or "") == "NIPPLE_EXPOSED":
+                cx_box = 0.5 * (x0 + x1)
+                if cx_box < 0.5 * float(vid_w):
+                    pad_r = max(pad_r, 1.35 * bw)
+                else:
+                    pad_l = max(pad_l, 1.35 * bw)
+            mx0 = max(0, int(round((x0 - pad_l) * sx)))
             my0 = max(0, int(round((y0 - 0.25 * bh) * sy)))
-            mx1 = min(mask_w, max(mx0 + 2, int(round((x1 + 0.25 * bw) * sx))))
+            mx1 = min(mask_w, max(mx0 + 2, int(round((x1 + pad_r) * sx))))
             my1 = min(mask_h, max(my0 + 2, int(round((y1 + 0.25 * bh) * sy))))
             m_arr[my0:my1, mx0:mx1] = True
         if not np.any(m_arr):
