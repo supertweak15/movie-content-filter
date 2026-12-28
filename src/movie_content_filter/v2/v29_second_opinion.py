@@ -171,7 +171,9 @@ def post_stage3_rotated_supine_scan(
     raw_intervals = [(max(0.0, s - tail_expand_sec), s + tail_expand_sec) for s in all_seeds]
     expanded = _merge_intervals(raw_intervals, gap_sec=4.0)
 
-    # Sample at stride_sec, skipping timestamps already covered by an existing mask within +-0.5s
+    # Sample at 0.5s stride inside +-15s of active seeds (so brief 0.8s strip-club/inverted cuts
+    # like The Town 00:17:22 are never stepped over), and stride_sec in outer tails, skipping
+    # timestamps already covered by an existing mask within +-0.5s.
     sample_ts: list[float] = []
     for a, b in expanded:
         t = a
@@ -180,7 +182,11 @@ def post_stage3_rotated_supine_scan(
             already_covered = idx < len(mask_ts) and mask_ts[idx] <= t + 0.5
             if not already_covered:
                 sample_ts.append(round(t, 2))
-            t += stride_sec
+            idx_s = bisect.bisect_left(all_seeds, t)
+            near_seed = (idx_s < len(all_seeds) and abs(all_seeds[idx_s] - t) <= 15.0) or (
+                idx_s > 0 and abs(all_seeds[idx_s - 1] - t) <= 15.0
+            )
+            t += min(0.5, stride_sec) if near_seed else stride_sec
 
     if not sample_ts:
         return {"scanned_frames": 0, "candidates": [], "elapsed_sec": round(time.perf_counter() - t0, 2)}
@@ -200,7 +206,7 @@ def post_stage3_rotated_supine_scan(
     }
 
     # Group sample_ts into contiguous intervals so we seek ONCE per interval (9x faster than 360 random HDD seeks!)
-    frames: list[tuple[float, np.ndarray]] = []
+    frames: list[tuple[float, np.ndarray, np.ndarray]] = []
     orig_w, orig_h = 0, 0
     try:
         import av  # type: ignore[import-untyped]
@@ -237,7 +243,7 @@ def post_stage3_rotated_supine_scan(
                     lm = float(np.mean(fr[::8, ::8]))
                     if lm >= 2.0:
                         enh = enhance_dark_bgr(fr) if lm < 70.0 else fr
-                        frames.append((round(f_ts, 2), enh))
+                        frames.append((round(f_ts, 2), fr, enh))
                     g_idx += 1
                     while g_idx < len(grp) and grp[g_idx] <= f_ts + 0.08:
                         g_idx += 1
@@ -256,7 +262,7 @@ def post_stage3_rotated_supine_scan(
                     lm = float(np.mean(fr[::8, ::8]))
                     if lm >= 2.0:
                         enh = enhance_dark_bgr(fr) if lm < 70.0 else fr
-                        frames.append((ts, enh))
+                        frames.append((ts, fr, enh))
 
     if not frames:
         return {"scanned_frames": 0, "raw_hits": 0, "candidates": [], "elapsed_sec": round(time.perf_counter() - t0, 2)}
@@ -265,7 +271,7 @@ def post_stage3_rotated_supine_scan(
     raw_hits: list[dict[str, Any]] = []
     try:
         for deg in (90, 180, 270):
-            rot_imgs = [rotate_frame_cw(fr, deg) for _, fr in frames]
+            rot_imgs = [rotate_frame_cw(enh_fr, deg) for _, _, enh_fr in frames]
             for b_start in range(0, len(rot_imgs), 32):
                 batch_imgs = rot_imgs[b_start : b_start + 32]
                 batch_ts = [frames[b_start + i][0] for i in range(len(batch_imgs))]
@@ -309,6 +315,61 @@ def post_stage3_rotated_supine_scan(
                 torch.cuda.empty_cache()
         except Exception:
             pass
+
+    # Pass 1B: NudeNet 640m on 180-deg-flipped top-half center crop (catches upside-down arched
+    # breasts near the top edge of the frame, e.g. The Town 00:17:22, verified by Qwen3-VL-8B at 0.98!).
+    nn_eng = Path(__file__).resolve().parents[3] / "models" / "trt" / "nudenet_640m_fp16_s640_b32.engine"
+    if nn_eng.is_file() and orig_w > 0 and orig_h > 0:
+        cx0 = int(orig_w * 0.20)
+        cx1 = int(orig_w * 0.80)
+        cy0 = 0
+        cy1 = int(orig_h * 0.48)
+        cw_crop = max(1, cx1 - cx0)
+        ch_crop = max(1, cy1 - cy0)
+        nn_model = YOLO(str(nn_eng), task="detect")
+        try:
+            top_imgs = [rotate_frame_cw(raw_fr[cy0:cy1, cx0:cx1], 180) for _, raw_fr, _ in frames]
+            for b_start in range(0, len(top_imgs), 32):
+                batch_imgs = top_imgs[b_start : b_start + 32]
+                batch_ts = [frames[b_start + i][0] for i in range(len(batch_imgs))]
+                preds = nn_model.predict(batch_imgs, imgsz=640, conf=0.21, rect=False, verbose=False)
+                for ts_val, res in zip(batch_ts, preds):
+                    boxes = res.boxes
+                    if boxes is None or len(boxes) == 0:
+                        continue
+                    xyxy = boxes.xyxy.cpu().numpy()
+                    confs = boxes.conf.cpu().numpy()
+                    clss = boxes.cls.cpu().numpy().astype(int)
+                    for bx, cf, ci in zip(xyxy, confs, clss):
+                        if int(ci) != 3:  # NudeNet class 3 = FEMALE_BREAST_EXPOSED
+                            continue
+                        rot_box = [round(float(v), 1) for v in bx]
+                        inv_c = inverse_rotate_box(rot_box, cw_crop, ch_crop, 180)
+                        orig_box = [
+                            round(inv_c[0] + cx0, 1),
+                            round(inv_c[1] + cy0, 1),
+                            round(inv_c[2] + cx0, 1),
+                            round(inv_c[3] + cy0, 1),
+                        ]
+                        raw_hits.append(
+                            {
+                                "timestamp_sec": ts_val,
+                                "rot_deg": 180,
+                                "class_name": "NIPPLE_EXPOSED",
+                                "conf": round(float(cf), 4),
+                                "rot_box": rot_box,
+                                "orig_box": orig_box,
+                                "crop_rect": [cx0, cy0, cx1, cy1],
+                            }
+                        )
+        finally:
+            del nn_model
+            try:
+                import torch
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
 
     # Cluster hits within <= 2.5s into candidate events (keep peak rotation per cluster)
     raw_hits.sort(key=lambda h: h["timestamp_sec"])
@@ -425,9 +486,14 @@ def post_stage3_verify_rotated_supine(
         fr = reader.grab(float(pk["timestamp_sec"]))
         if fr is None:
             continue
-        lm = float(np.mean(fr[::8, ::8]))
-        fr_enh = enhance_dark_bgr(fr) if (2.0 <= lm < 70.0) else fr
-        rot_fr = rotate_frame_cw(fr_enh, int(pk["rot_deg"]))
+        crop_rect = pk.get("crop_rect")
+        if crop_rect and len(crop_rect) == 4:
+            cx0, cy0, cx1, cy1 = [int(v) for v in crop_rect]
+            rot_fr = rotate_frame_cw(fr[cy0:cy1, cx0:cx1], int(pk["rot_deg"]))
+        else:
+            lm = float(np.mean(fr[::8, ::8]))
+            fr_enh = enhance_dark_bgr(fr) if (2.0 <= lm < 70.0) else fr
+            rot_fr = rotate_frame_cw(fr_enh, int(pk["rot_deg"]))
         v = vlm.verify_frame(
             rot_fr,
             pk["rot_box"],
