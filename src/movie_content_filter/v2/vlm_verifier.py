@@ -3535,6 +3535,30 @@ def post_stage3_targeted_vlm_recovery(
 
     for ts, mapped_boxes, desc in zoom_results:
         if mapped_boxes:
+            # Independent two-panel binary cross-check on Zoom8B hits (runs ONLY on the handful of
+            # positive hits per movie, <0.3s each on the already-loaded 8B VLM): vetoes backlit
+            # white-bra/underwear or shirtless-male hallucinations (e.g. We're the Millers 01:16-01:17).
+            if hasattr(vlm, "verify_frame"):
+                fr_chk = reader.grab(ts)
+                if fr_chk is not None:
+                    vx1 = min(float(b["box"][0]) for b in mapped_boxes)
+                    vy1 = min(float(b["box"][1]) for b in mapped_boxes)
+                    vx2 = max(float(b["box"][2]) for b in mapped_boxes)
+                    vy2 = max(float(b["box"][3]) for b in mapped_boxes)
+                    vv_z = vlm.verify_frame(
+                        fr_chk,
+                        [vx1, vy1, vx2, vy2],
+                        det_class=str(mapped_boxes[0].get("norm_class") or "NIPPLE_EXPOSED"),
+                        conf=0.90,
+                    )
+                    if (
+                        (not vv_z.error)
+                        and (
+                            vv_z.is_shirtless_male
+                            or (vv_z.is_clothed_or_non_nude and float(vv_z.confidence) >= 0.85)
+                        )
+                    ):
+                        continue
             hits.append(
                 {
                     "timestamp_sec": ts,

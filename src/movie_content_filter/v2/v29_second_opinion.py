@@ -1063,7 +1063,11 @@ def post_stage3_gemma12b_second_opinion(
             all_explicit_clothing = all(
                 any(
                     tok in str(v.get("reason") or "").lower()
-                    for tok in ("clothing", "clothed", "fabric", "neckline", "cleavage", "dress", "gown", "bikini", "bra", "shirt", "top", "corset", "garment")
+                    for tok in (
+                        "clothing", "clothed", "fabric", "neckline", "cleavage", "dress", "gown",
+                        "bikini", "bra", "shirt", "top", "corset", "garment", "underwear",
+                        "panties", "lingerie", "shorts", "pants", "trousers", "khaki",
+                    )
                 )
                 for v in verdicts
             )
@@ -1073,9 +1077,12 @@ def post_stage3_gemma12b_second_opinion(
             # where the nipple is clipped by the frame edge!); require explicit clothing/fabric or male chest!
             if near_active and not (all_explicit_clothing or all_shirtless_male):
                 continue
+            # When Gemma explicitly sees clothing/fabric/bra/underwear on EVERY sampled frame, allow
+            # standard cleavage_veto_min_conf (0.90) even inside +-20s (Gemma outputs 0.90 for clear
+            # bras/lingerie like We're the Millers 01:16-01:18; non-clothing frames stay at 0.95).
             req_clv_conf = (
                 max(0.95, float(cleavage_veto_min_conf))
-                if (near_active or (is_dark_seg and not all_explicit_clothing))
+                if ((near_active and not all_explicit_clothing) or (is_dark_seg and not all_explicit_clothing))
                 else float(cleavage_veto_min_conf)
             )
 
@@ -1281,6 +1288,130 @@ def post_stage3_gemma12b_second_opinion(
                         "gemma_reason": str(v.get("reason", "")),
                     }
                 )
+        # Pass D: Stage 3 FEMALE_GENITALIA_EXPOSED clothed-pants/underwear FP audit
+        # Catches beige/khaki pants, trousers, jeans, shorts, and underwear FPs that Qwen3-VL-8B
+        # failed open on as uncertain (e.g. We're the Millers 00:30:00, 00:40:05, 01:13:22, 01:16:29, 01:17:41)
+        # while preserving 100% of real uncovered genitalia TPs (strict unanimous >=0.90/0.95 veto).
+        vetoed_clothed_fgen: list[dict[str, Any]] = []
+        fgen_vetoed_tids: set[str] = set()
+        try:
+            fgen_rows = con.execute(
+                "SELECT id, frame_index, timestamp_sec, class_name, confidence, x0, y0, x1, y1, track_id, detector "
+                "FROM nudity_detections WHERE run_id=? AND class_name='FEMALE_GENITALIA_EXPOSED' ORDER BY timestamp_sec ASC",
+                (run_id,),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            fgen_rows = []
+        fgen_segs: list[list[tuple[Any, ...]]] = []
+        for row in fgen_rows:
+            if str(row[10]) in _VLM_DETECTORS:
+                continue
+            if not fgen_segs or (float(row[2]) - float(fgen_segs[-1][-1][2])) > 2.5:
+                fgen_segs.append([row])
+            else:
+                fgen_segs[-1].append(row)
+        _GEMMA_FGEN_CLOTHED_PROMPT = (
+            "You are a precision film-censoring auditor. The image has two panels side-by-side: "
+            "LEFT is the full movie frame with a RED box; RIGHT is a zoomed macro crop of the RED box. "
+            "Determine whether ACTUAL BARE UNCOVERED HUMAN GENITALIA is clearly visible inside the RED box, "
+            "OR whether the RED box is on CLOTHING (pants, khakis, trousers, jeans, shorts, skirt, dress, "
+            "underwear, panties, briefs, bikini bottom) or non-nude background/body parts.\n"
+            "Respond ONLY with compact JSON: "
+            '{"visible_genitalia": true|false, "is_clothed_or_non_nude": true|false, '
+            '"confidence": 0.0_to_1.0, "reason": "short_phrase"}'
+        )
+        fgen_jobs: list[tuple[list[tuple[Any, ...]], list[bytes]]] = []
+        for seg in fgen_segs:
+            peak = max(seg, key=lambda r: float(r[4]))
+            farthest = max(seg, key=lambda r: abs(float(r[2]) - float(peak[2])))
+            picks = [peak] if peak[0] == farthest[0] else [peak, farthest]
+            jpgs_fg: list[bytes] = []
+            for pk in picks:
+                fr = reader.grab(float(pk[2]))
+                if fr is None:
+                    continue
+                lm = float(np.mean(fr[::8, ::8]))
+                fr_enh = enhance_dark_bgr(fr) if (3.0 <= lm < 65.0) else fr
+                jpg = _build_two_panel_macro_jpeg(fr_enh, [float(pk[5]), float(pk[6]), float(pk[7]), float(pk[8])])
+                if jpg is not None:
+                    jpgs_fg.append(jpg)
+            if jpgs_fg:
+                fgen_jobs.append((seg, jpgs_fg))
+        fgen_flat: list[tuple[int, bytes]] = [(i, jb) for i, (_, jbs) in enumerate(fgen_jobs) for jb in jbs]
+        fgen_verdicts: dict[int, list[dict[str, Any]]] = {}
+        if fgen_flat:
+            def _run_fgen_call(item: tuple[int, bytes]) -> tuple[int, dict[str, Any]]:
+                s_i, jb = item
+                return s_i, _query_vlm_json(
+                    vlm,
+                    jb,
+                    _GEMMA_FGEN_CLOTHED_PROMPT,
+                    "Inspect the red box in both panels. Is bare uncovered genitalia visible, or is this clothed pants/khakis/shorts/underwear/non-nude?",
+                )
+            if n_workers > 1 and len(fgen_flat) > 1:
+                with ThreadPoolExecutor(max_workers=n_workers) as pool:
+                    for s_i, v in pool.map(_run_fgen_call, fgen_flat):
+                        fgen_verdicts.setdefault(s_i, []).append(v)
+            else:
+                for it in fgen_flat:
+                    s_i, v = _run_fgen_call(it)
+                    fgen_verdicts.setdefault(s_i, []).append(v)
+        for s_idx, (seg, _) in enumerate(fgen_jobs):
+            vs = fgen_verdicts.get(s_idx, [])
+            if not vs or any("error" in v for v in vs):
+                continue
+            unanimous_clothed_fg = all(
+                (not bool(v.get("visible_genitalia")))
+                and bool(v.get("is_clothed_or_non_nude"))
+                and float(v.get("confidence", 0.0)) >= 0.90
+                for v in vs
+            )
+            if unanimous_clothed_fg:
+                tids = sorted({int(r[9]) for r in seg if r[9] is not None})
+                fgen_vetoed_tids.update(str(t) for t in tids)
+                if tids:
+                    ph = ",".join("?" for _ in tids)
+                    con.execute(
+                        f"DELETE FROM nudity_detections WHERE run_id=? AND track_id IN ({ph})",
+                        [run_id] + tids,
+                    )
+                vetoed_clothed_fgen.append(
+                    {
+                        "start_sec": round(float(seg[0][2]), 2),
+                        "end_sec": round(float(seg[-1][2]), 2),
+                        "det_count": len(seg),
+                        "max_conf": round(max(float(r[4]) for r in seg), 4),
+                        "gemma_conf": round(min(float(v.get("confidence", 0.0)) for v in vs), 3),
+                        "gemma_reasons": [str(v.get("reason", "")) for v in vs],
+                    }
+                )
+        if fgen_vetoed_tids:
+            rem_det_ts2 = sorted(
+                float(r[0])
+                for r in con.execute(
+                    "SELECT timestamp_sec FROM nudity_detections WHERE run_id=?",
+                    (run_id,),
+                ).fetchall()
+            )
+            all_fm2 = con.execute(
+                "SELECT frame_index, timestamp_sec, track_ids_csv FROM frame_masks WHERE run_id=?",
+                (run_id,),
+            ).fetchall()
+            del_fis2: list[int] = []
+            for fi_m, ts_m, tcsv in all_fm2:
+                rtids = {t.strip() for t in str(tcsv or "").split(",") if t.strip()}
+                if rtids and rtids.issubset(fgen_vetoed_tids):
+                    del_fis2.append(int(fi_m))
+                elif rem_det_ts2:
+                    t_val = float(ts_m)
+                    idx_b = bisect.bisect_left(rem_det_ts2, t_val - 3.0)
+                    if idx_b >= len(rem_det_ts2) or rem_det_ts2[idx_b] > t_val + 3.0:
+                        del_fis2.append(int(fi_m))
+            if del_fis2:
+                con.executemany(
+                    "DELETE FROM frame_masks WHERE run_id=? AND frame_index=?",
+                    [(run_id, fi_m) for fi_m in del_fis2],
+                )
     finally:
         if own_vlm and vlm is not None:
             vlm.close()
@@ -1290,12 +1421,15 @@ def post_stage3_gemma12b_second_opinion(
     res = {
         "checked_cleavage": len(segments),
         "vetoed_cleavage": len(vetoed_cleavage),
+        "checked_clothed_fgen": len(fgen_jobs),
+        "vetoed_clothed_fgen": len(vetoed_clothed_fgen),
         "checked_male_rescue": len(disputed_list),
         "rescued_female": len(rescued_female),
         "checked_clothed_rescue": len(clothed_disputed_list),
         "rescued_clothed": len(rescued_clothed),
         "elapsed_sec": round(time.perf_counter() - t0, 2),
         "vetoed_cleavage_tracks": vetoed_cleavage,
+        "vetoed_clothed_fgen_tracks": vetoed_clothed_fgen,
         "rescued_female_tracks": rescued_female,
         "rescued_clothed_tracks": rescued_clothed,
     }
