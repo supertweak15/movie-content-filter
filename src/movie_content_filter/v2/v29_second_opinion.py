@@ -562,6 +562,26 @@ def post_stage3_verify_rotated_supine(
                     or _SWIMWEAR_CONTRADICTION_RE.search(gdesc)
                 ):
                     continue
+                # Cross-check every rot90_ground box with verify_frame() so dark non-nude action scenes
+                # (e.g. Transformers 01:37:20/40, Underworld 00:01:04/56) never slip through unverified!
+                verified_gboxes: list[dict[str, Any]] = []
+                for gb in gboxes:
+                    gb_cls = str(gb.get("norm_class") or "NIPPLE_EXPOSED")
+                    if hasattr(vlm, "verify_frame"):
+                        vr = vlm.verify_frame(rfr, gb["box"], det_class=gb_cls, conf=0.9)
+                        if (
+                            not vr.strictly_exposed
+                            or vr.is_clothed_or_non_nude
+                            or vr.is_shirtless_male
+                            or vr.is_uncertain
+                            or vr.error
+                            or float(vr.confidence) < 0.90
+                        ):
+                            continue
+                    verified_gboxes.append(gb)
+                if not verified_gboxes:
+                    continue
+                gboxes = verified_gboxes
                 rot_vlm_hits += 1
                 tid = next_tid
                 next_tid += 1

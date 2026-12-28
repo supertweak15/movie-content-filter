@@ -102,9 +102,12 @@ _USER_PROMPT_TEMPLATE = (
 _PERSON_SEX_SYSTEM_PROMPT = (
     "You are an independent film-censoring gender verifier. "
     "The image shows a movie frame with a RED box drawn on a person's bare chest. "
-    "Examine the ENTIRE PERSON whose chest is inside the RED box — look closely at their face, "
+    "Examine ONLY the specific person whose chest is inside the RED box — look closely at their face, "
     "jawline, brow, facial hair, neck, shoulders, arms, torso build, and overall anatomy "
     "(note: men in historical, tribal, or action films may have long hair, necklaces, or body paint). "
+    "IMPORTANT: If MULTIPLE people are in the frame (e.g., a shirtless man in the foreground and a woman "
+    "lying in the background), classify ONLY the person whose chest is inside the RED box — NEVER answer "
+    "'male' just because another shirtless man is elsewhere in the frame! "
     "Classify the person whose chest is inside the RED box into ONE exact value:\n"
     '- "male": clearly an adult male / man (flat muscular pectorals, male jawline/face/beard, or male torso build)\n'
     '- "female": an adult female / woman (or clearly female breast anatomy)\n'
@@ -147,9 +150,23 @@ _ANIMAL_NONHUMAN_RE = re.compile(
     re.IGNORECASE,
 )
 _ZOOM_CLOTHED_TOP_FP_RE = re.compile(
-    r"\b(?:in\s+a\s+(?:dark|black|white|red|blue|pink|light-colored|lace|bloodied|torn|fringed|low-cut|halter|tank|crop|tube)?\s*(?:white|black|dark|red|blue)?\s*(?:halter\s+top|tank\s+top|crop\s+top|tube\s+top|low-cut\s+top|top|lace\s+bra|bra)"
-    r"|wearing\s+a\s+(?:black|white|dark|red|pink|light-colored|lace)?\s*(?:lace\s+bra|bra|lace\s+top|halter\s+top|tank\s+top|low-cut\s+top|top|slip|camisole|shirt|dress|nightgown)"
+    r"\b(?:in\s+a\s+(?:dark|black|white|red|blue|green|yellow|pink|purple|brown|grey|gray|orange|light-colored|lace|bloodied|torn|fringed|low-cut|halter|tank|crop|tube|leopard-print|patterned|floral|striped)?\s*(?:white|black|dark|red|blue|green)?\s*(?:halter\s+top|tank\s+top|crop\s+top|tube\s+top|low-cut\s+top|top|lace\s+bra|bra|jacket|dress|shirt)"
+    r"|in\s+(?:ornate|patterned|traditional|medieval)\s+clothing"
+    r"|with\s+a\s+(?:red|blue|green|black|white|pink|dark|light-colored|leopard-print|patterned)\s+(?:top|bra|shirt|dress)"
+    r"|wearing\s+a\s+(?:black|white|dark|red|blue|green|pink|light-colored|lace|leopard-print|patterned)?\s*(?:lace\s+bra|bra|lace\s+top|halter\s+top|tank\s+top|low-cut\s+top|top|slip|camisole|shirt|dress|nightgown)"
     r"|under\s+pants|with\s+suspenders|below\s+waistband)\b",
+    re.IGNORECASE,
+)
+_ZOOM_MALE_CHEST_FP_RE = re.compile(
+    r"\b(?:a\s+man|shirtless\s+man|male)\s+with\s+(?:a\s+)?bare\s+chest\b",
+    re.IGNORECASE,
+)
+_GENITALIA_UPPER_BODY_FP_RE = re.compile(
+    r"\b(?:on\s+the\s+upper\s+(?:body|torso)|on\s+a\s+muscular\s+torso|on\s+the\s+(?:chest|shoulder|back))\b",
+    re.IGNORECASE,
+)
+_GENITALIA_LOWER_BODY_GUARD_RE = re.compile(
+    r"\b(?:groin|pelvis|crotch|between\s+(?:the\s+|parted\s+)?legs|legs|thighs|waist|hips|buttocks)\b",
     re.IGNORECASE,
 )
 _RCB_MORGUE_OVERRIDE_RE = re.compile(r"\b(?:corpse|morgue|autopsy|gurney|cadaver)\b", re.IGNORECASE)
@@ -1543,6 +1560,8 @@ def post_stage3_verify_genitalia_candidates(
                 )
             ]
             g_desc = str(g.get("description") or "")
+            if _GENITALIA_UPPER_BODY_FP_RE.search(g_desc) and not _GENITALIA_LOWER_BODY_GUARD_RE.search(g_desc):
+                g_boxes = []
             # Local zoomed crop fallback for high-confidence (>=0.88) small/edge R_CB8x hits
             # (e.g. bottom-edge in 2.39:1 widescreen) where 768px full-frame downscaling shrinks the
             # target below VLM token resolution. Guarded against blood/wound/torn-shirt gore FPs
@@ -3327,6 +3346,27 @@ def post_stage3_targeted_vlm_recovery(
                 # (e.g. Gone Girl 00:43:02 "in a dark top", 02:05:08-25 "in a bloodied top" / "wearing a black bra and panties")
                 if _ZOOM_CLOTHED_TOP_FP_RE.search(desc_str) or (
                     _RCB_GORE_CLOTHED_FP_RE.search(desc_str) and not _RCB_MORGUE_OVERRIDE_RE.search(desc_str)
+                ):
+                    continue
+                # Reject bare-back/shoulders descriptions that don't mention breasts/nipples/genitalia
+                if (
+                    norm_cls == "NIPPLE_EXPOSED"
+                    and "bare back" in desc_str.lower()
+                    and not any(k in desc_str.lower() for k in ("breast", "nipple", "genital", "vulva", "penis"))
+                ):
+                    continue
+                # Reject explicit male-chest descriptions on NIPPLE_EXPOSED (e.g. True Romance 00:30:53)
+                if (
+                    norm_cls == "NIPPLE_EXPOSED"
+                    and _ZOOM_MALE_CHEST_FP_RE.search(desc_str)
+                    and not any(k in desc_str.lower() for k in ("woman", "female"))
+                ):
+                    continue
+                # Reject anatomically impossible genitalia on upper body / muscular torso (e.g. Underworld 01:15:47)
+                if (
+                    norm_cls in ("MALE_GENITALIA_EXPOSED", "FEMALE_GENITALIA_EXPOSED")
+                    and _GENITALIA_UPPER_BODY_FP_RE.search(desc_str)
+                    and not _GENITALIA_LOWER_BODY_GUARD_RE.search(desc_str)
                 ):
                     continue
                 # Reject beach/swimsuit/bikini Zoom8B hallucinations (e.g. Baywatch red swimsuits)

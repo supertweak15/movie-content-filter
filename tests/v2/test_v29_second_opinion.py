@@ -260,3 +260,35 @@ def test_verity_knees_buttocks_rejection_vetoes_zoom8b_span() -> None:
     assert spans == [(3578.0, 3580.0)]
 
 
+def test_troy_true_romance_underworld_self_contradiction_fp_guards() -> None:
+    from movie_content_filter.v2.vlm_verifier import (
+        _GENITALIA_LOWER_BODY_GUARD_RE,
+        _GENITALIA_UPPER_BODY_FP_RE,
+        _ZOOM_CLOTHED_TOP_FP_RE,
+        _ZOOM_MALE_CHEST_FP_RE,
+    )
+
+    for phrase in (
+        "A woman in ornate clothing with a visible bare breast.",
+        "A woman in a leopard-print top with visible bare chest and nipples.",
+        "A woman in a leopard-print jacket with a red top revealing bare breast",
+        "A woman lies on the floor in a green top with her breasts exposed",
+    ):
+        assert _ZOOM_CLOTHED_TOP_FP_RE.search(phrase), f"Expected match on: {phrase}"
+
+    assert _ZOOM_MALE_CHEST_FP_RE.search("A man with bare chest and visible nipples")
+    assert not _ZOOM_MALE_CHEST_FP_RE.search("A woman with bare chest and visible nipples")
+
+    for bad_gen in (
+        "Bare male genitalia visible on the upper body of the man.",
+        "Bare male genitalia visible on a muscular torso",
+    ):
+        assert _GENITALIA_UPPER_BODY_FP_RE.search(bad_gen)
+        assert not _GENITALIA_LOWER_BODY_GUARD_RE.search(bad_gen)
+
+    # Real lower-body genitalia must NOT be caught by upper-body guard
+    real_gen = "Bare uncovered male genitalia visible between legs"
+    assert not _GENITALIA_UPPER_BODY_FP_RE.search(real_gen)
+
+
+
