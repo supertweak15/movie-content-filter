@@ -576,11 +576,20 @@ def post_stage3_verify_rotated_supine(
                 (run_id, fi, ts, "erax_rotated_supine_vlm", str(h["class_name"]), float(h["conf"]), bx[0], bx[1], bx[2], bx[3], tid),
             )
 
-        # Write smooth frame_masks across [start_sec - pad_sec, end_sec + pad_sec] using union of cluster boxes
-        t_start = max(0.0, float(cand["start_sec"]) - pad_sec)
-        t_end = float(cand["end_sec"]) + pad_sec
-        f_start = int(round(t_start * fps))
-        f_end = int(round(t_end * fps))
+        # Write smooth cut-aware frame_masks so supine/top-180 blurs NEVER bleed across a hard scene cut!
+        from .vlm_verifier import _cut_aware_hold_bounds
+
+        dur_row = con.execute(
+            "SELECT MAX(timestamp_sec) FROM frame_masks WHERE run_id=?", (run_id,)
+        ).fetchone()
+        est_dur = max(float(cand["end_sec"]) + pad_sec + 5.0, float(dur_row[0] or 0.0) + 10.0)
+        f_start, f_end = _cut_aware_hold_bounds(
+            reader,
+            float(pk["timestamp_sec"]),
+            max(float(pad_sec), 0.5 * (float(cand["end_sec"]) - float(cand["start_sec"])) + float(pad_sec)),
+            fps,
+            est_dur,
+        )
         # Build union mask in mask coords with 25% safety padding (and for confirmed top-180
         # upside-down arched breasts, widen horizontally toward frame center so the paired
         # adjacent breast right beside it is also covered even if only one breast crossed threshold!)

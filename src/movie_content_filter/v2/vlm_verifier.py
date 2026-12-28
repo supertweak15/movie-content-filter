@@ -3586,6 +3586,15 @@ def post_stage3_targeted_vlm_recovery(
                     fi_end = nxt_fi
                 else:
                     break
+            max_pre_ext = int(round(0.25 * fps))
+            for _ in range(max_pre_ext):
+                prv_fi = fi_start - 1
+                if prv_fi >= 0 and con.execute(
+                    "SELECT 1 FROM frame_masks WHERE run_id=? AND frame_index=?", (run_id, prv_fi)
+                ).fetchone() is not None:
+                    fi_start = prv_fi
+                else:
+                    break
             for fi in range(fi_start, fi_end + 1):
                 fts = fi / fps
                 pts_ms = int(round(fts * 1000.0))
@@ -3788,6 +3797,15 @@ def post_stage3_buttocks_triggered_vlm_ground(
                     "SELECT 1 FROM frame_masks WHERE run_id=? AND frame_index=?", (run_id, nxt_fi)
                 ).fetchone() is not None:
                     fi_end = nxt_fi
+                else:
+                    break
+            max_pre_ext = int(round(0.25 * fps))
+            for _ in range(max_pre_ext):
+                prv_fi = fi_start - 1
+                if prv_fi >= 0 and con.execute(
+                    "SELECT 1 FROM frame_masks WHERE run_id=? AND frame_index=?", (run_id, prv_fi)
+                ).fetchone() is not None:
+                    fi_start = prv_fi
                 else:
                     break
             for fi in range(fi_start, fi_end + 1):
