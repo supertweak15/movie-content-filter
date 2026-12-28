@@ -974,8 +974,8 @@ def post_stage3_gemma12b_second_opinion(
             mmproj_path=mmp,
             n_gpu_layers=99,
             offload_mmproj=True,
-            ctx_size=1536,
-            parallel=4,
+            ctx_size=1024,
+            parallel=2,
         )
 
     vetoed_cleavage: list[dict[str, Any]] = []

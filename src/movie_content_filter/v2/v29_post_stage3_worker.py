@@ -402,13 +402,13 @@ def _run_phase2(args: argparse.Namespace) -> int:
                     out_json=qual_dir / "vlm-targeted-recovery.json",
                 )
         else:
-            _write_worker_progress(qual_dir, 2, "Loading Qwen3-VL-8B (--parallel 4)", 5.0, "Starting llama-server for Phase 2 VLM")
+            _write_worker_progress(qual_dir, 2, "Loading Qwen3-VL-8B (--parallel 6)", 5.0, "Starting llama-server for Phase 2 VLM")
             with LlamaServerVlmVerifier(
                 model_path=mp8,
                 mmproj_path=mmp8,
                 n_gpu_layers=99,
                 offload_mmproj=True,
-                ctx_size=1536,
+                ctx_size=1280,
                 parallel=6,
             ) as vlm:
                 _write_worker_progress(
