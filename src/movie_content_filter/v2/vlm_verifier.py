@@ -151,7 +151,7 @@ _ANIMAL_NONHUMAN_RE = re.compile(
 )
 _ZOOM_CLOTHED_TOP_FP_RE = re.compile(
     r"\b(?:in\s+a\s+(?:dark|black|white|red|blue|green|yellow|pink|purple|brown|grey|gray|orange|light-colored|lace|bloodied|torn|fringed|low-cut|revealing|halter|tank|crop|tube|leopard-print|patterned|floral|striped)?\s*(?:white|black|dark|red|blue|green)?\s*(?:halter\s+top|tank\s+top|crop\s+top|tube\s+top|low-cut\s+top|revealing\s+top|top|lace\s+bra|bra|jacket|dress|shirt)"
-    r"|in\s+(?:ornate|patterned|traditional|medieval)\s+clothing"
+    r"|in\s+(?:ornate|patterned|traditional|medieval|revealing)\s+(?:clothing|costumes?|outfits?|dresses?|gowns?|attire)"
     r"|(?:with|and)\s+a\s+(?:red|blue|green|black|white|pink|dark|light-colored|leopard-print|patterned|low-cut|revealing)\s+(?:top|bra|shirt|dress)"
     r"|wearing\s+a\s+(?:black|white|dark|red|blue|green|pink|light-colored|lace|leopard-print|patterned|low-cut|revealing)?\s*(?:lace\s+bra|bra|lace\s+top|halter\s+top|tank\s+top|low-cut\s+top|revealing\s+top|top|slip|camisole|shirt|dress|nightgown)"
     r"|under\s+pants|with\s+suspenders|below\s+waistband)\b",
@@ -1560,7 +1560,10 @@ def post_stage3_verify_genitalia_candidates(
                 )
             ]
             g_desc = str(g.get("description") or "")
-            if _GENITALIA_UPPER_BODY_FP_RE.search(g_desc) and not _GENITALIA_LOWER_BODY_GUARD_RE.search(g_desc):
+            if (
+                (_GENITALIA_UPPER_BODY_FP_RE.search(g_desc) and not _GENITALIA_LOWER_BODY_GUARD_RE.search(g_desc))
+                or bool(re.search(r"\bindistinct\s+(?:genital|area|shape|figure)\b", g_desc, re.IGNORECASE))
+            ):
                 g_boxes = []
             # Local zoomed crop fallback for high-confidence (>=0.88) small/edge R_CB8x hits
             # (e.g. bottom-edge in 2.39:1 widescreen) where 768px full-frame downscaling shrinks the
