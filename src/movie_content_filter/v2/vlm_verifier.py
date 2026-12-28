@@ -86,9 +86,9 @@ _SYSTEM_PROMPT = (
     "Classify ONLY what is actually visible inside the RED/GREEN box into ONE of these exact categories:\n"
     '- "exposed_female_breast": bare uncovered ADULT human female breast or female nipple is visible (bare breasts with only tiny nipple pasties/tassels count; breasts covered by a bikini top, swimsuit, bra, or dress cleavage do NOT)\n'
     '- "exposed_genitalia": bare uncovered ADULT human genitalia or anus is visible (groin covered by a bikini bottom, swimsuit, underwear, or shorts does NOT)\n'
-    '- "exposed_female_buttocks": completely bare, uncovered ADULT human female buttocks with NO underwear, bikini, swimsuit, loincloth, shorts, or pants (strictly EXCLUDE babies, infants, toddlers, and children)\n'
+    '- "exposed_female_buttocks": bare ADULT human female buttocks — INCLUDING buttocks wearing only a thin thong or G-string (full-coverage underwear, panties, briefs, bikini bottoms, swimsuits, loincloths, shorts, or pants do NOT count; strictly EXCLUDE babies, infants, toddlers, and children)\n'
     '- "shirtless_male": a shirtless man showing a bare male chest/pectorals (no female nudity)\n'
-    '- "clothed_or_non_nude": clothed or scantily-clothed person (shirt, tank top, crop top, bra, bralette, sports bra, lingerie, corset, bodysuit, bikini, bikini top/bottom, swimsuit, swimwear, bathing suit, deep-neckline dress/cleavage with covered nipples, pants, shorts, underwear, panties, thong, briefs, boxers, nightgown), baby/infant/toddler/child, close-up ear/earlobe, cheek/jaw/chin/face/neck, armpit, fingers/thumb/hands, arms, belly, background, or object with no bare adult nudity\n'
+    '- "clothed_or_non_nude": clothed or scantily-clothed person (shirt, tank top, crop top, bra, bralette, sports bra, lingerie, corset, bodysuit, bikini, bikini top/bottom, swimsuit, swimwear, bathing suit, deep-neckline dress/cleavage with covered nipples, pants, shorts, full-coverage underwear, panties, briefs, boxers, nightgown), baby/infant/toddler/child, close-up ear/earlobe, cheek/jaw/chin/face/neck, armpit, fingers/thumb/hands, arms, belly, background, or object with no bare adult nudity\n'
     '- "uncertain": too dark, blurry, or ambiguous to be sure\n'
     "Respond ONLY with compact JSON: "
     '{"category": "...", "confidence": 0.0_to_1.0, "reason": "short_phrase"}'
@@ -126,16 +126,16 @@ _INFANT_CHILD_RE = re.compile(
     re.IGNORECASE,
 )
 _NON_NUDE_DESC_RE = re.compile(
-    r"\b(?:tank\s+top|low-cut\s+top|cropped\s+top|crop\s+top|halter\s+top|tube\s+top|dress|dresses|shirt|blouse|robe|bathrobe|towel|bra|bralette|sports\s+bra|lingerie|corset|bodysuit|leotard|nightgown|bikini|bikini\s+top|bikini\s+bottom|swimsuit|swimwear|bathing\s+suit|two-piece|one-piece|underwear|panties|thong|briefs|boxers|shorts|top\s+with|bare\s+shoulders?|upper\s+chest|cleavage|deep\s+neckline|neckline|jacket|suit|sweater|sleeveless|clothed)\b",
+    r"\b(?:tank\s+top|low-cut\s+top|cropped\s+top|crop\s+top|halter\s+top|tube\s+top|dress|dresses|shirt|blouse|robe|bathrobe|towel|bra|bralette|sports\s+bra|lingerie|corset|bodysuit|leotard|nightgown|bikini|bikini\s+top|bikini\s+bottom|swimsuit|swimwear|bathing\s+suit|two-piece|one-piece|underwear|panties|briefs|boxers|shorts|top\s+with|bare\s+shoulders?|upper\s+chest|cleavage|deep\s+neckline|neckline|jacket|suit|sweater|sleeveless|clothed)\b",
     re.IGNORECASE,
 )
 _CLOTHED_CONTRADICTION_RE = re.compile(
-    r"\b(?:wearing\s+(?:a\s+|dark\s+|black\s+|white\s+|blue\s+|pink\s+|red\s+|brown\s+|grey\s+|gray\s+|teal\s+|purple\s+|yellow\s+|green\s+|floral\s+|striped\s+)?(?:pants|jeans|shorts|skirt|dress|leggings|underwear|panties|thong|briefs|boxers|lingerie|corset|bodysuit|leotard|nightgown|bikini|bikini\s+top|bikini\s+bottom|swimsuit|swimwear|bathing\s+suit|two-piece|one-piece|bra|bralette|sports\s+bra|tank\s+top|crop\s+top|halter\s+top|tube\s+top|trousers|garment)"
-    r"|covered\s+(?:only\s+)?by\s+(?:a\s+)?(?:garment|fabric|clothing|pants|shorts|skirt|dress|underwear|panties|thong|briefs|boxers|lingerie|bikini|bikini\s+top|bikini\s+bottom|swimsuit|swimwear|bathing\s+suit|bra|bralette))\b",
+    r"\b(?:wearing\s+(?:a\s+|dark\s+|black\s+|white\s+|blue\s+|pink\s+|red\s+|brown\s+|grey\s+|gray\s+|teal\s+|purple\s+|yellow\s+|green\s+|floral\s+|striped\s+)?(?:pants|jeans|shorts|skirt|dress|leggings|underwear|panties|briefs|boxers|lingerie|corset|bodysuit|leotard|nightgown|bikini|bikini\s+top|bikini\s+bottom|swimsuit|swimwear|bathing\s+suit|two-piece|one-piece|bra|bralette|sports\s+bra|tank\s+top|crop\s+top|halter\s+top|tube\s+top|trousers|garment)"
+    r"|covered\s+(?:only\s+)?by\s+(?:a\s+)?(?:garment|fabric|clothing|pants|shorts|skirt|dress|underwear|panties|briefs|boxers|lingerie|bikini|bikini\s+top|bikini\s+bottom|swimsuit|swimwear|bathing\s+suit|bra|bralette))\b",
     re.IGNORECASE,
 )
 _SWIMWEAR_CONTRADICTION_RE = re.compile(
-    r"\b(?:bikini(?:\s+top|\s+bottom)?|swimsuit|swimwear|bathing\s+suit|two-piece|one-piece|sports\s+bra|bralette|lingerie|panties|thong|underwear|briefs|boxers|loincloth"
+    r"\b(?:bikini(?:\s+top|\s+bottom)?|swimsuit|swimwear|bathing\s+suit|two-piece|one-piece|sports\s+bra|bralette|lingerie|panties|underwear|briefs|boxers|loincloth"
     r"|form-fitting\s+outfits?|showgirls?|stage\s+costumes?|deep\s+neckline|fringed\s+top|revealing\s+a\s+bra|wearing\s+a\s+bra|cleavage"
     r"|ear|earlobe|cheek|jaw|chin|armpit|fingers?|thumb|knuckles?)\b",
     re.IGNORECASE,
