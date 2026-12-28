@@ -550,6 +550,14 @@ def post_stage3_verify_rotated_supine(
             and (not v.error)
             and float(v.confidence) >= min_admit_confidence
         )
+        # Cross-check rotated-90 supine nipple/breast hits against the UNROTATED full frame with
+        # verify_person_sex so upright shirtless men (whose zoomed rotated nipple can fool 8B,
+        # e.g. Event Horizon 00:08:23) are vetoed cleanly while real supine women are preserved.
+        if admitted and (not crop_rect) and hasattr(vlm, "verify_person_sex"):
+            ps = vlm.verify_person_sex(fr, pk["orig_box"])
+            if (not ps.error) and ps.person_sex == "male" and float(ps.confidence) >= 0.85:
+                admitted = False
+                v.reason = f"vetoed_male_chest_unrotated: {ps.reason}"
         events_log.append(
             {
                 "start_sec": cand["start_sec"],

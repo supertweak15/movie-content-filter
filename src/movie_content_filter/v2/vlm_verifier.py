@@ -68,8 +68,9 @@ _GENITALIA_ONLY_SYSTEM_PROMPT = (
     "normalized coordinates ONLY if bare uncovered human male genitalia (penis/scrotum, even if blood-covered "
     "or on a corpse) or bare uncovered human female genitalia (vulva/crotch between parted legs, even if wearing "
     "a dress/skirt above) is clearly visible. "
-    "STRICTLY IGNORE all breasts, chests, cleavage, sleeveless tops, clothed laps/crossed legs, faces, hands, "
-    "and clothed bodies. Return empty boxes [] if no bare genitalia is visible. "
+    "STRICTLY IGNORE all breasts, chests, shirtless men, male chests, towels, underwear, boxer briefs, "
+    "cleavage, sleeveless tops, clothed laps/crossed legs, faces, hands, newspapers, magazines, posters, "
+    "bloody faces or disfigured monsters, and clothed bodies. Return empty boxes [] if no bare genitalia is visible. "
     'Each box "label" MUST be exactly "male_genitalia" or "female_genitalia". '
     'Output JSON: {"description": "...", "boxes": [{"label": "male_genitalia", "bbox_2d": [x1, y1, x2, y2]}]}'
 )
@@ -142,7 +143,8 @@ _SWIMWEAR_CONTRADICTION_RE = re.compile(
 )
 _RCB_GORE_CLOTHED_FP_RE = re.compile(
     r"\b(?:bloodied(?:\s+top|\s+torso|\s+woman|\s+shirt)?|blood-covered|covered\s+in\s+blood|blood\s+and\s+hands|bleeding|wound|injured|injury|torn\s+(?:shirt|top)|clothing\s+being\s+pulled|pulled\s+up\s+shirt"
-    r"|bloody,?\s+severed|severed\s+(?:body\s+part|organ|flesh|meat|male\s+genitalia|genitalia)|raw\s+(?:meat|liver|organ))\b",
+    r"|bloody,?\s+(?:severed|disfigured)|disfigured\s+(?:humanoid|figure|face|creature|monster)|severed\s+(?:body\s+part|organ|flesh|meat|male\s+genitalia|genitalia)|raw\s+(?:meat|liver|organ)"
+    r"|newspaper|magazine|poster|wall\s+painting)\b",
     re.IGNORECASE,
 )
 _ANIMAL_NONHUMAN_RE = re.compile(
@@ -1561,8 +1563,12 @@ def post_stage3_verify_genitalia_candidates(
                 )
             ]
             g_desc = str(g.get("description") or "")
+            is_full_gore_fp = bool(_RCB_GORE_CLOTHED_FP_RE.search(g_desc)) and not bool(
+                _RCB_MORGUE_OVERRIDE_RE.search(g_desc)
+            )
             if (
-                (_GENITALIA_UPPER_BODY_FP_RE.search(g_desc) and not _GENITALIA_LOWER_BODY_GUARD_RE.search(g_desc))
+                is_full_gore_fp
+                or (_GENITALIA_UPPER_BODY_FP_RE.search(g_desc) and not _GENITALIA_LOWER_BODY_GUARD_RE.search(g_desc))
                 or _SWIMWEAR_CONTRADICTION_RE.search(g_desc)
                 or bool(re.search(r"\bindistinct\s+(?:genital|area|shape|figure)\b", g_desc, re.IGNORECASE))
             ):
@@ -1605,6 +1611,30 @@ def post_stage3_verify_genitalia_candidates(
                                     g_boxes.append(nb)
                             if g_boxes:
                                 g_desc = crop_desc or g_desc
+            # Independent two-panel binary cross-check on admitted R_CB8x boxes (runs ONLY on the
+            # handful of confirmed candidates per movie, <0.3s each on the already-loaded 8B VLM):
+            # vetoes shirtless-male chest/shoulder/towel/boxer-brief and non-nude prop hallucinations
+            # (e.g. Event Horizon 00:08:10, 00:11:28, 00:16:15, 01:02:57) while keeping real genitalia.
+            if g_boxes and hasattr(vlm, "verify_frame"):
+                vx1 = min(float(b["box"][0]) for b in g_boxes)
+                vy1 = min(float(b["box"][1]) for b in g_boxes)
+                vx2 = max(float(b["box"][2]) for b in g_boxes)
+                vy2 = max(float(b["box"][3]) for b in g_boxes)
+                vv = vlm.verify_frame(
+                    fr_enh,
+                    [vx1, vy1, vx2, vy2],
+                    det_class="MALE_GENITALIA_EXPOSED",
+                    conf=float(sh.get("conf", 0.0)),
+                )
+                if (
+                    (not vv.error)
+                    and (
+                        vv.is_shirtless_male
+                        or (vv.is_clothed_or_non_nude and float(vv.confidence) >= 0.85)
+                    )
+                ):
+                    g_boxes = []
+                    g_desc = f"vetoed_by_verify_frame: {vv.reason or vv.category}"
             last_desc = g_desc
             checked_samples.append(
                 {
@@ -1624,6 +1654,20 @@ def post_stage3_verify_genitalia_candidates(
                 break
         return cand_obj, admitted_boxes, admitted_desc, admitted_hit, last_desc, checked_samples
 
+    def _frame_sig(img_bgr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        hsv = cv2.cvtColor(cv2.resize(img_bgr, (160, 90)), cv2.COLOR_BGR2HSV)
+        hist = cv2.calcHist([hsv], [0, 1], None, [16, 16], [0, 180, 0, 256])
+        cv2.normalize(hist, hist)
+        gray64 = cv2.resize(cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY), (64, 36)).astype(np.float32)
+        return hist, gray64
+
+    def _is_same_shot(sig_a: tuple[np.ndarray, np.ndarray], sig_b: tuple[np.ndarray, np.ndarray]) -> bool:
+        corr = float(cv2.compareHist(sig_a[0], sig_b[0], cv2.HISTCMP_CORREL))
+        if corr < 0.72:
+            return False
+        mad = float(np.mean(np.abs(sig_a[1] - sig_b[1])))
+        return mad <= 28.0
+
     # Process in RAM-bounded chunks of 16 candidates with 2-thread VLM concurrency
     cand_list = list(candidates)
     for c_start in range(0, len(cand_list), 16):
@@ -1638,20 +1682,25 @@ def post_stage3_verify_genitalia_candidates(
             if peak_hit["timestamp_sec"] != start_hit["timestamp_sec"]:
                 sample_hits.append(peak_hit)
             grabbed: list[tuple[dict[str, Any], np.ndarray]] = []
+            base_raw_fr: np.ndarray | None = None
             for sh in sample_hits:
                 fr = reader.grab(float(sh["timestamp_sec"]))
                 if fr is not None:
+                    if base_raw_fr is None:
+                        base_raw_fr = fr
                     grabbed.append((sh, _enhance_dark_gen(fr)))
-            # For brief single-hit high-conf (>=0.85) R_CB8x flashes (e.g. 9-frame cut at 01:20:55
-            # in We're the Millers), NVDEC fps=2 vs PyAV seek PTS can differ by ~0.15-0.25s and land
-            # 2 frames before/after the cut! Include +-0.20s fallback frames so _eval_gen_cand catches
-            # the exact flash frame (zero extra VLM calls when the primary frame already hits!).
-            if len(sample_hits) == 1 and float(peak_hit.get("conf", 0.0)) >= 0.85:
+            # For brief single-hit high-conf (>=0.85) R_CB8x flashes across a HARD SCENE CUT
+            # (e.g. 9-frame cut at 01:20:55 in We're the Millers), NVDEC fps=2 vs PyAV seek PTS
+            # can differ by ~0.15-0.25s and land 2 frames before/after the cut! Include +-0.20s
+            # fallback frames ONLY when the shifted frame is actually a DIFFERENT shot (prevents
+            # giving the VLM 2 extra hallucination rolls on static non-nude shots).
+            if len(sample_hits) == 1 and float(peak_hit.get("conf", 0.0)) >= 0.85 and base_raw_fr is not None:
+                base_sig = _frame_sig(base_raw_fr)
                 base_ts = float(peak_hit["timestamp_sec"])
                 for dt in (0.20, -0.20):
                     t_sh = max(0.0, min(duration_sec - 0.05, base_ts + dt))
                     fr_sh = reader.grab(t_sh)
-                    if fr_sh is not None:
+                    if fr_sh is not None and not _is_same_shot(base_sig, _frame_sig(fr_sh)):
                         sh_copy = dict(peak_hit)
                         sh_copy["timestamp_sec"] = round(t_sh, 2)
                         grabbed.append((sh_copy, _enhance_dark_gen(fr_sh)))
@@ -1699,21 +1748,6 @@ def post_stage3_verify_genitalia_candidates(
             sy = float(mask_h) / max(1.0, float(vid_h))
             chosen_ts = float(chosen_h["timestamp_sec"])
             chosen_fr = reader.grab(chosen_ts)
-
-            def _frame_sig(img_bgr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-                hsv = cv2.cvtColor(cv2.resize(img_bgr, (160, 90)), cv2.COLOR_BGR2HSV)
-                hist = cv2.calcHist([hsv], [0, 1], None, [16, 16], [0, 180, 0, 256])
-                cv2.normalize(hist, hist)
-                gray64 = cv2.resize(cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY), (64, 36)).astype(np.float32)
-                return hist, gray64
-
-            def _is_same_shot(sig_a: tuple[np.ndarray, np.ndarray], sig_b: tuple[np.ndarray, np.ndarray]) -> bool:
-                corr = float(cv2.compareHist(sig_a[0], sig_b[0], cv2.HISTCMP_CORREL))
-                if corr < 0.72:
-                    return False
-                mad = float(np.mean(np.abs(sig_a[1] - sig_b[1])))
-                return mad <= 28.0
-
             chosen_sig = _frame_sig(chosen_fr) if chosen_fr is not None else None
             # Ensure a PTS-jitter-shifted confirmed frame (chosen_h) is ALWAYS painted even when
             # the original unshifted hit timestamp landed 2 frames before a hard scene cut!

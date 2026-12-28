@@ -1884,6 +1884,22 @@ def deploy_edited_item(
     except OSError:
         pass
 
+    # Clean up any older sibling edited video files in the same movie output subfolder
+    # (e.g. a previous .mp4 vs new .mkv, or a prior .CLEAN_censored copy) so only 1 copy remains.
+    if (not is_tv) and final_lib_path.parent.resolve() != movie_output_root.resolve():
+        _video_exts = {".mp4", ".mkv", ".avi", ".mov", ".m4v", ".ts", ".wmv"}
+        for sibling in list(final_lib_path.parent.iterdir()):
+            if (
+                sibling.is_file()
+                and sibling.resolve() != final_lib_path.resolve()
+                and sibling.suffix.lower() in _video_exts
+                and ("_censored" in sibling.stem.lower() or sibling.stem.lower().endswith(".clean"))
+            ):
+                try:
+                    sibling.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
     # For movies in subfolders under movie_root, move all remaining sidecars (subtitles, nfo, art)
     # into the new D:\Edited Movies\<Folder> directory and clean up the emptied source folder.
     # NEVER touch the backup directory when reprocessing from backup_dest!
