@@ -1836,19 +1836,28 @@ def deploy_edited_item(
     # Quick probe on staged file
     _ = ffprobe_media(staged_path)
 
-    # Step 10-11: Atomic swap with automatic rollback, leaving ONLY the validated edited file in Plex library
+    # Step 10-11: Atomic swap with automatic rollback, leaving ONLY the validated edited file in Plex library.
+    # CRITICAL SAFETY GUARD: When reprocessing directly from the backup archive (orig == backup_dest),
+    # NEVER rename, swap, or unlink orig (it IS the permanent unblurred backup)!
+    is_same_as_backup = False
+    try:
+        is_same_as_backup = orig.resolve() == backup_dest.resolve()
+    except OSError:
+        is_same_as_backup = str(orig).lower() == str(backup_dest).lower()
+
     if progress_cb:
         progress_cb("Deploy Step 10-11/14: Atomic Library Deployment", 80.0, f"Swapping {final_lib_path.name}")
     swap_orig_path = orig.parent / f".safevision_orig_swap_{orig.name}"
-    if swap_orig_path.exists():
+    if (not is_same_as_backup) and swap_orig_path.exists():
         swap_orig_path.unlink()
 
     swapped_out = False
     swapped_in = False
     expected_staged_size = staged_path.stat().st_size
     try:
-        os.replace(orig, swap_orig_path)
-        swapped_out = True
+        if not is_same_as_backup:
+            os.replace(orig, swap_orig_path)
+            swapped_out = True
         os.replace(staged_path, final_lib_path)
         swapped_in = True
         # Same-volume atomic rename preserves exact SHA-256 verified bytes; confirm file presence & exact byte size
@@ -1868,7 +1877,8 @@ def deploy_edited_item(
         raise
 
     # Backup is already SHA-256 verified at backup_dest; remove temporary swap & render files
-    swap_orig_path.unlink(missing_ok=True)
+    if not is_same_as_backup:
+        swap_orig_path.unlink(missing_ok=True)
     try:
         rendered.unlink(missing_ok=True)
     except OSError:
@@ -1876,9 +1886,10 @@ def deploy_edited_item(
 
     # For movies in subfolders under movie_root, move all remaining sidecars (subtitles, nfo, art)
     # into the new D:\Edited Movies\<Folder> directory and clean up the emptied source folder.
+    # NEVER touch the backup directory when reprocessing from backup_dest!
     sidecars_moved = 0
     sidecars_skipped = 0
-    if not is_tv and orig.parent != movie_root.resolve() and orig.parent != final_lib_path.parent:
+    if (not is_same_as_backup) and (not is_tv) and orig.parent != movie_root.resolve() and orig.parent != final_lib_path.parent:
         sidecars_moved, sidecars_skipped = move_folder_sidecars(
             orig.parent,
             final_lib_path.parent,
