@@ -96,10 +96,7 @@ def default_model_specs(models_dir: Path = DEFAULT_MODELS_DIR) -> list[ModelSpec
         ModelSpec(
             name="nudenet_640m",
             local_path=models_dir / "640m.onnx",
-            remote_url=os.environ.get(
-                "SAFEVISION_NUDENET_640M_URL",
-                "https://github.com/notAI-tech/NudeNet/releases/download/v3.4-weights/640m.onnx",
-            ).strip(),
+            remote_url=os.environ.get("SAFEVISION_NUDENET_640M_URL", "").strip(),
             trt_engine_path=trt_dir / "nudenet_640m_fp16_s640_b32.engine",
         ),
         ModelSpec(
@@ -319,7 +316,15 @@ def check_and_update_models(
             download_fn(spec.remote_url, tmp_path, max(timeout_sec * 10.0, 60.0))
             if not tmp_path.is_file() or tmp_path.stat().st_size == 0:
                 raise RuntimeError("Downloaded weight file is empty")
+            # Guard against HTML error pages / truncated downloads corrupting valid model weights!
+            head_bytes = tmp_path.read_bytes()[:64].lstrip().lower()
+            if head_bytes.startswith((b"<!doctype", b"<html", b"<?xml", b"{\"error\"")):
+                raise RuntimeError("Downloaded file is an HTML/JSON error page, not model weights")
             if local_exists:
+                old_sz = spec.local_path.stat().st_size
+                new_sz = tmp_path.stat().st_size
+                if old_sz >= 1_000_000 and new_sz < int(old_sz * 0.25):
+                    raise RuntimeError(f"Downloaded weight file suspiciously small ({new_sz} vs existing {old_sz} bytes)")
                 shutil.copy2(spec.local_path, bak_path)
             spec.local_path.parent.mkdir(parents=True, exist_ok=True)
             os.replace(tmp_path, spec.local_path)
