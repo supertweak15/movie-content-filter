@@ -371,18 +371,23 @@ def post_stage3_rotated_supine_scan(
             except Exception:
                 pass
 
-    # Pass 1C: assdetailer-seg.pt on already-decoded raw active-scene frames (catches macro/neon/side-angle
-    # bare buttocks like The Town 00:17:24 that NudeNet 640m misses; verified by Qwen3-VL-8B in Phase 2!).
+    # Pass 1C: assdetailer-seg (prefer TRT FP16 engine if exported, fallback to .pt) on already-decoded
+    # raw active-scene frames (catches macro/neon/side-angle bare buttocks like The Town 00:17:24).
     ass_hits: list[dict[str, Any]] = []
+    ass_trt = Path(__file__).resolve().parents[3] / "models" / "trt" / "assdetailer_seg_fp16_s640_b32.engine"
     ass_pt = Path(__file__).resolve().parents[3] / "models" / "adetailer" / "assdetailer-seg.pt"
-    if ass_pt.is_file() and frames:
-        ass_model = YOLO(str(ass_pt))
+    ass_src = ass_trt if ass_trt.is_file() else (ass_pt if ass_pt.is_file() else None)
+    if ass_src is not None and frames:
+        ass_model = YOLO(str(ass_src), task="segment")
+        ass_is_trt = ass_src.suffix.lower() == ".engine"
         try:
             raw_list = [raw_fr for _, raw_fr, _ in frames]
             for b_start in range(0, len(raw_list), 32):
                 batch_imgs = raw_list[b_start : b_start + 32]
                 batch_ts = [frames[b_start + i][0] for i in range(len(batch_imgs))]
-                preds = ass_model.predict(batch_imgs, imgsz=640, conf=0.42, verbose=False)
+                preds = ass_model.predict(
+                    batch_imgs, imgsz=640, conf=0.42, rect=(not ass_is_trt), verbose=False
+                )
                 for ts_val, res in zip(batch_ts, preds):
                     boxes = res.boxes
                     if boxes is None or len(boxes) == 0:
@@ -969,8 +974,8 @@ def post_stage3_gemma12b_second_opinion(
             mmproj_path=mmp,
             n_gpu_layers=99,
             offload_mmproj=True,
-            ctx_size=2048,
-            parallel=2,
+            ctx_size=1536,
+            parallel=4,
         )
 
     vetoed_cleavage: list[dict[str, Any]] = []

@@ -166,7 +166,7 @@ def _run_phase1(args: argparse.Namespace) -> int:
         cache_db=cache_db,
         run_id=run_id,
         extra_seed_timestamps=[float(h["timestamp_sec"]) for h in (bscan.get("buttocks_hits") or [])],
-        tail_expand_sec=60.0,
+        tail_expand_sec=35.0,
         stride_sec=2.0,
     )
     ass_buttocks = supine_scan.get("assdetailer_buttocks_hits") or []
@@ -231,9 +231,15 @@ def _run_phase2(args: argparse.Namespace) -> int:
     mp8, mmp8 = _resolve_post_stage3_vlm_paths(prefer_8b=True)
     mp4, mmp4 = _resolve_post_stage3_vlm_paths(prefer_8b=False)
     rcb_all_p1 = (p1.get("rcb") or {}).get("candidates", [])
-    # Skip booting Qwen3-VL-4B when R_CB8x candidates <= 12 (saves ~20-30s server startup/load;
-    # Qwen3-VL-8B at parallel=6 handles <=12 candidates faster than a separate 4B load!).
-    use_hybrid_4b = (mp4 != mp8) and mp4.is_file() and mmp4.is_file() and (len(rcb_all_p1) > 12)
+    # Go straight to Qwen3-VL-8B --parallel 6 (eliminates ~110-150s of redundant 4B server boot/pre-screen
+    # overhead per movie while keeping strictly higher 8B accuracy!). Opt back in via SAFEVISION_USE_4B_PRESCREEN=1.
+    use_hybrid_4b = (
+        os.environ.get("SAFEVISION_USE_4B_PRESCREEN", "0").strip().lower() in ("1", "true", "yes")
+        and (mp4 != mp8)
+        and mp4.is_file()
+        and mmp4.is_file()
+        and (len(rcb_all_p1) > 12)
+    )
     prune4: dict[str, Any] = {"checked": 0, "vetoed": 0}
 
     with _ReusedAvFrameReader(movie_path) as reader:

@@ -117,6 +117,33 @@ def default_model_specs(models_dir: Path = DEFAULT_MODELS_DIR) -> list[ModelSpec
             remote_url=os.environ.get("SAFEVISION_YOLO26_MODEL_URL", "").strip(),
             trt_engine_path=trt_dir / "yolo26s-nsfw_v2_fp16_s640_b32.engine",
         ),
+        ModelSpec(
+            name="assdetailer_seg",
+            local_path=models_dir / "adetailer" / "assdetailer-seg.pt",
+            remote_url=os.environ.get(
+                "SAFEVISION_ASSDETAILER_MODEL_URL",
+                "https://huggingface.co/Kentus/Adetailer/resolve/main/assdetailer-seg.pt",
+            ).strip(),
+            trt_engine_path=trt_dir / "assdetailer_seg_fp16_s640_b32.engine",
+        ),
+        ModelSpec(
+            name="qwen3_vl_8b_abliterated",
+            local_path=models_dir / "vlm" / "Qwen3-VL-8B-Instruct-abliterated-v2.Q4_K_M.gguf",
+            remote_url=os.environ.get(
+                "SAFEVISION_QWEN3_VL_8B_URL",
+                "https://huggingface.co/mradermacher/Qwen3-VL-8B-Instruct-abliterated-v2-GGUF/resolve/main/Qwen3-VL-8B-Instruct-abliterated-v2.Q4_K_M.gguf",
+            ).strip(),
+            trt_engine_path=None,
+        ),
+        ModelSpec(
+            name="gemma3_12b_abliterated",
+            local_path=models_dir / "vlm" / "mlabonne_gemma-3-12b-it-abliterated-Q4_K_M.gguf",
+            remote_url=os.environ.get(
+                "SAFEVISION_GEMMA3_12B_URL",
+                "https://huggingface.co/bartowski/mlabonne_gemma-3-12b-it-abliterated-GGUF/resolve/main/mlabonne_gemma-3-12b-it-abliterated-Q4_K_M.gguf",
+            ).strip(),
+            trt_engine_path=None,
+        ),
     ]
 
 

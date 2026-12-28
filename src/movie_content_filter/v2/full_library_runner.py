@@ -350,6 +350,7 @@ class FullLibraryOrchestrator:
         pause_for_plex_playback: bool = False,
         skip_kometa: bool = False,
         kometa_dir: Path = DEFAULT_KOMETA_DIR,
+        skip_model_update: bool = False,
     ) -> None:
         self.queue_db_path = Path(queue_db_path).resolve()
         self.reports_dir = Path(reports_dir).resolve()
@@ -374,6 +375,8 @@ class FullLibraryOrchestrator:
         self.pause_for_plex_playback = bool(pause_for_plex_playback or env_pause)
         env_skip_kometa = os.environ.get("SAFEVISION_SKIP_KOMETA", "").strip().lower() in ("1", "true", "yes")
         self.skip_kometa = bool(skip_kometa or env_skip_kometa)
+        env_skip_model_upd = os.environ.get("SAFEVISION_SKIP_MODEL_UPDATE", "").strip().lower() in ("1", "true", "yes")
+        self.skip_model_update = bool(skip_model_update or env_skip_model_upd)
         self.kometa_dir = Path(kometa_dir)
         self.kometa_log_path = self.reports_dir / "kometa-last-run.log"
 
@@ -637,7 +640,39 @@ class FullLibraryOrchestrator:
             time.sleep(10.0)
 
     def build_or_resume_queue(self) -> dict[str, int]:
-        """Run Kometa (if installed), then discover all Movies and TV Episodes and populate queue."""
+        """Check for model updates, run Kometa (if installed), then discover all Movies and TV Episodes."""
+        if not self.skip_model_update:
+            self.emit_dashboard(
+                state="RUNNING",
+                stage="Checking Model Updates",
+                current_item="SafeVision Model Registry",
+                current_item_pct=1.0,
+                latest_action="Checking HuggingFace/GitHub ETags for latest detection & VLM weights",
+            )
+            try:
+                from .model_updater import check_and_update_models, default_model_specs
+
+                m_rep = check_and_update_models(
+                    specs=default_model_specs(PROJECT_ROOT / "models"),
+                    state_path=PROJECT_ROOT / "models" / "model_versions.json",
+                    baseline_path=self.reports_dir / "tp-fp-baseline.json",
+                    min_interval_hours=0.0,
+                    force=False,
+                    download=True,
+                    auto_adapt=True,
+                )
+                upd_names = [m.name for m in m_rep.models if m.status == "updated"]
+                if upd_names:
+                    self.emit_dashboard(
+                        state="RUNNING",
+                        stage="Model Updates Installed",
+                        current_item=", ".join(upd_names),
+                        current_item_pct=2.0,
+                        latest_action=f"Updated {len(upd_names)} model(s): {', '.join(upd_names)}",
+                    )
+            except Exception as exc:
+                self.warnings.append(f"Model update pre-check skipped: {exc}")
+
         if not self.skip_kometa:
             self.emit_dashboard(
                 state="RUNNING",
@@ -1719,6 +1754,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--build-queue-only", action="store_true", help="Build/refresh queue without executing jobs")
     parser.add_argument("--pause-for-plex", action="store_true", help="Pause GPU processing during active Plex playback")
     parser.add_argument("--skip-kometa", action="store_true", help="Skip running Kometa before building the library queue")
+    parser.add_argument("--skip-model-update", action="store_true", help="Skip checking for model weight updates on startup")
     parser.add_argument("--kometa-dir", type=Path, default=DEFAULT_KOMETA_DIR, help="Path to Kometa installation directory")
     args = parser.parse_args(argv)
 
@@ -1730,6 +1766,7 @@ def main(argv: list[str] | None = None) -> None:
         pause_for_plex_playback=bool(args.pause_for_plex),
         skip_kometa=bool(args.skip_kometa),
         kometa_dir=args.kometa_dir,
+        skip_model_update=bool(args.skip_model_update),
     )
     try:
         if args.build_queue_only:
