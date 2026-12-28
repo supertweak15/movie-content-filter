@@ -3161,11 +3161,12 @@ def post_stage3_targeted_vlm_recovery(
             continue
         f_ts_r = float(ts_r)
         det_ts.append(f_ts_r)
-        # Collect sparse (0.75s-spaced, <=40 frames/movie) probes on single-track NIPPLE_EXPOSED
-        # masks so Zoom8B can union a missed second exposed breast on the same frame (e.g. The Town 00:17:19).
+        # Collect sparse (0.75s-spaced, <=40 frames/movie) probes on NIPPLE_EXPOSED
+        # masks (even when multiple overlapping YOLO tracks sit on the same breast, e.g. The Town 00:17:19)
+        # so Zoom8B can union a missed second exposed breast on the same frame!
         if (
-            len(tids_here) == 1
-            and tids_here[0] in nipple_tids
+            tids_here
+            and any(t in nipple_tids for t in tids_here)
             and (f_ts_r - last_sb_ts) >= 0.75
             and len(single_breast_probe_ts) < 40
         ):
