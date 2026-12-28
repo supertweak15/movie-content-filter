@@ -227,3 +227,36 @@ def test_housemaid_active_scene_skin_curve_not_vetoed_and_clothed_top_regex(tmp_
     # MUST NOT veto 3366s (active-scene side-profile bare breast with no clothing reason!)
     assert res["vetoed_cleavage"] == 0
 
+
+def test_verity_knees_buttocks_rejection_vetoes_zoom8b_span() -> None:
+    from movie_content_filter.v2.v29_post_stage3_worker import _extract_buttocks_limb_veto_spans
+
+    bver = {
+        "events": [
+            {
+                "start_sec": 3579.0,
+                "end_sec": 3579.0,
+                "vlm_conf": 0.98,
+                "vlm_reason": "only knees visible, no bare adult nudity",
+                "status": "rejected",
+            },
+            {
+                "start_sec": 3600.0,
+                "end_sec": 3601.0,
+                "vlm_conf": 0.98,
+                "vlm_reason": "bare breasts visible, not buttocks",
+                "status": "rejected",
+            },
+            {
+                "start_sec": 2399.0,
+                "end_sec": 2401.5,
+                "vlm_conf": 0.98,
+                "vlm_reason": "bare buttocks visible",
+                "status": "confirmed",
+            },
+        ]
+    }
+    spans = _extract_buttocks_limb_veto_spans(bver)
+    assert spans == [(3578.0, 3580.0)]
+
+

@@ -23,11 +23,32 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sqlite3
 import sys
 import time
 from pathlib import Path
 from typing import Any
+
+_BUTTOCKS_LIMB_FP_RE = re.compile(r"\b(knees?|kneecaps?|shins?|elbows?)\b", re.IGNORECASE)
+_BUTTOCKS_LIMB_NUDE_GUARD_RE = re.compile(r"\b(breast|nipple|areola|genital|vulva|penis|buttock)\b", re.IGNORECASE)
+
+
+def _extract_buttocks_limb_veto_spans(bver: dict[str, Any] | None) -> list[tuple[float, float]]:
+    """Return veto spans for high-certainty non-nude limb rejections (e.g. 'only knees visible')
+    from Buttocks VLM so Zoom8B never hallucinates genitalia on the same knees 1 second later."""
+    spans: list[tuple[float, float]] = []
+    for ev in (bver or {}).get("events") or []:
+        if str(ev.get("status") or "").lower() != "rejected":
+            continue
+        if float(ev.get("vlm_conf") or 0.0) < 0.95:
+            continue
+        reason = str(ev.get("vlm_reason") or "")
+        if not _BUTTOCKS_LIMB_FP_RE.search(reason) or _BUTTOCKS_LIMB_NUDE_GUARD_RE.search(reason):
+            continue
+        if "start_sec" in ev and "end_sec" in ev:
+            spans.append((max(0.0, float(ev["start_sec"]) - 1.0), float(ev["end_sec"]) + 1.0))
+    return spans
 
 
 def _write_worker_progress(qual_dir: Path, phase: int, stage: str, percent: float, latest_action: str) -> None:
@@ -353,7 +374,7 @@ def _run_phase2(args: argparse.Namespace) -> int:
                     (float(t["start_sec"]), float(t["end_sec"]))
                     for t in ((prune4.get("tracks") or []) + (prune.get("tracks") or []))
                     if "start_sec" in t and "end_sec" in t
-                ]
+                ] + _extract_buttocks_limb_veto_spans(bver)
                 supine_ver = post_stage3_verify_rotated_supine(
                     movie_path=movie_path,
                     cache_db=db,
@@ -457,7 +478,7 @@ def _run_phase2(args: argparse.Namespace) -> int:
                     (float(t["start_sec"]), float(t["end_sec"]))
                     for t in ((prune4.get("tracks") or []) + (prune.get("tracks") or []))
                     if "start_sec" in t and "end_sec" in t
-                ]
+                ] + _extract_buttocks_limb_veto_spans(bver)
                 supine_ver = post_stage3_verify_rotated_supine(
                     movie_path=movie_path,
                     cache_db=db,

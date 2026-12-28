@@ -133,7 +133,7 @@ def post_stage3_rotated_supine_scan(
     extra_seed_timestamps: list[float] | tuple[float, ...] = (),
     tail_expand_sec: float = 60.0,
     stride_sec: float = 1.0,
-    nipple_conf: float = 0.38,
+    nipple_conf: float = 0.50,
     genitalia_conf: float = 0.45,
     max_scan_frames: int = 360,
     engine_path: Path = DEFAULT_ERAX_TRT_ENGINE,
@@ -386,7 +386,7 @@ def post_stage3_verify_rotated_supine(
     candidates: list[dict[str, Any]],
     vlm: Any,
     reader: Any,
-    min_admit_confidence: float = 0.85,
+    min_admit_confidence: float = 0.92,
     pad_sec: float = 0.65,
     out_json: Path | None = None,
 ) -> dict[str, Any]:
