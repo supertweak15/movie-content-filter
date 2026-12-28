@@ -150,10 +150,10 @@ _ANIMAL_NONHUMAN_RE = re.compile(
     re.IGNORECASE,
 )
 _ZOOM_CLOTHED_TOP_FP_RE = re.compile(
-    r"\b(?:in\s+a\s+(?:dark|black|white|red|blue|green|yellow|pink|purple|brown|grey|gray|orange|light-colored|lace|bloodied|torn|fringed|low-cut|halter|tank|crop|tube|leopard-print|patterned|floral|striped)?\s*(?:white|black|dark|red|blue|green)?\s*(?:halter\s+top|tank\s+top|crop\s+top|tube\s+top|low-cut\s+top|top|lace\s+bra|bra|jacket|dress|shirt)"
+    r"\b(?:in\s+a\s+(?:dark|black|white|red|blue|green|yellow|pink|purple|brown|grey|gray|orange|light-colored|lace|bloodied|torn|fringed|low-cut|revealing|halter|tank|crop|tube|leopard-print|patterned|floral|striped)?\s*(?:white|black|dark|red|blue|green)?\s*(?:halter\s+top|tank\s+top|crop\s+top|tube\s+top|low-cut\s+top|revealing\s+top|top|lace\s+bra|bra|jacket|dress|shirt)"
     r"|in\s+(?:ornate|patterned|traditional|medieval)\s+clothing"
-    r"|with\s+a\s+(?:red|blue|green|black|white|pink|dark|light-colored|leopard-print|patterned)\s+(?:top|bra|shirt|dress)"
-    r"|wearing\s+a\s+(?:black|white|dark|red|blue|green|pink|light-colored|lace|leopard-print|patterned)?\s*(?:lace\s+bra|bra|lace\s+top|halter\s+top|tank\s+top|low-cut\s+top|top|slip|camisole|shirt|dress|nightgown)"
+    r"|(?:with|and)\s+a\s+(?:red|blue|green|black|white|pink|dark|light-colored|leopard-print|patterned|low-cut|revealing)\s+(?:top|bra|shirt|dress)"
+    r"|wearing\s+a\s+(?:black|white|dark|red|blue|green|pink|light-colored|lace|leopard-print|patterned|low-cut|revealing)?\s*(?:lace\s+bra|bra|lace\s+top|halter\s+top|tank\s+top|low-cut\s+top|revealing\s+top|top|slip|camisole|shirt|dress|nightgown)"
     r"|under\s+pants|with\s+suspenders|below\s+waistband)\b",
     re.IGNORECASE,
 )

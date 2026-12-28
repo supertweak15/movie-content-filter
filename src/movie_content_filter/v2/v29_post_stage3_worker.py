@@ -231,15 +231,9 @@ def _run_phase2(args: argparse.Namespace) -> int:
     mp8, mmp8 = _resolve_post_stage3_vlm_paths(prefer_8b=True)
     mp4, mmp4 = _resolve_post_stage3_vlm_paths(prefer_8b=False)
     rcb_all_p1 = (p1.get("rcb") or {}).get("candidates", [])
-    # Go straight to Qwen3-VL-8B --parallel 6 (eliminates ~110-150s of redundant 4B server boot/pre-screen
-    # overhead per movie while keeping strictly higher 8B accuracy!). Opt back in via SAFEVISION_USE_4B_PRESCREEN=1.
-    use_hybrid_4b = (
-        os.environ.get("SAFEVISION_USE_4B_PRESCREEN", "0").strip().lower() in ("1", "true", "yes")
-        and (mp4 != mp8)
-        and mp4.is_file()
-        and mmp4.is_file()
-        and (len(rcb_all_p1) > 12)
-    )
+    # Skip booting Qwen3-VL-4B on normal movies (<=60 R_CB8x candidates -> saves ~110-150s server load!),
+    # but keep fast 4B pre-screen on extreme candidate outliers (>60, e.g. The Town's 256 R_CB8x cands).
+    use_hybrid_4b = (mp4 != mp8) and mp4.is_file() and mmp4.is_file() and (len(rcb_all_p1) > 60)
     prune4: dict[str, Any] = {"checked": 0, "vetoed": 0}
 
     with _ReusedAvFrameReader(movie_path) as reader:
