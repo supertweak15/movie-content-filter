@@ -779,8 +779,8 @@ _GEMMA_CLEAVAGE_SYSTEM_PROMPT = (
     '{"visible_nipple_or_areola": boolean, "is_clothed_cleavage_or_non_nude": boolean, '
     '"is_shirtless_male": boolean, "confidence": float_0_to_1, "reason": "short phrase"}. '
     "CRITICAL RULES:\n"
-    "1. visible_nipple_or_areola is TRUE ONLY if an actual bare female nipple/areola or fully unclothed bare female breast is physically visible inside the red box.\n"
-    "2. Plunging necklines, Renaissance/period gowns, corsets, low-cut dresses, bikinis, bras, and upper-chest cleavage where the nipple/areola is covered by fabric MUST have visible_nipple_or_areola=false and is_clothed_cleavage_or_non_nude=true.\n"
+    "1. visible_nipple_or_areola is TRUE if an actual bare female nipple/areola or fully unclothed bare female breast is physically visible inside the red box — INCLUDING wardrobe slips where a dress, top, bra, or lacy neckline is right next to the breast but the nipple/areola is peeking out past the fabric edge!\n"
+    "2. Plunging necklines, Renaissance/period gowns, corsets, low-cut dresses, bikinis, bras, and upper-chest cleavage ONLY where the nipple/areola is completely covered by fabric MUST have visible_nipple_or_areola=false and is_clothed_cleavage_or_non_nude=true.\n"
     "3. Bare shirtless men MUST have visible_nipple_or_areola=false and is_shirtless_male=true.\n"
     "4. If genuinely blurry/dark/ambiguous, set confidence <= 0.70."
 )
