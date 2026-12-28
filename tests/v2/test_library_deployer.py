@@ -398,3 +398,51 @@ def test_loose_movie_always_gets_parent_folder(tmp_path: Path) -> None:
     assert res["counts"]["moved"] == 1
     assert not loose_out.exists()
     assert (output_root / "Already.Loose.2021" / "Already.Loose.2021_censored.mkv").read_bytes() == b"out"
+
+
+def test_deploy_edited_item_preserves_backup_when_reprocessing_from_backup(tmp_path: Path, monkeypatch) -> None:
+    import movie_content_filter.v2.library_deployer as ld
+
+    movie_root = tmp_path / "Movies"
+    output_root = tmp_path / "Edited Movies"
+    backup_root = tmp_path / "Original unblurred movies"
+    for d in (movie_root, output_root, backup_root):
+        d.mkdir()
+
+    backup_movie = backup_root / "Troy (2004)" / "Troy.2004.mp4"
+    backup_movie.parent.mkdir(parents=True)
+    backup_movie.write_bytes(b"ORIGINAL_UNBLURRED_BYTES_1234567890")
+    (backup_movie.parent / "Troy.2004.srt").write_text("sub", encoding="utf-8")
+
+    rendered = tmp_path / "rendered_troy.mp4"
+    rendered.write_bytes(b"EDITED_BLURRED_BYTES_9876543210")
+
+    monkeypatch.setattr(ld, "validate_edited_media", lambda *a, **kw: {"valid": True, "edited_size_bytes": rendered.stat().st_size})
+    monkeypatch.setattr(ld, "ffprobe_media", lambda *a, **kw: {"duration": 100.0})
+
+    fp, sz = ld.compute_fast_file_fingerprint(backup_movie)
+    res = ld.deploy_edited_item(
+        original_path=backup_movie,
+        rendered_edited_path=rendered,
+        expected_source_fingerprint=fp,
+        expected_source_size=sz,
+        media_type="movie",
+        plex_base_url="",
+        plex_token="",
+        plex_rating_key=None,
+        title="Troy",
+        year="2004",
+        movie_root=movie_root,
+        movie_output_root=output_root,
+        movie_backup_root=backup_root,
+        deployment_journal_path=tmp_path / "journal.jsonl",
+        update_plex=False,
+    )
+    # CRITICAL: original backup file & sidecars MUST remain completely untouched!
+    assert backup_movie.is_file()
+    assert backup_movie.read_bytes() == b"ORIGINAL_UNBLURRED_BYTES_1234567890"
+    assert (backup_movie.parent / "Troy.2004.srt").is_file()
+    deployed = Path(res["deployed_library_path"])
+    assert deployed.is_file()
+    assert deployed.read_bytes() == b"EDITED_BLURRED_BYTES_9876543210"
+
