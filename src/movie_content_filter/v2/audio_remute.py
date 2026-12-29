@@ -396,7 +396,7 @@ def run_batch_audio_remute(
             try:
                 orig_probe = ffprobe_media(orig_p)
                 dur = float(orig_probe.get("duration") or 1.0)
-                with tempfile.TemporaryDirectory(prefix=f"remute_{jid}_") as tmpd:
+                with tempfile.TemporaryDirectory(prefix=f"remute_{jid}_", ignore_cleanup_errors=True) as tmpd:
                     new_events, _ = _stage1_profanity_analyze_once(
                         movie_path=orig_p,
                         duration_sec=dur,

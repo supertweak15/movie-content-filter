@@ -461,6 +461,109 @@ def _collect_segment_hits(seg, *, time_offset: float, max_word_duration: float) 
     return seg_hits
 
 
+_SOUND_ALIKE_WORDS = frozenset(
+    {
+        "duck", "ducks", "ducked", "ducking",
+        "luck", "lucky", "unlucky",
+        "truck", "trucks", "trucker",
+        "fork", "forks", "forked",
+        "buck", "bucks", "bucked", "bucking",
+        "stuck", "unstuck", "struck",
+        "clock", "clocks", "block", "blocks",
+        "folk", "folks",
+        "fact", "facts", "factor",
+        "focus", "focused", "focusing",
+        "suck", "sucks", "sucked", "sucking",
+        "muck", "tuck", "tucked", "puck", "flock", "pluck", "chuck", "cluck", "shuck", "yuck",
+        "funk", "fox", "faux", "fog", "frog", "frock", "fudge", "freak", "freaking",
+    }
+)
+
+
+def _filter_subtitle_contradicted_false_mutes(
+    hits: list[dict],
+    *,
+    all_srt_cues: list[tuple[float, float, str]],
+    srt_fword_cues: list[tuple[float, float, str]],
+    whisper_segments: list[tuple[float, float, str]],
+    sync_a: float,
+    sync_b: float,
+    sync_inliers: int,
+    max_veto_prob: float = 0.75,
+) -> tuple[list[dict], list[dict]]:
+    """Veto low/moderate-confidence Whisper f-word hits (<0.75) that are contradicted by a
+    RANSAC-synced English subtitle cue matching the surrounding sentence and containing a
+    known sound-alike word (e.g. 'luck', 'duck', 'truck', 'fork', 'stuck', 'folks').
+
+    High-confidence Whisper hits (>=0.75) and any hit backed by a synced subtitle f-word cue
+    are NEVER vetoed (preserves 100% of ad-libbed and real f-words).
+    """
+    if not hits or sync_inliers < 15 or not all_srt_cues:
+        return list(hits), []
+
+    synced_all = [
+        (max(0.0, sync_a * s + sync_b), max(0.3, sync_a * e + sync_b), body)
+        for s, e, body in all_srt_cues
+    ]
+
+    kept: list[dict] = []
+    vetoed: list[dict] = []
+    for h in hits:
+        w_str = str(h.get("word") or "")
+        prob = float(h.get("probability") if h.get("probability") is not None else 0.5)
+        hs = float(h["start"])
+        he = float(h["end"])
+        # Never veto subtitle-rescued hits, high-conf Whisper hits, or hits near a synced f-word cue
+        if (
+            "(aligned:" in w_str
+            or "(synced_" in w_str
+            or prob >= max_veto_prob
+            or any((cs - 3.0) <= hs <= (ce + 3.0) for cs, ce, _ in srt_fword_cues)
+        ):
+            kept.append(h)
+            continue
+
+        # Collect surrounding Whisper words from overlapping Whisper segments
+        w_toks: set[str] = set()
+        for ws, we, wtxt in whisper_segments:
+            if we >= hs - 1.5 and ws <= he + 1.5:
+                for tok in _SRT_WORD_RE.findall(wtxt.lower()):
+                    if len(tok) >= 3 and not is_f_word(tok):
+                        w_toks.add(tok)
+
+        # Check overlapping synced non-f-word subtitle cues for matching context + sound-alike
+        matched_sound_alike: str | None = None
+        matched_cue_text = ""
+        for cs, ce, cbody in synced_all:
+            if ce < hs - 2.0 or cs > he + 2.0:
+                continue
+            ctoks = [t.lower() for t in _SRT_WORD_RE.findall(cbody)]
+            if any(is_f_word(t) for t in ctoks):
+                matched_sound_alike = None
+                break
+            sa = next((t for t in ctoks if t in _SOUND_ALIKE_WORDS), None)
+            if sa is None:
+                continue
+            shared = sum(1 for t in set(ctoks) if len(t) >= 3 and t in w_toks)
+            if shared >= 2:
+                matched_sound_alike = sa
+                matched_cue_text = cbody.strip()
+                break
+
+        if matched_sound_alike is not None:
+            vetoed.append(
+                {
+                    **h,
+                    "veto_reason": f"synced_subtitle_sound_alike:{matched_sound_alike}",
+                    "subtitle_cue": matched_cue_text[:160],
+                }
+            )
+        else:
+            kept.append(h)
+
+    return kept, vetoed
+
+
 def _transcribe_wav(
     model: BatchedInferencePipeline,
     *,
@@ -668,8 +771,76 @@ def _transcribe_wav(
             deduped[-1]["end"] = round(
                 min(max(deduped[-1]["end"], h["end"]), deduped[-1]["start"] + max_word_duration), 4
             )
+            deduped[-1]["probability"] = max(
+                float(deduped[-1].get("probability") or 0.0),
+                float(h.get("probability") or 0.0),
+            )
         else:
             deduped.append(h)
+
+    # False-mute Guard 1: Veto low/moderate-conf (<0.75) hits contradicted by a RANSAC-synced subtitle sound-alike
+    deduped, vetoed_false_mutes = _filter_subtitle_contradicted_false_mutes(
+        deduped,
+        all_srt_cues=all_srt_cues,
+        srt_fword_cues=srt_cues,
+        whisper_segments=whisper_segments,
+        sync_a=sync_a,
+        sync_b=sync_b,
+        sync_inliers=sync_inliers,
+        max_veto_prob=0.75,
+    )
+
+    # False-mute Guard 2: Neutral-prompt re-check for very low-conf (<0.35) hits with no subtitle f-word backing
+    low_conf_unbacked = [
+        idx_d
+        for idx_d, h in enumerate(deduped)
+        if float(h.get("probability") if h.get("probability") is not None else 0.5) < 0.35
+        and "(aligned:" not in str(h.get("word") or "")
+        and "(synced_" not in str(h.get("word") or "")
+        and not any((cs - 3.0) <= float(h["start"]) <= (ce + 3.0) for cs, ce, _ in srt_cues)
+    ]
+    if low_conf_unbacked:
+        drop_indices: set[int] = set()
+        try:
+            audio_ch_chk = _probe_audio_channels(movie_path)
+            with wave.open(str(asr_wav), "rb") as wf:
+                sr = wf.getframerate()
+                n_frames = wf.getnframes()
+                max_t = n_frames / max(1.0, float(sr))
+                raw_model = getattr(model, "model", model)
+                for idx_d in low_conf_unbacked[:20]:
+                    h = deduped[idx_d]
+                    win_s = max(0.0, float(h["start"]) - 1.5)
+                    win_e = min(max_t, float(h["end"]) + 1.5)
+                    if win_e <= win_s + 0.4:
+                        continue
+                    audio_f32 = None
+                    if audio_ch_chk >= 5 and movie_path is not None and movie_path.is_file():
+                        audio_f32 = _extract_center_channel_window_f32(movie_path, win_s, win_e)
+                    if audio_f32 is None or audio_f32.size < 1600:
+                        wf.setpos(int(win_s * sr))
+                        pcm = wf.readframes(int((win_e - win_s) * sr))
+                        audio_f32 = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+                    if audio_f32.size < 1600:
+                        continue
+                    r_segs, _ = raw_model.transcribe(
+                        audio_f32,
+                        language="en",
+                        beam_size=max(5, beam_size),
+                        word_timestamps=True,
+                        condition_on_previous_text=False,
+                        vad_filter=False,
+                    )
+                    re_hits: list[dict] = []
+                    for r_seg in r_segs:
+                        re_hits.extend(_collect_segment_hits(r_seg, time_offset=win_s, max_word_duration=max_word_duration))
+                    if not any(abs(float(rh["start"]) - float(h["start"])) <= 1.2 for rh in re_hits):
+                        drop_indices.add(idx_d)
+                        vetoed_false_mutes.append({**h, "veto_reason": "low_conf_neutral_recheck_failed"})
+        except Exception:
+            drop_indices.clear()
+        if drop_indices:
+            deduped = [h for i, h in enumerate(deduped) if i not in drop_indices]
 
     intervals: list[dict] = []
     for h in deduped:
@@ -707,7 +878,9 @@ def _transcribe_wav(
             "inliers": sync_inliers,
             "srt_rescued_hits": srt_rescued_count,
             "center_channel_used": center_channel_used,
+            "false_mutes_vetoed": len(vetoed_false_mutes),
         },
+        "vetoed_false_mutes": vetoed_false_mutes,
         "matches": deduped,
         "intervals": intervals,
     }

@@ -111,3 +111,37 @@ def test_align_fword_from_synced_cue_homophone_and_gap() -> None:
         cue_text="You're a fucking asshole.",
         max_word_duration=1.2,
     ) == []
+
+
+def test_false_mute_veto_blocks_low_conf_sound_alike_but_keeps_high_conf_adlib() -> None:
+    from movie_content_filter.v2.profanity_analyze_worker import _filter_subtitle_contradicted_false_mutes
+
+    all_cues = [
+        (100.0, 103.0, "Good luck with the big truck today."),
+        (200.0, 203.0, "Good luck with the big truck today."),
+        (300.0, 303.0, "What the fuck are you doing here?"),
+    ]
+    fword_cues = [(300.0, 303.0, "What the fuck are you doing here?")]
+    whisper_segs = [
+        (100.0, 103.0, "Good fuck with the big truck today."),
+        (200.0, 203.0, "Good fuck with the big truck today."),
+        (300.0, 303.0, "What the fuck are you doing here?"),
+    ]
+    hits = [
+        {"start": 100.5, "end": 100.9, "word": "fuck", "probability": 0.42},  # low-conf sound-alike -> VETO
+        {"start": 200.5, "end": 200.9, "word": "fuck", "probability": 0.88},  # high-conf ad-lib -> KEEP
+        {"start": 300.8, "end": 301.2, "word": "fuck", "probability": 0.40},  # backed by fword cue -> KEEP
+    ]
+    kept, vetoed = _filter_subtitle_contradicted_false_mutes(
+        hits,
+        all_srt_cues=all_cues,
+        srt_fword_cues=fword_cues,
+        whisper_segments=whisper_segs,
+        sync_a=1.0,
+        sync_b=0.0,
+        sync_inliers=25,
+    )
+    assert len(vetoed) == 1
+    assert vetoed[0]["start"] == 100.5
+    assert "luck" in vetoed[0]["veto_reason"]
+    assert [h["start"] for h in kept] == [200.5, 300.8]
