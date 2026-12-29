@@ -3668,14 +3668,21 @@ def post_stage3_targeted_vlm_recovery(
             # close-up pan in The Town 00:17:19), extend fi_end up to +0.75s (and fi_start -0.65s)
             # while existing masks are already present — BUT stop immediately at any hard scene cut
             # (MAD >= 25.0) so we NEVER bleed across a cut into a clothed/underwear shot (e.g. No Way Out 21:50/21:55)!
+            if "_zoom_cut_thumbs" not in locals():
+                _zoom_cut_thumbs: dict[int, np.ndarray | None] = {}
+
             def _is_hard_cut_between(fi_a: int, fi_b: int) -> bool:
                 try:
-                    fa = reader.grab(fi_a / fps)
-                    fb = reader.grab(fi_b / fps)
-                    if fa is None or fb is None:
+                    for fi_k in (fi_a, fi_b):
+                        if fi_k not in _zoom_cut_thumbs:
+                            fr_k = reader.grab(fi_k / fps)
+                            _zoom_cut_thumbs[fi_k] = (
+                                cv2.resize(fr_k, (160, 90)).astype(np.float32) if fr_k is not None else None
+                            )
+                    sa = _zoom_cut_thumbs.get(fi_a)
+                    sb = _zoom_cut_thumbs.get(fi_b)
+                    if sa is None or sb is None:
                         return False
-                    sa = cv2.resize(fa, (160, 90)).astype(np.float32)
-                    sb = cv2.resize(fb, (160, 90)).astype(np.float32)
                     return float(np.mean(np.abs(sa - sb))) >= 25.0
                 except Exception:
                     return False
@@ -3905,14 +3912,21 @@ def post_stage3_buttocks_triggered_vlm_ground(
             # close-up pan in The Town 00:17:19), extend fi_end up to +0.75s (and fi_start -0.65s)
             # while existing masks are already present — BUT stop immediately at any hard scene cut
             # (MAD >= 25.0) so we NEVER bleed across a cut into a clothed/underwear shot (e.g. No Way Out 21:50/21:55)!
+            if "_zoom_cut_thumbs" not in locals():
+                _zoom_cut_thumbs: dict[int, np.ndarray | None] = {}
+
             def _is_hard_cut_between(fi_a: int, fi_b: int) -> bool:
                 try:
-                    fa = reader.grab(fi_a / fps)
-                    fb = reader.grab(fi_b / fps)
-                    if fa is None or fb is None:
+                    for fi_k in (fi_a, fi_b):
+                        if fi_k not in _zoom_cut_thumbs:
+                            fr_k = reader.grab(fi_k / fps)
+                            _zoom_cut_thumbs[fi_k] = (
+                                cv2.resize(fr_k, (160, 90)).astype(np.float32) if fr_k is not None else None
+                            )
+                    sa = _zoom_cut_thumbs.get(fi_a)
+                    sb = _zoom_cut_thumbs.get(fi_b)
+                    if sa is None or sb is None:
                         return False
-                    sa = cv2.resize(fa, (160, 90)).astype(np.float32)
-                    sb = cv2.resize(fb, (160, 90)).astype(np.float32)
                     return float(np.mean(np.abs(sa - sb))) >= 25.0
                 except Exception:
                     return False
