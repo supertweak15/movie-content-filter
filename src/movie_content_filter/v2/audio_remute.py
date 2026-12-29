@@ -410,8 +410,13 @@ def run_batch_audio_remute(
                 old_ivs = _load_old_profanity_intervals(job.get("cache_db_path"), job.get("existing_run_id"))
                 new_ivs = [(float(e.mute_start_sec), float(e.mute_end_sec)) for e in new_events]
                 newly = find_newly_discovered_mutes(old_ivs, new_ivs)
+                removed_fps = (
+                    find_newly_discovered_mutes(new_ivs, old_ivs)
+                    if (old_ivs and not using_edited_fallback)
+                    else []
+                )
 
-                if newly:
+                if newly or removed_fps:
                     remux_info = remux_edited_video_with_muted_original_audio(
                         edited_path=ed_p,
                         original_path=orig_p,
@@ -430,13 +435,15 @@ def run_batch_audio_remute(
                         "old_mutes": len(old_ivs),
                         "new_mutes": len(new_ivs),
                         "rescued_count": len(newly),
+                        "removed_fp_count": len(removed_fps),
                         "rescued_intervals": newly,
+                        "removed_fp_intervals": removed_fps,
                         "audit_unmuted_leaks": audit["unmuted_leaks"],
                         "remux_sec": remux_info["elapsed_sec"],
                         "elapsed_sec": round(time.perf_counter() - t_item, 1),
                     }
                     print(
-                        f"[{idx}/{len(targets)}] REMUTED {title}: +{len(newly)} f-words "
+                        f"[{idx}/{len(targets)}] REMUTED {title}: +{len(newly)} rescued, -{len(removed_fps)} FP unmuted "
                         f"({len(old_ivs)}->{len(new_ivs)}) | leaks={audit['unmuted_leaks']} | {entry['elapsed_sec']}s",
                         flush=True,
                     )
