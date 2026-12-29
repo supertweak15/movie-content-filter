@@ -1428,21 +1428,30 @@ def resolve_movie_output_destination(
     rendered_suffix: str | None = None,
     movie_root: Path = DEFAULT_MOVIE_ROOT,
     movie_output_root: Path = DEFAULT_MOVIE_OUTPUT_ROOT,
+    movie_backup_root: Path = DEFAULT_MOVIE_BACKUP_ROOT,
 ) -> Path:
     """Resolve movie edited output path preserving relative folder layout:
     ``D:\\Edited Movies\\<Folder>\\<stem>_censored<ext>``.
 
-    If ``source_path`` has no parent folder (loose file directly under ``movie_root`` or
-    ``movie_output_root``), creates a dedicated parent folder named ``<base_stem>``.
+    If ``source_path`` has no parent folder (loose file directly under ``movie_root``,
+    ``movie_output_root``, or ``movie_backup_root``), creates a dedicated parent folder
+    named ``<base_stem>``.
     """
     src = Path(source_path).resolve()
     out_root = Path(movie_output_root).resolve()
+    bak_root = Path(movie_backup_root).resolve()
     ext = rendered_suffix if rendered_suffix is not None else src.suffix
     base_stem = re.sub(r"_censored$", "", src.stem, flags=re.IGNORECASE)
     try:
         rel_parent = src.parent.relative_to(Path(movie_root).resolve())
     except ValueError:
-        rel_parent = Path(".") if src.parent == out_root else Path(src.parent.name)
+        if src.parent == out_root or src.parent == bak_root:
+            rel_parent = Path(".")
+        else:
+            try:
+                rel_parent = src.parent.relative_to(bak_root)
+            except ValueError:
+                rel_parent = Path(src.parent.name)
     if rel_parent == Path("."):
         rel_parent = Path(base_stem)
     return (out_root / rel_parent / f"{base_stem}_censored{ext}").resolve()
@@ -1795,6 +1804,7 @@ def deploy_edited_item(
             rendered_suffix=rendered.suffix,
             movie_root=movie_root,
             movie_output_root=movie_output_root,
+            movie_backup_root=movie_backup_root,
         )
     final_lib_path.parent.mkdir(parents=True, exist_ok=True)
     need_bytes = max(MIN_FREE_DISK_BYTES, int(max(cur_size, val["edited_size_bytes"]) * 2.5))
