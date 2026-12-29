@@ -690,6 +690,7 @@ class LlamaServerVlmVerifier:
         det_class: str = "NIPPLE_EXPOSED",
         min_veto_confidence: float = 0.85,
         tiebreaker_sample: tuple[np.ndarray, Sequence[float], float] | None = None,
+        allow_headless_override: bool = True,
     ) -> VlmTrackDecision:
         """Verify 1-3 keyframes of an ambiguous track. Strictly fail-open (zero-TP-loss bias)."""
         if not samples:
@@ -768,7 +769,8 @@ class LlamaServerVlmVerifier:
             # still inspect the 2nd sample so a 0.98+ shirtless_male confirmation once the face enters
             # the frame can override a headless pectoral misread!
             headless_top_nipple = (
-                idx_s == 0
+                allow_headless_override
+                and idx_s == 0
                 and len(samples) >= 2
                 and str(det_class or "").upper() == "NIPPLE_EXPOSED"
                 and v.exposed_female_breast
@@ -4362,6 +4364,9 @@ def post_stage3_vlm_prune(
         if n_workers > 1 and len(candidates) > 1:
             vlm._ensure_started()
 
+        import inspect as _insp
+        _supports_hl_kw = "allow_headless_override" in _insp.signature(vlm.verify_track).parameters
+
         def _eval_prune_cand(
             item: tuple[
                 dict[str, Any],
@@ -4371,6 +4376,19 @@ def post_stage3_vlm_prune(
         ) -> tuple[dict[str, Any], VlmTrackDecision]:
             c_obj, smps, tb_smp = item
             req_conf = max(min_veto_confidence, 0.92) if c_obj.get("is_strong_stage3") else min_veto_confidence
+            # Only allow headless top-edge pectoral override on short isolated tracks (<=4s, <12 dets,
+            # max_conf < 0.78); NEVER let a distant second sample wipe out a multi-second confirmed
+            # bare-female-breast segment (e.g. No Way Out 00:22:04-00:22:27, 168 dets, 0.874 conf)!
+            seg_dur = float(c_obj["end_sec"]) - float(c_obj["start_sec"])
+            allow_hl = seg_dur <= 4.0 and int(c_obj["det_count"]) < 12 and float(c_obj["max_conf"]) < 0.78
+            if _supports_hl_kw:
+                return c_obj, vlm.verify_track(
+                    smps,
+                    det_class=c_obj["peak_class"],
+                    min_veto_confidence=req_conf,
+                    tiebreaker_sample=tb_smp,
+                    allow_headless_override=allow_hl,
+                )
             return c_obj, vlm.verify_track(
                 smps,
                 det_class=c_obj["peak_class"],
@@ -4452,6 +4470,15 @@ def post_stage3_vlm_prune(
             ):
                 continue
             near_strong = _near_strong_nudity(cand["start_sec"], cand["end_sec"])
+            # TP-priority guard: never let a headless shirtless-male override veto a segment where
+            # sample 0 ALREADY confirmed exposed_female_breast when inside an active nudity scene!
+            if (
+                dec.vetoed
+                and near_strong
+                and dec.reason == "VLM_SHIRTLESS_MALE_VETO"
+                and any(v.exposed_female_breast for v in dec.frame_verdicts)
+            ):
+                continue
             if dec.vetoed and near_strong and dec.reason == "VLM_CLOTHED_NONNUDE_VETO":
                 # Still veto weak clothed/face FPs (e.g. forehead/cheek/suit lapel within ±16s of nudity)
                 # when Qwen3-VL-8B is >=0.95 certain on every sampled frame and (max_conf < 0.62 or det_count <= 2)!
