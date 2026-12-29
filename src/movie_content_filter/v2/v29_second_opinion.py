@@ -1402,28 +1402,41 @@ def post_stage3_gemma12b_second_opinion(
                         "gemma_reason": str(v.get("reason", "")),
                     }
                 )
-        # Pass D: Stage 3 FEMALE_GENITALIA_EXPOSED clothed-pants/underwear FP audit
-        # Catches beige/khaki pants, trousers, jeans, shorts, and underwear FPs that Qwen3-VL-8B
-        # failed open on as uncertain (e.g. We're the Millers 00:30:00, 00:40:05, 01:13:22, 01:16:29, 01:17:41)
-        # while preserving 100% of real uncovered genitalia TPs (strict unanimous >=0.90/0.95 veto).
+        # Pass D: Stage 3 FEMALE_GENITALIA_EXPOSED (+ weak isolated MALE_GENITALIA_EXPOSED <=2 dets, <0.65 conf)
+        # clothed-pants/underwear FP audit. Catches beige/khaki pants, trousers, jeans, shorts, and underwear FPs
+        # that Qwen3-VL-8B failed open on as uncertain (e.g. We're the Millers 00:30-01:17, No Way Out 00:21:50-52)
+        # while preserving 100% of real uncovered genitalia TPs (strict unanimous >=0.90 veto).
         vetoed_clothed_fgen: list[dict[str, Any]] = []
         fgen_vetoed_tids: set[str] = set()
         try:
             fgen_rows = con.execute(
                 "SELECT id, frame_index, timestamp_sec, class_name, confidence, x0, y0, x1, y1, track_id, detector "
-                "FROM nudity_detections WHERE run_id=? AND class_name='FEMALE_GENITALIA_EXPOSED' ORDER BY timestamp_sec ASC",
+                "FROM nudity_detections WHERE run_id=? AND class_name IN ('FEMALE_GENITALIA_EXPOSED', 'MALE_GENITALIA_EXPOSED') "
+                "ORDER BY timestamp_sec ASC",
                 (run_id,),
             ).fetchall()
         except sqlite3.OperationalError:
             fgen_rows = []
         fgen_segs: list[list[tuple[Any, ...]]] = []
+        _by_gcls: dict[str, list[list[tuple[Any, ...]]]] = {}
         for row in fgen_rows:
             if str(row[10]) in _VLM_DETECTORS:
                 continue
-            if not fgen_segs or (float(row[2]) - float(fgen_segs[-1][-1][2])) > 2.5:
-                fgen_segs.append([row])
+            gcls = str(row[3])
+            gl = _by_gcls.setdefault(gcls, [])
+            if not gl or (float(row[2]) - float(gl[-1][-1][2])) > 2.5:
+                gl.append([row])
             else:
-                fgen_segs[-1].append(row)
+                gl[-1].append(row)
+        for gcls, gl in _by_gcls.items():
+            for seg in gl:
+                if gcls == "MALE_GENITALIA_EXPOSED":
+                    # Only audit weak isolated 1-2 frame male-genitalia candidates (<0.65 conf);
+                    # never risk strong or multi-frame male genitalia TPs!
+                    if len(seg) > 2 or max(float(r[4]) for r in seg) >= 0.65:
+                        continue
+                fgen_segs.append(seg)
+        fgen_segs.sort(key=lambda s: float(s[0][2]))
         _GEMMA_FGEN_CLOTHED_PROMPT = (
             "You are a precision film-censoring auditor. The image has two panels side-by-side: "
             "LEFT is the full movie frame with a RED box; RIGHT is a zoomed macro crop of the RED box. "

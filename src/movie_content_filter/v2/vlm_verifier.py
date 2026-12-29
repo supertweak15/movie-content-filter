@@ -3666,26 +3666,41 @@ def post_stage3_targeted_vlm_recovery(
             # If the camera panned smoothly so _cut_aware_hold_bounds stopped slightly before an
             # already-existing continuous frame_mask track ended (e.g. last 4 frames of a 2-breast
             # close-up pan in The Town 00:17:19), extend fi_end up to +0.75s (and fi_start -0.65s)
-            # while existing masks are already present — BUT stop immediately at any hard scene cut
-            # (MAD >= 25.0) so we NEVER bleed across a cut into a clothed/underwear shot (e.g. No Way Out 21:50/21:55)!
+            # while existing masks are already present — BUT compare each candidate frame directly
+            # against the hit's own anchor frame (ts) using _frames_same_shot semantics so we NEVER
+            # bleed across a hard scene cut (e.g. No Way Out 50.17s / 55.46s)!
             if "_zoom_cut_thumbs" not in locals():
                 _zoom_cut_thumbs: dict[int, np.ndarray | None] = {}
 
-            def _is_hard_cut_between(fi_a: int, fi_b: int) -> bool:
-                try:
-                    for fi_k in (fi_a, fi_b):
-                        if fi_k not in _zoom_cut_thumbs:
-                            fr_k = reader.grab(fi_k / fps)
-                            _zoom_cut_thumbs[fi_k] = (
-                                cv2.resize(fr_k, (160, 90)).astype(np.float32) if fr_k is not None else None
-                            )
-                    sa = _zoom_cut_thumbs.get(fi_a)
-                    sb = _zoom_cut_thumbs.get(fi_b)
-                    if sa is None or sb is None:
-                        return False
-                    return float(np.mean(np.abs(sa - sb))) >= 25.0
-                except Exception:
+            def _get_cut_thumb(fi_k: int) -> np.ndarray | None:
+                if fi_k not in _zoom_cut_thumbs:
+                    try:
+                        fr_k = reader.grab(fi_k / fps)
+                        _zoom_cut_thumbs[fi_k] = (
+                            cv2.resize(cv2.cvtColor(fr_k, cv2.COLOR_BGR2GRAY), (64, 36), interpolation=cv2.INTER_AREA).astype(np.float32)
+                            if fr_k is not None
+                            else None
+                        )
+                    except Exception:
+                        _zoom_cut_thumbs[fi_k] = None
+                return _zoom_cut_thumbs[fi_k]
+
+            _anchor_fi = int(round(ts * fps))
+            _anchor_th = _get_cut_thumb(_anchor_fi)
+
+            def _is_hard_cut_from_anchor(fi_k: int) -> bool:
+                if _anchor_th is None:
                     return False
+                sb = _get_cut_thumb(fi_k)
+                if sb is None:
+                    return False
+                if float(np.mean(np.abs(_anchor_th - sb))) >= 25.0:
+                    return True
+                a0 = _anchor_th - float(np.mean(_anchor_th))
+                b0 = sb - float(np.mean(sb))
+                denom = float(np.linalg.norm(a0) * np.linalg.norm(b0))
+                corr = float(np.sum(a0 * b0) / denom) if denom > 1e-3 else 1.0
+                return corr < 0.55
 
             max_ext = int(round(0.75 * fps))
             for _ in range(max_ext):
@@ -3693,7 +3708,7 @@ def post_stage3_targeted_vlm_recovery(
                 if con.execute(
                     "SELECT 1 FROM frame_masks WHERE run_id=? AND frame_index=?", (run_id, nxt_fi)
                 ).fetchone() is not None:
-                    if _is_hard_cut_between(fi_end, nxt_fi):
+                    if _is_hard_cut_from_anchor(nxt_fi):
                         break
                     fi_end = nxt_fi
                 else:
@@ -3704,7 +3719,7 @@ def post_stage3_targeted_vlm_recovery(
                 if prv_fi >= 0 and con.execute(
                     "SELECT 1 FROM frame_masks WHERE run_id=? AND frame_index=?", (run_id, prv_fi)
                 ).fetchone() is not None:
-                    if _is_hard_cut_between(prv_fi, fi_start):
+                    if _is_hard_cut_from_anchor(prv_fi):
                         break
                     fi_start = prv_fi
                 else:
@@ -3910,26 +3925,41 @@ def post_stage3_buttocks_triggered_vlm_ground(
             # If the camera panned smoothly so _cut_aware_hold_bounds stopped slightly before an
             # already-existing continuous frame_mask track ended (e.g. last 4 frames of a 2-breast
             # close-up pan in The Town 00:17:19), extend fi_end up to +0.75s (and fi_start -0.65s)
-            # while existing masks are already present — BUT stop immediately at any hard scene cut
-            # (MAD >= 25.0) so we NEVER bleed across a cut into a clothed/underwear shot (e.g. No Way Out 21:50/21:55)!
+            # while existing masks are already present — BUT compare each candidate frame directly
+            # against the hit's own anchor frame (ts) using _frames_same_shot semantics so we NEVER
+            # bleed across a hard scene cut (e.g. No Way Out 50.17s / 55.46s)!
             if "_zoom_cut_thumbs" not in locals():
                 _zoom_cut_thumbs: dict[int, np.ndarray | None] = {}
 
-            def _is_hard_cut_between(fi_a: int, fi_b: int) -> bool:
-                try:
-                    for fi_k in (fi_a, fi_b):
-                        if fi_k not in _zoom_cut_thumbs:
-                            fr_k = reader.grab(fi_k / fps)
-                            _zoom_cut_thumbs[fi_k] = (
-                                cv2.resize(fr_k, (160, 90)).astype(np.float32) if fr_k is not None else None
-                            )
-                    sa = _zoom_cut_thumbs.get(fi_a)
-                    sb = _zoom_cut_thumbs.get(fi_b)
-                    if sa is None or sb is None:
-                        return False
-                    return float(np.mean(np.abs(sa - sb))) >= 25.0
-                except Exception:
+            def _get_cut_thumb(fi_k: int) -> np.ndarray | None:
+                if fi_k not in _zoom_cut_thumbs:
+                    try:
+                        fr_k = reader.grab(fi_k / fps)
+                        _zoom_cut_thumbs[fi_k] = (
+                            cv2.resize(cv2.cvtColor(fr_k, cv2.COLOR_BGR2GRAY), (64, 36), interpolation=cv2.INTER_AREA).astype(np.float32)
+                            if fr_k is not None
+                            else None
+                        )
+                    except Exception:
+                        _zoom_cut_thumbs[fi_k] = None
+                return _zoom_cut_thumbs[fi_k]
+
+            _anchor_fi = int(round(ts * fps))
+            _anchor_th = _get_cut_thumb(_anchor_fi)
+
+            def _is_hard_cut_from_anchor(fi_k: int) -> bool:
+                if _anchor_th is None:
                     return False
+                sb = _get_cut_thumb(fi_k)
+                if sb is None:
+                    return False
+                if float(np.mean(np.abs(_anchor_th - sb))) >= 25.0:
+                    return True
+                a0 = _anchor_th - float(np.mean(_anchor_th))
+                b0 = sb - float(np.mean(sb))
+                denom = float(np.linalg.norm(a0) * np.linalg.norm(b0))
+                corr = float(np.sum(a0 * b0) / denom) if denom > 1e-3 else 1.0
+                return corr < 0.55
 
             max_ext = int(round(0.75 * fps))
             for _ in range(max_ext):
@@ -3937,7 +3967,7 @@ def post_stage3_buttocks_triggered_vlm_ground(
                 if con.execute(
                     "SELECT 1 FROM frame_masks WHERE run_id=? AND frame_index=?", (run_id, nxt_fi)
                 ).fetchone() is not None:
-                    if _is_hard_cut_between(fi_end, nxt_fi):
+                    if _is_hard_cut_from_anchor(nxt_fi):
                         break
                     fi_end = nxt_fi
                 else:
@@ -3948,7 +3978,7 @@ def post_stage3_buttocks_triggered_vlm_ground(
                 if prv_fi >= 0 and con.execute(
                     "SELECT 1 FROM frame_masks WHERE run_id=? AND frame_index=?", (run_id, prv_fi)
                 ).fetchone() is not None:
-                    if _is_hard_cut_between(prv_fi, fi_start):
+                    if _is_hard_cut_from_anchor(prv_fi):
                         break
                     fi_start = prv_fi
                 else:
