@@ -1769,15 +1769,23 @@ def deploy_edited_item(
     # Step 4: Verify sufficient disk space on both backup drive and library drive
     if progress_cb:
         progress_cb("Deploy Step 4/14: Checking Disk Space", 25.0, "Checking free space on backup & library drives")
-    backup_dest = resolve_backup_destination(
-        orig,
-        media_type=media_type,
-        movie_root=movie_root,
-        tv_root=tv_root,
-        movie_backup_root=movie_backup_root,
-        tv_backup_root=tv_backup_root,
-    )
     is_tv = str(media_type).lower() == "tv"
+    active_backup_root = (tv_backup_root if is_tv else movie_backup_root).resolve()
+    try:
+        already_in_backup = orig.is_relative_to(active_backup_root)
+    except (ValueError, OSError):
+        already_in_backup = False
+    if already_in_backup:
+        backup_dest = orig
+    else:
+        backup_dest = resolve_backup_destination(
+            orig,
+            media_type=media_type,
+            movie_root=movie_root,
+            tv_root=tv_root,
+            movie_backup_root=movie_backup_root,
+            tv_backup_root=tv_backup_root,
+        )
     if is_tv:
         base_stem = re.sub(r"_censored$", "", orig.stem, flags=re.IGNORECASE)
         final_lib_path = orig.with_name(f"{base_stem}_censored{rendered.suffix}")
