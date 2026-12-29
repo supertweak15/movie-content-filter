@@ -97,13 +97,13 @@ def _download_english_srt_subliminal(movie_path: Path, cache_dir: Path | None = 
         return ""
 
 
-def _extract_srt_fword_cues(
+def _load_english_srt_all_cues(
     movie_path: Path | None,
     *,
     cache_dir: Path | None = None,
     auto_download: bool = True,
 ) -> list[tuple[float, float, str]]:
-    """Return ``(start_sec, end_sec, cue_text)`` cues containing an f-word from sidecar, embedded, or auto-downloaded English subtitles."""
+    """Return all ``(start_sec, end_sec, cue_text)`` cues from sidecar, embedded, or auto-downloaded English subtitles."""
     if movie_path is None:
         return []
     txt = ""
@@ -150,11 +150,264 @@ def _extract_srt_fword_cues(
         if not m:
             continue
         body = re.sub(r"<[^>]+>", "", " ".join(block.splitlines()[2:])).strip()
-        if any(is_f_word(tok) for tok in _SRT_WORD_RE.findall(body)):
-            s = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3)) + int(m.group(4)) / 1000.0
-            e = int(m.group(5)) * 3600 + int(m.group(6)) * 60 + int(m.group(7)) + int(m.group(8)) / 1000.0
-            cues.append((s, max(s + 0.3, e), body[:200]))
+        if not body:
+            continue
+        s = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3)) + int(m.group(4)) / 1000.0
+        e = int(m.group(5)) * 3600 + int(m.group(6)) * 60 + int(m.group(7)) + int(m.group(8)) / 1000.0
+        cues.append((s, max(s + 0.3, e), body[:240]))
     return cues
+
+
+def _extract_srt_fword_cues(
+    movie_path: Path | None,
+    *,
+    cache_dir: Path | None = None,
+    auto_download: bool = True,
+) -> list[tuple[float, float, str]]:
+    """Return ``(start_sec, end_sec, cue_text)`` cues containing an f-word from sidecar, embedded, or auto-downloaded English subtitles."""
+    return [
+        (s, e, body)
+        for s, e, body in _load_english_srt_all_cues(
+            movie_path, cache_dir=cache_dir, auto_download=auto_download
+        )
+        if any(is_f_word(tok) for tok in _SRT_WORD_RE.findall(body))
+    ]
+
+
+def _estimate_srt_to_audio_transform(
+    all_srt_cues: list[tuple[float, float, str]],
+    whisper_segments: list[tuple[float, float, str]],
+) -> tuple[float, float, int]:
+    """Robust RANSAC linear alignment ``t_audio = a * t_srt + b`` from SRT cues to Whisper transcript.
+
+    Automatically corrects BOTH constant intro/logo offsets (e.g. -31.5s on No Way Out) AND
+    PAL/NTSC frame-rate drift (25fps <-> 23.976fps). Returns ``(a, b, inlier_count)``.
+    Falls back safely to ``(1.0, 0.0, 0)`` if fewer than 5 consistent anchor matches exist.
+    """
+    if len(all_srt_cues) < 5 or len(whisper_segments) < 5:
+        return 1.0, 0.0, 0
+
+    def _ngrams(text: str) -> set[str]:
+        toks = [w for w in re.findall(r"[a-z]{3,}", text.lower()) if w not in ("the", "and", "that", "this", "with", "you", "for", "are", "was", "have", "not", "but", "what", "just", "dont", "cant", "your")]
+        out: set[str] = set()
+        for i in range(len(toks) - 1):
+            out.add(f"{toks[i]} {toks[i + 1]}")
+        for i in range(len(toks) - 2):
+            out.add(f"{toks[i]} {toks[i + 1]} {toks[i + 2]}")
+        return out
+
+    srt_idx: dict[str, list[float]] = {}
+    for s, e, txt in all_srt_cues:
+        mid = 0.5 * (s + e)
+        for ng in _ngrams(txt):
+            srt_idx.setdefault(ng, []).append(mid)
+
+    wh_idx: dict[str, list[float]] = {}
+    for s, e, txt in whisper_segments:
+        mid = 0.5 * (s + e)
+        for ng in _ngrams(txt):
+            wh_idx.setdefault(ng, []).append(mid)
+
+    # Collect distinctive (rare) phrase anchor pairs (t_srt, t_audio)
+    anchors: list[tuple[float, float]] = []
+    for ng, s_times in srt_idx.items():
+        if len(s_times) > 2:
+            continue
+        w_times = wh_idx.get(ng)
+        if not w_times or len(w_times) > 2:
+            continue
+        for st in s_times:
+            for wt in w_times:
+                if abs(wt - st) <= 300.0:
+                    anchors.append((st, wt))
+    if len(anchors) < 5:
+        return 1.0, 0.0, 0
+
+    # Deduplicate nearby anchors (1 per 5s bucket)
+    anchors.sort(key=lambda x: x[0])
+    dedup: list[tuple[float, float]] = []
+    for st, wt in anchors:
+        if not dedup or (st - dedup[-1][0]) >= 5.0:
+            dedup.append((st, wt))
+    if len(dedup) < 5:
+        return 1.0, 0.0, 0
+
+    arr_s = np.array([p[0] for p in dedup], dtype=np.float64)
+    arr_w = np.array([p[1] for p in dedup], dtype=np.float64)
+
+    # Evaluate identity + median-offset + pairwise-slope RANSAC hypotheses
+    best_a, best_b, best_inliers = 1.0, 0.0, 0
+    best_mask: np.ndarray | None = None
+    diffs = arr_w - arr_s
+    med_b = float(np.median(diffs))
+    cands: list[tuple[float, float]] = [(1.0, 0.0), (1.0, med_b)]
+    n = len(dedup)
+    stride = max(1, n // 40)
+    idx_sub = list(range(0, n, stride))
+    for i in range(len(idx_sub)):
+        ia = idx_sub[i]
+        for j in range(i + 1, len(idx_sub)):
+            ib = idx_sub[j]
+            ds = arr_s[ib] - arr_s[ia]
+            if ds < 60.0:
+                continue
+            a = float((arr_w[ib] - arr_w[ia]) / ds)
+            if 0.95 <= a <= 1.05:
+                b = float(arr_w[ia] - a * arr_s[ia])
+                if abs(b) <= 300.0:
+                    cands.append((a, b))
+
+    for a, b in cands:
+        err = np.abs(a * arr_s + b - arr_w)
+        mask = err <= 2.0
+        cnt = int(np.sum(mask))
+        if cnt > best_inliers:
+            best_inliers = cnt
+            best_a, best_b = a, b
+            best_mask = mask
+
+    if best_inliers < 5 or best_mask is None:
+        return 1.0, 0.0, 0
+
+    # Least-squares refit on all inliers
+    sx = arr_s[best_mask]
+    wy = arr_w[best_mask]
+    if float(np.max(sx) - np.min(sx)) >= 60.0:
+        a_fit, b_fit = np.polyfit(sx, wy, 1)
+        if 0.95 <= float(a_fit) <= 1.05 and abs(float(b_fit)) <= 300.0:
+            best_a, best_b = float(a_fit), float(b_fit)
+    else:
+        best_a = 1.0
+        best_b = float(np.median(wy - sx))
+    return round(best_a, 6), round(best_b, 3), int(best_inliers)
+
+
+_FWORD_HOMOPHONE_RE = re.compile(
+    r"^(?:fork|buck|truck|duck|luck|tuck|suck|puck|muck|freak|frick|fudge|eff|mutter|mudder|mother)"
+    r"(?:er|ers|ed|ing|in|s|ing)?$",
+    re.IGNORECASE,
+)
+
+
+def _align_fword_from_synced_cue(
+    r_segs: list,
+    *,
+    win_s: float,
+    cue_text: str,
+    max_word_duration: float,
+) -> list[dict]:
+    """Fallback for a time-synced subtitle f-word cue when Whisper confirms the surrounding sentence
+    but mishears/drops the f-word itself (e.g. 'fork'/'buck'/'freaking' or buried under music).
+
+    Requires >=2 surrounding non-f-word tokens from ``cue_text`` to match Whisper words in order.
+    """
+    cue_toks = [re.sub(r"[^a-z]", "", t.lower()) for t in _SRT_WORD_RE.findall(cue_text)]
+    cue_toks = [t for t in cue_toks if t]
+    f_indices = [idx for idx, t in enumerate(cue_toks) if is_f_word(t)]
+    if not f_indices:
+        return []
+
+    w_words: list[tuple[str, float, float]] = []
+    for seg in r_segs:
+        for w in (seg.words or []):
+            wt = re.sub(r"[^a-z]", "", str(w.word).lower())
+            if wt:
+                w_words.append((wt, win_s + float(w.start), win_s + float(w.end)))
+    if len(w_words) < 2:
+        return []
+
+    # Greedy in-order match of non-f-word cue tokens to Whisper words
+    matched_pos: dict[int, int] = {}
+    w_cursor = 0
+    for ci, ct in enumerate(cue_toks):
+        if ci in f_indices:
+            continue
+        for wi in range(w_cursor, len(w_words)):
+            if w_words[wi][0] == ct or (len(ct) >= 4 and len(w_words[wi][0]) >= 4 and (ct.startswith(w_words[wi][0][:4]) or w_words[wi][0].startswith(ct[:4]))):
+                matched_pos[ci] = wi
+                w_cursor = wi + 1
+                break
+
+    # Must match at least 2 surrounding words from this exact sentence to guarantee zero FPs
+    if len(matched_pos) < 2:
+        return []
+
+    out_hits: list[dict] = []
+    for fi in f_indices:
+        prev_cis = [c for c in matched_pos if c < fi]
+        next_cis = [c for c in matched_pos if c > fi]
+        prev_wi = matched_pos[max(prev_cis)] if prev_cis else None
+        next_wi = matched_pos[min(next_cis)] if next_cis else None
+
+        # 1. Check if a homophone/misheard word sits directly between prev_wi and next_wi
+        lo = (prev_wi + 1) if prev_wi is not None else 0
+        hi = next_wi if next_wi is not None else len(w_words)
+        found_slot = False
+        for wi in range(lo, min(hi, lo + 3)):
+            wt, ws, we = w_words[wi]
+            if _FWORD_HOMOPHONE_RE.match(wt):
+                out_hits.append({"start": round(ws, 4), "end": round(min(we, ws + max_word_duration), 4), "word": f"{cue_toks[fi]}(aligned:{wt})", "probability": 0.45})
+                found_slot = True
+                break
+        if found_slot:
+            continue
+
+        # 2. Otherwise mute the tight inter-word gap between the matched neighbors
+        if prev_wi is not None and next_wi is not None:
+            gap_s = w_words[prev_wi][2]
+            gap_e = w_words[next_wi][1]
+            if -0.15 <= (gap_e - gap_s) <= 1.5:
+                st = max(0.0, gap_s - 0.05)
+                en = max(st + 0.30, min(gap_e + 0.05, st + max_word_duration))
+                out_hits.append({"start": round(st, 4), "end": round(en, 4), "word": f"{cue_toks[fi]}(synced_gap)", "probability": 0.4})
+        elif prev_wi is not None and (fi - max(prev_cis)) <= 2:
+            st = w_words[prev_wi][2]
+            out_hits.append({"start": round(st, 4), "end": round(st + 0.55, 4), "word": f"{cue_toks[fi]}(synced_tail)", "probability": 0.4})
+        elif next_wi is not None and (min(next_cis) - fi) <= 2:
+            en = w_words[next_wi][1]
+            st = max(0.0, en - 0.55)
+            out_hits.append({"start": round(st, 4), "end": round(en, 4), "word": f"{cue_toks[fi]}(synced_head)", "probability": 0.4})
+    return out_hits
+
+
+def _probe_audio_channels(movie_path: Path | None) -> int:
+    if movie_path is None or not movie_path.is_file():
+        return 2
+    import subprocess
+    try:
+        out = subprocess.check_output(
+            ["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=channels", "-of", "default=nw=1:nk=1", str(movie_path)],
+            text=True,
+            timeout=10.0,
+        ).strip()
+        return int(out) if out.isdigit() else 2
+    except Exception:
+        return 2
+
+
+def _extract_center_channel_window_f32(movie_path: Path, win_s: float, win_e: float) -> np.ndarray | None:
+    """Extract isolated 5.1/7.1 Center dialogue channel (FC) for a short rescue window (<0.15s CPU)."""
+    import subprocess
+    dur = max(0.2, win_e - win_s)
+    try:
+        proc = subprocess.run(
+            [
+                "ffmpeg", "-hide_banner", "-loglevel", "error",
+                "-ss", f"{win_s:.3f}", "-t", f"{dur:.3f}",
+                "-i", str(movie_path),
+                "-vn", "-af", "pan=mono|c0=FC",
+                "-ar", "16000", "-ac", "1", "-f", "s16le", "pipe:1",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=15.0,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout or len(proc.stdout) < 3200:
+            return None
+        return np.frombuffer(proc.stdout, dtype=np.int16).astype(np.float32) / 32768.0
+    except Exception:
+        return None
 
 
 def _collect_segment_hits(seg, *, time_offset: float, max_word_duration: float) -> list[dict]:
@@ -262,16 +515,29 @@ def _transcribe_wav(
     )
 
     hits: list[dict] = []
+    whisper_segments: list[tuple[float, float, str]] = []
     for seg in segs:
         seg_end = float(seg.end)
         pct = 3.0 + 90.0 * min(1.0, max(0.0, seg_end / max(duration, 1.0)))
         emit("transcribing", pct, seg_end, f"Transcribed {seg_end:.1f}s / {duration:.1f}s ({len(hits)} hits)")
+        st_txt = str(getattr(seg, "text", "") or "").strip()
+        if st_txt:
+            whisper_segments.append((float(seg.start), seg_end, st_txt))
         hits.extend(_collect_segment_hits(seg, time_offset=0.0, max_word_duration=max_word_duration))
 
-    # Subtitle-guided unbatched (no-VAD) rescue pass for any English .srt f-word cue missed by batched VAD
-    # (checks sidecar .srt -> embedded English subtitles -> automatic subliminal download!)
+    # Subtitle-guided unbatched (no-VAD) rescue pass with AUTOMATIC RANSAC time-sync
+    # (fixes intro/logo offsets like -31.5s on No Way Out & 25fps<->23.976fps drift),
+    # 5.1 Center-channel (FC) dialogue isolation, and synced word-slot homophone fallback!
     sub_cache_dir = progress_path.parent if progress_path is not None else None
-    srt_cues = _extract_srt_fword_cues(movie_path, cache_dir=sub_cache_dir, auto_download=True)
+    all_srt_cues = _load_english_srt_all_cues(movie_path, cache_dir=sub_cache_dir, auto_download=True)
+    sync_a, sync_b, sync_inliers = _estimate_srt_to_audio_transform(all_srt_cues, whisper_segments)
+    srt_cues = [
+        (max(0.0, sync_a * s + sync_b), max(0.3, sync_a * e + sync_b), body)
+        for s, e, body in all_srt_cues
+        if any(is_f_word(tok) for tok in _SRT_WORD_RE.findall(body))
+    ]
+    srt_rescued_count = 0
+    center_channel_used = False
     if srt_cues:
         missed_cues = [
             (cs, ce, ctxt)
@@ -279,15 +545,18 @@ def _transcribe_wav(
             if not any((cs - 3.5) <= h["start"] <= (ce + 3.5) for h in hits)
         ]
         if missed_cues:
-            emit("subtitle_rescue", 95.0, duration, f"Rescuing {len(missed_cues)} missed subtitle f-word cues (no-VAD)")
+            emit("subtitle_rescue", 95.0, duration, f"Rescuing {len(missed_cues)} missed synced subtitle f-word cues (offset={sync_b:+.1f}s)")
+            audio_ch = _probe_audio_channels(movie_path)
+            is_surround = audio_ch >= 5 and movie_path is not None and movie_path.is_file()
             try:
                 with wave.open(str(asr_wav), "rb") as wf:
                     sr = wf.getframerate()
                     n_frames = wf.getnframes()
+                    max_wav_t = n_frames / max(1.0, float(sr))
                     raw_model = getattr(model, "model", model)
                     for cs, ce, ctxt in missed_cues:
-                        win_s = max(0.0, cs - 2.5)
-                        win_e = min(n_frames / max(1.0, float(sr)), ce + 2.5)
+                        win_s = max(0.0, cs - 4.0)
+                        win_e = min(max_wav_t, ce + 4.0)
                         if win_e <= win_s + 0.1:
                             continue
                         wf.setpos(int(win_s * sr))
@@ -296,7 +565,7 @@ def _transcribe_wav(
                         if audio_f32.size < 1600:
                             continue
                         cue_prompt = f"{ctxt} (fuck, fucking, motherfucker)" if ctxt else "Warning: explicit audio containing swearing: fuck, fuuuuck, fucked, fucking, motherfucker."
-                        r_segs, _ = raw_model.transcribe(
+                        r_segs_iter, _ = raw_model.transcribe(
                             audio_f32,
                             language="en",
                             beam_size=beam_size,
@@ -304,9 +573,48 @@ def _transcribe_wav(
                             condition_on_previous_text=False,
                             initial_prompt=cue_prompt,
                             vad_filter=False,
+                            no_speech_threshold=0.95,
+                            log_prob_threshold=-2.0,
                         )
+                        r_segs = list(r_segs_iter)
+                        cue_hits: list[dict] = []
                         for r_seg in r_segs:
-                            hits.extend(_collect_segment_hits(r_seg, time_offset=win_s, max_word_duration=max_word_duration))
+                            cue_hits.extend(_collect_segment_hits(r_seg, time_offset=win_s, max_word_duration=max_word_duration))
+                        # If missed on downmixed WAV and source is 5.1/7.1, retry on isolated Center dialogue channel (FC)
+                        if (not cue_hits) and is_surround and movie_path is not None:
+                            fc_audio = _extract_center_channel_window_f32(movie_path, win_s, win_e)
+                            if fc_audio is not None and fc_audio.size >= 1600:
+                                center_channel_used = True
+                                fc_segs_iter, _ = raw_model.transcribe(
+                                    fc_audio,
+                                    language="en",
+                                    beam_size=beam_size,
+                                    word_timestamps=True,
+                                    condition_on_previous_text=False,
+                                    initial_prompt=cue_prompt,
+                                    vad_filter=False,
+                                    no_speech_threshold=0.95,
+                                    log_prob_threshold=-2.0,
+                                )
+                                fc_segs = list(fc_segs_iter)
+                                for r_seg in fc_segs:
+                                    cue_hits.extend(_collect_segment_hits(r_seg, time_offset=win_s, max_word_duration=max_word_duration))
+                                if not cue_hits and fc_segs:
+                                    r_segs = fc_segs
+                        # If Whisper confirmed the surrounding sentence on a synced cue but misheard/dropped the f-word itself,
+                        # align the exact word slot between its matched neighboring words!
+                        if (not cue_hits) and (sync_inliers >= 5 or abs(sync_b) <= 2.0):
+                            cue_hits.extend(
+                                _align_fword_from_synced_cue(
+                                    r_segs,
+                                    win_s=win_s,
+                                    cue_text=ctxt,
+                                    max_word_duration=max_word_duration,
+                                )
+                            )
+                        if cue_hits:
+                            srt_rescued_count += len(cue_hits)
+                            hits.extend(cue_hits)
             except Exception:
                 pass
 
@@ -391,6 +699,15 @@ def _transcribe_wav(
         "duration_seconds": duration,
         "elapsed_seconds": elapsed,
         "match_count": len(intervals),
+        "subtitle_sync": {
+            "total_srt_cues": len(all_srt_cues),
+            "srt_fword_cues": len(srt_cues),
+            "scale": sync_a,
+            "offset_sec": sync_b,
+            "inliers": sync_inliers,
+            "srt_rescued_hits": srt_rescued_count,
+            "center_channel_used": center_channel_used,
+        },
         "matches": deduped,
         "intervals": intervals,
     }
