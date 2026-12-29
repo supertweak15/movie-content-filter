@@ -1236,8 +1236,8 @@ def post_stage3_gemma12b_second_opinion(
                         est_dur_r,
                     )
                     # On slow dark pans where a foreground silhouette shifts the frame histogram,
-                    # ensure we still cover up to 1.0s before t0_r (e.g. Underworld Evolution 44:34).
-                    f_s_r = min(f_s_r, int(round(max(0.0, t0_r - 1.0) * fps)))
+                    # ensure we still cover up to 1.6s before t0_r (e.g. Underworld Evolution 44:33.4).
+                    f_s_r = min(f_s_r, int(round(max(0.0, t0_r - 1.6) * fps)))
                     blob, _, _, ubox = encode_mask_zlib_bits(m_arr)
                     for fi in range(f_s_r, f_e_r + 1):
                         ts_f = fi / fps
