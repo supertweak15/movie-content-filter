@@ -297,6 +297,11 @@ def post_stage3_rotated_supine_scan(
                             continue
                         rot_box = [round(float(v), 1) for v in bx]
                         orig_box = inverse_rotate_box(rot_box, orig_w, orig_h, deg)
+                        # Skip degenerate full-frame EraX rotated boxes (>45% of screen area,
+                        # e.g. Underworld: Evolution 00:38:10 & 00:38:47 93% full-screen blurs).
+                        ob_area = max(0.0, orig_box[2] - orig_box[0]) * max(0.0, orig_box[3] - orig_box[1])
+                        if ob_area > 0.45 * float(max(1, orig_w * orig_h)):
+                            continue
                         raw_hits.append(
                             {
                                 "timestamp_sec": ts_val,
@@ -381,7 +386,7 @@ def post_stage3_rotated_supine_scan(
         ass_model = YOLO(str(ass_src), task="segment")
         ass_is_trt = ass_src.suffix.lower() == ".engine"
         try:
-            raw_list = [raw_fr for _, raw_fr, _ in frames]
+            raw_list = [enh_fr for _, _, enh_fr in frames]
             for b_start in range(0, len(raw_list), 32):
                 batch_imgs = raw_list[b_start : b_start + 32]
                 batch_ts = [frames[b_start + i][0] for i in range(len(batch_imgs))]
@@ -447,13 +452,22 @@ def _read_video_meta_from_cache(con: sqlite3.Connection, run_id: str) -> tuple[i
     vid_w, vid_h, fps = 1920, 1080, 23.976
     try:
         cols = {r[1] for r in con.execute("PRAGMA table_info(movies)").fetchall()}
+        rcols = {r[1] for r in con.execute("PRAGMA table_info(analysis_runs)").fetchall()}
+        join_key = (
+            "source_fingerprint"
+            if ("source_fingerprint" in cols and "source_fingerprint" in rcols)
+            else ("movie_id" if ("movie_id" in cols and "movie_id" in rcols) else None)
+        )
         w_col = "width" if "width" in cols else ("video_width" if "video_width" in cols else None)
         h_col = "height" if "height" in cols else ("video_height" if "video_height" in cols else None)
         f_col = "fps" if "fps" in cols else ("video_fps" if "video_fps" in cols else None)
+        has_fps_frac = "fps_num" in cols and "fps_den" in cols
         sel = [c for c in (w_col, h_col, f_col) if c]
-        if sel:
+        if has_fps_frac:
+            sel.extend(["fps_num", "fps_den"])
+        if sel and join_key:
             row = con.execute(
-                f"SELECT {', '.join(sel)} FROM movies m JOIN analysis_runs r ON m.movie_id = r.movie_id WHERE r.run_id=?",
+                f"SELECT {', '.join('m.' + c for c in sel)} FROM movies m JOIN analysis_runs r ON m.{join_key} = r.{join_key} WHERE r.run_id=?",
                 (run_id,),
             ).fetchone()
             if row:
@@ -464,6 +478,8 @@ def _read_video_meta_from_cache(con: sqlite3.Connection, run_id: str) -> tuple[i
                     vid_h = int(d[h_col])
                 if f_col and d.get(f_col):
                     fps = float(d[f_col])
+                elif has_fps_frac and d.get("fps_num") and d.get("fps_den"):
+                    fps = float(d["fps_num"]) / max(1.0, float(d["fps_den"]))
     except sqlite3.Error:
         pass
     # Fallback: infer exact fps from frame_masks if available
@@ -795,8 +811,10 @@ _GEMMA_CLEAVAGE_SYSTEM_PROMPT = (
 
 _GEMMA_GENDER_RESCUE_SYSTEM_PROMPT = (
     "You are an ultra-precise movie content-filtering visual auditor. "
-    "Look carefully at the full person whose bare chest is inside the red box. "
-    "Determine strictly from visual anatomy, facial features, and body structure whether this person is "
+    "Look carefully at the specific person whose bare chest is inside the RED box (LEFT shows full scene, RIGHT shows zoomed crop). "
+    "IMPORTANT: If TWO people are embracing or intimate on a bed (e.g. a man leaning over a woman lying on her back), "
+    "classify ONLY the person whose chest is inside the RED box — NEVER answer male just because a man is leaning over her! "
+    "Determine strictly from visual anatomy, breast shape, facial features, and body structure whether the person inside the RED box is "
     "an adult FEMALE (note: women can have very short pixie haircuts or be lying flat on their back) "
     "or an adult MALE. "
     "Respond ONLY with valid JSON: "
@@ -1181,7 +1199,6 @@ def post_stage3_gemma12b_second_opinion(
                 continue
             if (
                 bool(v.get("is_adult_female"))
-                and bool(v.get("visible_nipple_or_areola"))
                 and (not bool(v.get("is_shirtless_male")))
                 and float(v.get("confidence", 0.0)) >= female_rescue_min_conf
             ):
@@ -1197,15 +1214,32 @@ def post_stage3_gemma12b_second_opinion(
                 )
                 x0, y0, x1, y1 = pk_box
                 bw, bh = max(24.0, x1 - x0), max(24.0, y1 - y0)
+                sx_f = float(mask_w) / max(1.0, float(fr.shape[1]))
+                sy_f = float(mask_h) / max(1.0, float(fr.shape[0]))
                 m_arr = np.zeros((mask_h, mask_w), dtype=np.bool_)
-                mx0 = max(0, int(round((x0 - 0.30 * bw) * sx)))
-                my0 = max(0, int(round((y0 - 0.30 * bh) * sy)))
-                mx1 = min(mask_w, max(mx0 + 2, int(round((x1 + 0.30 * bw) * sx))))
-                my1 = min(mask_h, max(my0 + 2, int(round((y1 + 0.30 * bh) * sy))))
+                mx0 = max(0, int(round((x0 - 0.65 * bw) * sx_f)))
+                my0 = max(0, int(round((y0 - 0.55 * bh) * sy_f)))
+                mx1 = min(mask_w, max(mx0 + 2, int(round((x1 + 0.65 * bw) * sx_f))))
+                my1 = min(mask_h, max(my0 + 2, int(round((y1 + 0.55 * bh) * sy_f))))
                 m_arr[my0:my1, mx0:mx1] = True
                 if np.any(m_arr):
+                    from .vlm_verifier import _cut_aware_hold_bounds
+                    dur_row_r = con.execute(
+                        "SELECT MAX(timestamp_sec) FROM frame_masks WHERE run_id=?", (run_id,)
+                    ).fetchone()
+                    est_dur_r = max(t1_r + 10.0, float(dur_row_r[0] or 0.0) + 10.0)
+                    f_s_r, f_e_r = _cut_aware_hold_bounds(
+                        reader,
+                        pk_ts,
+                        max(1.8, 0.5 * (t1_r - t0_r) + 1.0),
+                        fps,
+                        est_dur_r,
+                    )
+                    # On slow dark pans where a foreground silhouette shifts the frame histogram,
+                    # ensure we still cover up to 1.0s before t0_r (e.g. Underworld Evolution 44:34).
+                    f_s_r = min(f_s_r, int(round(max(0.0, t0_r - 1.0) * fps)))
                     blob, _, _, ubox = encode_mask_zlib_bits(m_arr)
-                    for fi in range(int(round(max(0.0, t0_r - 0.3) * fps)), int(round((t1_r + 0.3) * fps)) + 1):
+                    for fi in range(f_s_r, f_e_r + 1):
                         ts_f = fi / fps
                         if con.execute("SELECT 1 FROM frame_masks WHERE run_id=? AND frame_index=?", (run_id, fi)).fetchone() is None:
                             con.execute(
