@@ -152,11 +152,12 @@ _ANIMAL_NONHUMAN_RE = re.compile(
     re.IGNORECASE,
 )
 _ZOOM_CLOTHED_TOP_FP_RE = re.compile(
-    r"\b(?:in\s+a\s+(?:dark|black|white|red|blue|green|yellow|pink|purple|brown|grey|gray|orange|light-colored|lace|bloodied|torn|fringed|low-cut|revealing|translucent|sheer|halter|tank|crop|tube|leopard-print|patterned|floral|striped)?\s*(?:white|black|dark|red|blue|green)?\s*(?:halter\s+top|tank\s+top|crop\s+top|tube\s+top|low-cut\s+top|revealing\s+top|top|lace\s+bra|bra|jacket|dress|shirt|outfit)"
+    r"\b(?:in\s+a\s+(?:dark|black|white|red|blue|green|yellow|pink|purple|brown|grey|gray|orange|gold|silver|metallic|light-colored|lace|bloodied|torn|tattered|fringed|sequined|sparkly|velvet|satin|silk|strapless|sleeveless|off-shoulder|low-cut|revealing|translucent|sheer|halter|tank|crop|tube|leopard-print|patterned|floral|striped)?\s*(?:white|black|dark|red|blue|green|gold|silver)?\s*(?:halter\s+top|tank\s+top|crop\s+top|tube\s+top|strapless\s+top|low-cut\s+top|revealing\s+top|top|lace\s+bra|bra|jacket|dress|shirt|outfit)"
     r"|in\s+(?:ornate|patterned|traditional|medieval|revealing|translucent|sheer)\s+(?:clothing|costumes?|outfits?|dresses?|gowns?|attire)"
-    r"|(?:with|and)\s+a\s+(?:red|blue|green|black|white|pink|dark|light-colored|leopard-print|patterned|low-cut|revealing)\s+(?:top|bra|shirt|dress)"
-    r"|wearing\s+a\s+(?:black|white|dark|red|blue|green|pink|light-colored|lace|leopard-print|patterned|low-cut|revealing)?\s*(?:lace\s+bra|bra|lace\s+top|halter\s+top|tank\s+top|low-cut\s+top|revealing\s+top|top|slip|camisole|shirt|dress|nightgown)"
+    r"|(?:with|and)\s+a\s+(?:red|blue|green|black|white|pink|gold|silver|dark|light-colored|leopard-print|patterned|strapless|tattered|sequined|low-cut|revealing)\s+(?:top|bra|shirt|dress)"
+    r"|wearing\s+a\s+(?:black|white|dark|red|blue|green|pink|gold|silver|light-colored|lace|leopard-print|patterned|strapless|tattered|sequined|low-cut|revealing)?\s*(?:lace\s+bra|bra|lace\s+top|halter\s+top|tank\s+top|strapless\s+top|low-cut\s+top|revealing\s+top|top|slip|camisole|shirt|dress|nightgown)"
     r"|(?:under|through)\s+a\s+(?:sheer|translucent|low-cut|black|white|dark|red|blue)\s+(?:garment|top|outfit|dress|fabric)"
+    r"|bare\s+shoulders\s+and\s+(?:a\s+)?(?:partially\s+)?(?:visible\s+)?(?:upper\s+)?chest|visible\s+upper\s+chest|upper\s+chest\s+visible|bare\s+skin\s+on\s+her\s+chest\s+and\s+abdomen"
     r"|under\s+pants|with\s+suspenders|below\s+waistband)\b",
     re.IGNORECASE,
 )
