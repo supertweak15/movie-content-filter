@@ -376,11 +376,27 @@ def post_stage3_rotated_supine_scan(
             except Exception:
                 pass
 
-    # Pass 1C: assdetailer-seg (prefer TRT FP16 engine if exported, fallback to .pt) on already-decoded
-    # raw active-scene frames (catches macro/neon/side-angle bare buttocks like The Town 00:17:24).
+    # Pass 1C: assdetailer-seg (prefer TRT FP16 engine, one-time auto-export if missing, fallback to .pt)
+    # on already-decoded active-scene frames (catches macro/neon/side-angle bare buttocks).
     ass_hits: list[dict[str, Any]] = []
     ass_trt = Path(__file__).resolve().parents[3] / "models" / "trt" / "assdetailer_seg_fp16_s640_b32.engine"
     ass_pt = Path(__file__).resolve().parents[3] / "models" / "adetailer" / "assdetailer-seg.pt"
+    if (not ass_trt.is_file()) and ass_pt.is_file() and frames:
+        try:
+            ass_trt.parent.mkdir(parents=True, exist_ok=True)
+            exp_m = YOLO(str(ass_pt), task="segment")
+            exported = Path(
+                exp_m.export(format="engine", imgsz=640, batch=32, half=True, dynamic=True, device=0, verbose=False)
+            )
+            if exported.is_file():
+                import shutil
+                shutil.move(str(exported), str(ass_trt))
+            del exp_m
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
     ass_src = ass_trt if ass_trt.is_file() else (ass_pt if ass_pt.is_file() else None)
     if ass_src is not None and frames:
         ass_model = YOLO(str(ass_src), task="segment")
@@ -539,6 +555,11 @@ def post_stage3_verify_rotated_supine(
     sx = float(mask_w) / max(1.0, float(vid_w))
     sy = float(mask_h) / max(1.0, float(vid_h))
 
+    # Pre-grab frames sequentially (thread-safe PyAV reader), then verify concurrently across
+    # all already-allocated Qwen3-VL-8B parallel slots (zero accuracy change, ~3x faster).
+    from concurrent.futures import ThreadPoolExecutor
+
+    prepared: list[tuple[dict[str, Any], dict[str, Any], np.ndarray, np.ndarray, Any]] = []
     for cand in candidates:
         pk = cand["peak"]
         fr = reader.grab(float(pk["timestamp_sec"]))
@@ -552,28 +573,46 @@ def post_stage3_verify_rotated_supine(
             lm = float(np.mean(fr[::8, ::8]))
             fr_enh = enhance_dark_bgr(fr) if (2.0 <= lm < 70.0) else fr
             rot_fr = rotate_frame_cw(fr_enh, int(pk["rot_deg"]))
-        v = vlm.verify_frame(
-            rot_fr,
-            pk["rot_box"],
-            det_class=str(pk["class_name"]),
-            conf=float(pk["conf"]),
+        prepared.append((cand, pk, fr, rot_fr, crop_rect))
+
+    def _eval_supine(
+        item: tuple[dict[str, Any], dict[str, Any], np.ndarray, np.ndarray, Any],
+    ) -> tuple[dict[str, Any], dict[str, Any], Any, bool]:
+        cand_i, pk_i, fr_i, rot_fr_i, crop_rect_i = item
+        v_i = vlm.verify_frame(
+            rot_fr_i,
+            pk_i["rot_box"],
+            det_class=str(pk_i["class_name"]),
+            conf=float(pk_i["conf"]),
         )
-        admitted = bool(
-            v.is_exposed
-            and (not v.is_clothed_or_non_nude)
-            and (not v.is_shirtless_male)
-            and (not v.is_uncertain)
-            and (not v.error)
-            and float(v.confidence) >= min_admit_confidence
+        admitted_i = bool(
+            v_i.is_exposed
+            and (not v_i.is_clothed_or_non_nude)
+            and (not v_i.is_shirtless_male)
+            and (not v_i.is_uncertain)
+            and (not v_i.error)
+            and float(v_i.confidence) >= min_admit_confidence
         )
         # Cross-check rotated-90 supine nipple/breast hits against the UNROTATED full frame with
         # verify_person_sex so upright shirtless men (whose zoomed rotated nipple can fool 8B,
         # e.g. Event Horizon 00:08:23) are vetoed cleanly while real supine women are preserved.
-        if admitted and (not crop_rect) and hasattr(vlm, "verify_person_sex"):
-            ps = vlm.verify_person_sex(fr, pk["orig_box"])
+        if admitted_i and (not crop_rect_i) and hasattr(vlm, "verify_person_sex"):
+            ps = vlm.verify_person_sex(fr_i, pk_i["orig_box"])
             if (not ps.error) and ps.person_sex == "male" and float(ps.confidence) >= 0.85:
-                admitted = False
-                v.reason = f"vetoed_male_chest_unrotated: {ps.reason}"
+                admitted_i = False
+                v_i.reason = f"vetoed_male_chest_unrotated: {ps.reason}"
+        return cand_i, pk_i, v_i, admitted_i
+
+    n_workers = max(1, min(int(getattr(vlm, "parallel", 1) or 1), 6))
+    if n_workers > 1 and len(prepared) > 1:
+        if hasattr(vlm, "_ensure_started"):
+            vlm._ensure_started()
+        with ThreadPoolExecutor(max_workers=n_workers) as pool:
+            evaluated = list(pool.map(_eval_supine, prepared))
+    else:
+        evaluated = [_eval_supine(it) for it in prepared]
+
+    for cand, pk, v, admitted in evaluated:
         events_log.append(
             {
                 "start_sec": cand["start_sec"],
