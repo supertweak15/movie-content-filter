@@ -25,7 +25,7 @@ except ImportError:
     WhisperModel = None  # type: ignore[assignment]
 
 F_WORD_PATTERN = re.compile(
-    r"^(?:(?:mother|mutha|mu|cluster|mind|skull|bum|rat|star|butt|mind|un|over|mind)?(?:f+[u|a|o|e|i|*#@\-]*c*k+|ph+[u|a|e|o|*#@\-]*c*k+|f+c+k+|f+k+|effing))"
+    r"^(?:(?:mother|mutha|mu|cluster|mind|skull|bum|rat|star|butt|un|over)?(?:f+u+c*k+|f+[a|o|e|i]+c+k+|f+[*#@\-]+c*k+|ph+u+c*k+|ph+[a|e|o]+c+k+|ph+[*#@\-]+c*k+|f+c+k+|f+k+|effing))"
     r"(?:er|ers|ed|ing|ings|in|en|ery|a|as|s|head|heads|face|faces|wad|wads|wit|wits|boy|boys|up|ups|tard|tards|stick|sticks|nut|nuts|off|offs|hole|holes)?$",
     re.I,
 )
@@ -34,6 +34,8 @@ INNOCENT = {
     "dont", "should", "im", "really", "you", "whos", "go", "so", "that", "to",
     "youre", "of", "whole", "hi", "some", "they", "sleep", "as", "fear",
     "great", "thank",
+    "fake", "fakes", "faked", "faking", "faker", "fakers", "fakin", "fakery",
+    "fokker", "fokkers", "fika", "fikas",
 }
 
 

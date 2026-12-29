@@ -145,3 +145,12 @@ def test_false_mute_veto_blocks_low_conf_sound_alike_but_keeps_high_conf_adlib()
     assert vetoed[0]["start"] == 100.5
     assert "luck" in vetoed[0]["veto_reason"]
     assert [h["start"] for h in kept] == [200.5, 300.8]
+
+
+def test_is_f_word_rejects_faking_faker_but_keeps_real_variants() -> None:
+    from movie_content_filter.v2.profanity_analyze_worker import is_f_word
+
+    for innocent in ("fake", "faking", "faker", "fakers", "faked", "fokker", "fika"):
+        assert not is_f_word(innocent), f"Should not match innocent word: {innocent}"
+    for profane in ("fuck", "fucking", "motherfucker", "fuk", "f*ck", "fck", "fack", "phuck", "effing"):
+        assert is_f_word(profane), f"Should match profane word: {profane}"
