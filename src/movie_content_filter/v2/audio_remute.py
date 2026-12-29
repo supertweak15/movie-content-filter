@@ -202,7 +202,9 @@ def remux_edited_video_with_muted_original_audio(
             cmd += ["-c:a", "copy"]
         if keep_subs:
             cmd += ["-c:s", "copy"]
-        if ed.suffix.lower() in {".mp4", ".m4v"}:
+        # Skip -movflags +faststart on large MP4s (>=500MB): faststart re-copies the entire multi-GB
+        # file a second time on HDD (2x slower remux) and is unnecessary for Plex/local playback.
+        if ed.suffix.lower() in {".mp4", ".m4v"} and ed.stat().st_size < 500 * 1024 * 1024:
             cmd += ["-movflags", "+faststart"]
         cmd.append(str(tmp_out))
 
@@ -355,6 +357,9 @@ def run_batch_audio_remute(
         pass
 
     eff_batch = max(32, int(whisper_batch_size))
+    # Use greedy beam_size=1 for the full-movie batched first pass (~2x faster GPU Whisper);
+    # subtitle rescue, burst rescue, and <0.35 low-conf re-checks still run at full beam_size=5!
+    eff_beam = 1
     report_lock = threading.Lock()
 
     def _save_report_locked() -> None:
@@ -463,9 +468,9 @@ def run_batch_audio_remute(
     client = PersistentWhisperClient(
         model=whisper_model,
         batch_size=eff_batch,
-        beam_size=whisper_beam_size,
+        beam_size=eff_beam,
     )
-    remux_pool = ThreadPoolExecutor(max_workers=2)
+    remux_pool = ThreadPoolExecutor(max_workers=3)
     wav_pool = ThreadPoolExecutor(max_workers=1)
     pending_remux: list[Future[None]] = []
     next_wav_fut: Future[Path | None] | None = None
@@ -516,8 +521,8 @@ def run_batch_audio_remute(
                     _save_report_locked()
                 continue
 
-            # Backpressure: keep at most 3 background remuxes queued so HDD I/O stays fast
-            while len(pending_remux) >= 3:
+            # Backpressure: keep at most 4 background remuxes queued so HDD I/O stays fast
+            while len(pending_remux) >= 4:
                 pending_remux.pop(0).result()
 
             t_item = time.perf_counter()
@@ -532,7 +537,7 @@ def run_batch_audio_remute(
                         emit_status=_noop_emit,
                         whisper_model=whisper_model,
                         whisper_batch_size=eff_batch,
-                        whisper_beam_size=whisper_beam_size,
+                        whisper_beam_size=eff_beam,
                         persistent_whisper=client,
                         prefetched_wav_path=pf_wav,
                     )
