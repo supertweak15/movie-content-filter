@@ -600,9 +600,119 @@ def run_batch_audio_remute(
     return state
 
 
+def _query_gpu_line() -> str:
+    try:
+        pr = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=utilization.gpu,memory.used,memory.total,temperature.gpu",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        if pr.returncode == 0 and pr.stdout.strip():
+            parts = [p.strip() for p in pr.stdout.strip().splitlines()[0].split(",")]
+            if len(parts) >= 4:
+                return f"GPU {parts[0]}% | VRAM {parts[1]} / {parts[2]} MiB | Temp {parts[3]} C"
+    except Exception:
+        pass
+    return "GPU telemetry unavailable"
+
+
+def _fmt_duration(sec: float) -> str:
+    sec_i = max(0, int(round(sec)))
+    h, rem = divmod(sec_i, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}h {m:02d}m {s:02d}s" if h else f"{m}m {s:02d}s"
+
+
+def render_remute_dashboard(report_path: Path, *, watch: bool = True, refresh_sec: float = 3.0) -> int:
+    """Render a live auto-refreshing SafeVision-style terminal dashboard for audio_remute."""
+    while True:
+        try:
+            data = json.loads(report_path.read_text(encoding="utf-8")) if report_path.is_file() else {}
+        except Exception:
+            data = {}
+        summary = data.get("summary") or {}
+        completed = data.get("completed") or {}
+        vals = list(completed.values())
+
+        total = int(summary.get("total_eligible") or 0)
+        proc = int(summary.get("processed") or len(vals))
+        pct = (100.0 * proc / total) if total > 0 else 0.0
+        remuted = int(summary.get("remuted_movies") or 0)
+        unchanged = int(summary.get("unchanged_movies") or 0)
+        skipped = int(summary.get("skipped_missing") or 0)
+        errs = int(summary.get("errors") or 0)
+        rescued = int(summary.get("total_rescued_fwords") or 0)
+        removed_fp = int(summary.get("total_removed_fps") or 0)
+        elapsed = float(summary.get("elapsed_sec") or 0.0)
+
+        old_tot = sum(int(v.get("old_mutes") or 0) for v in vals)
+        new_tot = sum(int(v.get("new_mutes") or 0) for v in vals)
+
+        # Estimate pace from recent run elapsed_sec (or recent average)
+        recent_el = [float(v.get("elapsed_sec") or 0.0) for v in vals[-20:] if float(v.get("elapsed_sec") or 0.0) > 0]
+        if elapsed > 60 and proc > 20:
+            avg_s = elapsed / max(1, proc - 20)
+        elif recent_el:
+            avg_s = sum(recent_el) / len(recent_el) / 2.0
+        else:
+            avg_s = 0.0
+        eta_s = max(0, total - proc) * avg_s if avg_s > 0 else 0.0
+
+        bar_w = 34
+        filled = int(round(bar_w * min(1.0, max(0.0, pct / 100.0))))
+        bar = "#" * filled + "-" * (bar_w - filled)
+        gpu_line = _query_gpu_line()
+
+        lines = [
+            "=" * 86,
+            "  SafeVision v2.9  |  Audio-Only Re-Mute Live Dashboard  (Lossless -c:v copy)",
+            "=" * 86,
+            f"  Progress : [{bar}] {pct:5.1f}%  ({proc} / {total} movies)",
+            f"  Pace/ETA : {avg_s / 60.0:4.2f} min/movie  |  Remaining: {max(0, total - proc)}  |  ETA: {_fmt_duration(eta_s)}",
+            f"  Hardware : {gpu_line}",
+            "-" * 86,
+            f"  Movies   : Remuted {remuted:<4d} | Unchanged {unchanged:<4d} | Skipped {skipped:<3d} | Errors {errs:<3d}",
+            f"  F-Words  : Old {old_tot:<5d} -> New {new_tot:<5d}  |  +{rescued} rescued  |  -{removed_fp} FPs un-muted",
+            "-" * 86,
+            f"  {'Recent Movies (last 10)':<34s} {'Status':<10s} {'Old->New':<11s} {'+Resc':>6s} {'-FP':>5s} {'Leaks':>6s} {'Time':>7s}",
+            "-" * 86,
+        ]
+        for v in vals[-10:]:
+            title = str(v.get("title") or "")[:33]
+            st = str(v.get("status") or "")
+            o_m = int(v.get("old_mutes") or 0)
+            n_m = int(v.get("new_mutes") or 0)
+            rc = int(v.get("rescued_count") or 0)
+            fp = int(v.get("removed_fp_count") or 0)
+            lk = v.get("audit_unmuted_leaks")
+            lk_s = "-" if lk is None else str(lk)
+            el = float(v.get("elapsed_sec") or 0.0)
+            lines.append(
+                f"  {title:<34s} {st:<10s} {f'{o_m}->{n_m}':<11s} {f'+{rc}':>6s} {f'-{fp}':>5s} {lk_s:>6s} {f'{el:.0f}s':>7s}"
+            )
+        lines.append("=" * 86)
+        if watch:
+            lines.append(f"  Refreshing every {refresh_sec:.0f}s  |  Press Ctrl+C to exit  |  Updated: {time.strftime('%I:%M:%S %p')}")
+            print("\033[2J\033[H" + "\n".join(lines), flush=True)
+            try:
+                time.sleep(refresh_sec)
+            except KeyboardInterrupt:
+                return 0
+        else:
+            print("\n".join(lines), flush=True)
+            return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="SafeVision v2 Audio-Only Re-Mute & Profanity Audit")
     ap.add_argument("--batch-remute", action="store_true", help="Run batch audio-only remute on completed movies")
+    ap.add_argument("--dashboard", action="store_true", help="Open live auto-refreshing terminal dashboard")
+    ap.add_argument("--status", action="store_true", help="Print one-shot dashboard snapshot")
     ap.add_argument(
         "--queue-db",
         type=Path,
@@ -618,6 +728,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--audit-edited", type=Path, default=None, help="Audit muted intervals in an edited movie")
     ap.add_argument("--audit-cache-db", type=Path, default=None, help="SQLite cache containing profanity_events")
     args = ap.parse_args(argv)
+
+    if args.dashboard:
+        return render_remute_dashboard(args.report, watch=True, refresh_sec=3.0)
+    if args.status:
+        return render_remute_dashboard(args.report, watch=False)
 
     if args.audit_edited is not None and args.audit_cache_db is not None:
         ivs = _load_old_profanity_intervals(str(args.audit_cache_db), None)
