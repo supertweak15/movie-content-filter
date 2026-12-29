@@ -3667,7 +3667,7 @@ def post_stage3_targeted_vlm_recovery(
             # already-existing continuous frame_mask track ended (e.g. last 4 frames of a 2-breast
             # close-up pan in The Town 00:17:19), extend fi_end up to +0.5s while existing masks
             # are already present (zero risk of bleeding into unmasked shots!).
-            max_ext = int(round(0.5 * fps))
+            max_ext = int(round(0.75 * fps))
             for _ in range(max_ext):
                 nxt_fi = fi_end + 1
                 if con.execute(
@@ -3676,7 +3676,7 @@ def post_stage3_targeted_vlm_recovery(
                     fi_end = nxt_fi
                 else:
                     break
-            max_pre_ext = int(round(0.25 * fps))
+            max_pre_ext = int(round(0.65 * fps))
             for _ in range(max_pre_ext):
                 prv_fi = fi_start - 1
                 if prv_fi >= 0 and con.execute(
@@ -3887,7 +3887,7 @@ def post_stage3_buttocks_triggered_vlm_ground(
             # already-existing continuous frame_mask track ended (e.g. last 4 frames of a 2-breast
             # close-up pan in The Town 00:17:19), extend fi_end up to +0.5s while existing masks
             # are already present (zero risk of bleeding into unmasked shots!).
-            max_ext = int(round(0.5 * fps))
+            max_ext = int(round(0.75 * fps))
             for _ in range(max_ext):
                 nxt_fi = fi_end + 1
                 if con.execute(
@@ -3896,7 +3896,7 @@ def post_stage3_buttocks_triggered_vlm_ground(
                     fi_end = nxt_fi
                 else:
                     break
-            max_pre_ext = int(round(0.25 * fps))
+            max_pre_ext = int(round(0.65 * fps))
             for _ in range(max_pre_ext):
                 prv_fi = fi_start - 1
                 if prv_fi >= 0 and con.execute(
