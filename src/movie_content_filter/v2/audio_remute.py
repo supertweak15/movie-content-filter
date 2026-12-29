@@ -365,7 +365,22 @@ def run_batch_audio_remute(
             orig_str = bak_str if (bak_str and Path(bak_str).is_file()) else str(job.get("file_path") or "").strip()
 
             ed_p = Path(ed_str) if ed_str else None
-            orig_p = Path(orig_str) if orig_str else None
+            orig_p = Path(orig_str) if (orig_str and Path(orig_str).is_file()) else None
+            if orig_p is None and ed_p is not None and ed_p.is_file():
+                # Auto-locate replacement original in E:\Original unblurred movies by matching folder/stem
+                _bak_root = Path(r"E:\Original unblurred movies")
+                _ed_stem = ed_p.stem.replace("_censored", "").strip().lower()
+                if _bak_root.is_dir():
+                    for _cand in _bak_root.rglob("*"):
+                        if _cand.is_file() and _cand.suffix.lower() in {".mp4", ".mkv", ".avi", ".m4v"}:
+                            if _ed_stem and (_ed_stem in _cand.stem.lower() or _cand.stem.lower() in _ed_stem):
+                                orig_p = _cand
+                                break
+            using_edited_fallback = False
+            if orig_p is None and ed_p is not None and ed_p.is_file():
+                # Fallback: audit & mute any still-unmuted f-words directly on the edited file's audio
+                orig_p = ed_p
+                using_edited_fallback = True
             if ed_p is None or not ed_p.is_file() or orig_p is None or not orig_p.is_file():
                 skipped_missing += 1
                 done_map[jid] = {
