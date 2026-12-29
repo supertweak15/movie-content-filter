@@ -211,6 +211,7 @@ def _run_phase2(args: argparse.Namespace) -> int:
         post_stage3_verify_and_blur_buttocks,
         post_stage3_verify_genitalia_candidates,
         post_stage3_vlm_prune,
+        seal_blur_event_tails_cut_aware,
     )
     from .v29_second_opinion import (
         post_stage3_gemma12b_second_opinion,
@@ -521,6 +522,13 @@ def _run_phase2(args: argparse.Namespace) -> int:
             disputed_male_vetoes=prune.get("disputed_male_vetoes") or [],
             disputed_clothed_vetoes=prune.get("disputed_clothed_vetoes") or [],
             out_json=qual_dir / "gemma12b-second-opinion.json",
+        )
+        # Seal short 1-12 frame pre-cut tails at the end of surviving blur events (zero cross-cut bleed!)
+        seal_res = seal_blur_event_tails_cut_aware(
+            cache_db=db,
+            run_id=rid,
+            reader=reader,
+            max_seal_frames=12,
         )
     mp = mp8
     _write_worker_progress(qual_dir, 2, "Phase 2 Complete", 100.0, f"Zoom8B +{trec['frames_added']}f; syncing final masks")

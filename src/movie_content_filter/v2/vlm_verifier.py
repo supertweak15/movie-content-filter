@@ -2186,6 +2186,7 @@ def post_stage3_combined_buttocks_and_rcb8x_scan(
     from .recall_upgrade import _fp16_predict_kwargs
 
     t0 = time.perf_counter()
+    import sqlite3
     con = sqlite3.connect(str(cache_db), timeout=30)
     movie_row = con.execute(
         "SELECT m.duration_seconds, m.width, m.height, m.fps_num, m.fps_den FROM movies m JOIN analysis_runs r "
@@ -3204,14 +3205,18 @@ def post_stage3_targeted_vlm_recovery(
         if tid_r is not None:
             tid_s = str(tid_r)
             tid_dets.setdefault(tid_s, set()).add(str(det_r))
-        # Collect sparse (0.75s-spaced, <=40 frames/movie) probes on ACTUAL NIPPLE_EXPOSED detection
-        # timestamps (never pre-cut frame_masks padding!) so Zoom8B unions any missed second exposed
-        # breast on the same frame (e.g. The Town 00:17:19).
+        # Collect sparse (0.75s-spaced) probes on ACTUAL NIPPLE_EXPOSED detection timestamps
+        # (never pre-cut frame_masks padding!) so Zoom8B unions any missed second exposed breast
+        # or second background dancer on the same frame (e.g. The Town 00:17:19, No Way Out 00:21:44).
         if str(cls_r or "") == "NIPPLE_EXPOSED":
             f_det_ts = float(det_ts_r)
-            if (f_det_ts - last_sb_ts) >= 0.75 and len(single_breast_probe_ts) < 20:
+            if (f_det_ts - last_sb_ts) >= 0.75:
                 single_breast_probe_ts.append(round(f_det_ts, 2))
                 last_sb_ts = f_det_ts
+    # Uniformly stride to <=60 probes across the entire movie (never starve later scenes like 21:44!)
+    if len(single_breast_probe_ts) > 60:
+        _sb_step = len(single_breast_probe_ts) / 60.0
+        single_breast_probe_ts = [single_breast_probe_ts[int(i * _sb_step)] for i in range(60)]
     for tid_s, dset in tid_dets.items():
         if dset and dset.issubset({"trt640m_buttocks_vlm_verified", "qwen3_vl_buttocks_ground"}):
             buttocks_only_tids.add(tid_s)
@@ -3983,6 +3988,7 @@ def post_stage3_vlm_ground_recall(
     from .cache import encode_mask_zlib_bits
 
     t0 = time.perf_counter()
+    import sqlite3
     con = sqlite3.connect(str(cache_db), timeout=30)
     movie_row = con.execute(
         "SELECT m.duration_seconds, m.fps_num, m.fps_den, m.width, m.height "
@@ -4229,6 +4235,7 @@ def post_stage3_vlm_prune(
     import sqlite3
 
     t0 = time.perf_counter()
+    import sqlite3
     con = sqlite3.connect(str(cache_db), timeout=30)
     det_rows = con.execute(
         "SELECT id, frame_index, timestamp_sec, class_name, confidence, x0, y0, x1, y1, track_id, detector "
@@ -4759,3 +4766,110 @@ def post_stage3_vlm_prune(
     if out_json is not None:
         out_json.write_text(json.dumps(res, indent=2), encoding="utf-8")
     return res
+
+
+def seal_blur_event_tails_cut_aware(
+    *,
+    cache_db: Path,
+    run_id: str,
+    reader: Any,
+    max_seal_frames: int = 12,
+) -> dict[str, Any]:
+    """Seal short pre-cut gaps (1..max_seal_frames) at the end of surviving blur events.
+
+    If a blur event ends 3-10 frames BEFORE a hard scene cut (e.g. No Way Out 21:09 & 21:49),
+    holds the last frame's mask smoothly right up to the exact frame before the cut (zero bleed
+    across the cut!). If no hard cut occurs within ``max_seal_frames``, does NOT extend (zero
+    trailing FP risk on long continuing shots).
+    """
+    t0 = time.perf_counter()
+    import sqlite3
+    con = sqlite3.connect(str(cache_db), timeout=30)
+    try:
+        rows = con.execute(
+            "SELECT frame_index, pts_ms, timestamp_sec, mask_width, mask_height, mask_encoding, "
+            "mask_zlib_bits, union_x0, union_y0, union_x1, union_y1, blur_kernel, safety_dilation, "
+            "feather, track_ids_csv FROM frame_masks WHERE run_id=? ORDER BY frame_index ASC",
+            (run_id,),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        con.close()
+        return {"events_checked": 0, "frames_sealed": 0, "elapsed_sec": 0.0}
+    if len(rows) < 2:
+        con.close()
+        return {"events_checked": 0, "frames_sealed": 0, "elapsed_sec": 0.0}
+
+    fps = 23.976
+    for i in range(len(rows) - 1):
+        df = int(rows[i + 1][0]) - int(rows[i][0])
+        dt = float(rows[i + 1][2]) - float(rows[i][2])
+        if 1 <= df <= 5 and dt > 0.01:
+            cand_fps = df / dt
+            if 15.0 <= cand_fps <= 65.0:
+                fps = cand_fps
+                break
+
+    existing_fis = {int(r[0]) for r in rows}
+    tail_rows = [
+        rows[i]
+        for i in range(len(rows))
+        if (i == len(rows) - 1) or (int(rows[i + 1][0]) > int(rows[i][0]) + 1)
+    ]
+
+    def _sig(img: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        hsv = cv2.cvtColor(cv2.resize(img, (160, 90)), cv2.COLOR_BGR2HSV)
+        hist = cv2.calcHist([hsv], [0, 1], None, [16, 16], [0, 180, 0, 256])
+        cv2.normalize(hist, hist)
+        gray = cv2.resize(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), (64, 36)).astype(np.float32)
+        return hist, gray
+
+    frames_sealed = 0
+    for tr in tail_rows:
+        fi_end = int(tr[0])
+        ts_end = float(tr[2])
+        fr_end = reader.grab(ts_end)
+        if fr_end is None:
+            continue
+        s0 = _sig(fr_end)
+        cut_k: int | None = None
+        for k in range(1, max_seal_frames + 1):
+            if (fi_end + k) in existing_fis:
+                cut_k = k
+                break
+            fk = reader.grab(ts_end + k / fps)
+            if fk is None:
+                cut_k = k
+                break
+            sk = _sig(fk)
+            corr = float(cv2.compareHist(s0[0], sk[0], cv2.HISTCMP_CORREL))
+            mad = float(np.mean(np.abs(s0[1] - sk[1])))
+            if corr < 0.72 or mad > 28.0:
+                cut_k = k
+                break
+        if cut_k is not None and cut_k > 1:
+            for k in range(1, cut_k):
+                nfi = fi_end + k
+                if nfi in existing_fis:
+                    continue
+                nts = ts_end + k / fps
+                con.execute(
+                    "INSERT INTO frame_masks (run_id, frame_index, pts_ms, timestamp_sec, mask_width, mask_height, "
+                    "mask_encoding, mask_zlib_bits, union_x0, union_y0, union_x1, union_y1, blur_kernel, "
+                    "safety_dilation, feather, track_ids_csv) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        run_id, nfi, int(round(nts * 1000.0)), nts,
+                        tr[3], tr[4], tr[5], tr[6], tr[7], tr[8], tr[9], tr[10],
+                        tr[11], tr[12], tr[13], tr[14],
+                    ),
+                )
+                existing_fis.add(nfi)
+                frames_sealed += 1
+
+    if frames_sealed:
+        con.commit()
+    con.close()
+    return {
+        "events_checked": len(tail_rows),
+        "frames_sealed": frames_sealed,
+        "elapsed_sec": round(time.perf_counter() - t0, 2),
+    }
