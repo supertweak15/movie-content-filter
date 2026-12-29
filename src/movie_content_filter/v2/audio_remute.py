@@ -12,12 +12,14 @@ Allows:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import Future, ThreadPoolExecutor
 import json
 import math
 import os
 import sqlite3
 import subprocess
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any, Sequence
@@ -31,6 +33,7 @@ from .full_movie_qualifier import (
     DEFAULT_WHISPER_MODEL,
     PersistentWhisperClient,
     _stage1_profanity_analyze_once,
+    build_asr_wav_ffmpeg_cmd,
 )
 from .gpu_compositor import build_profanity_audio_filter
 from .library_deployer import (
@@ -351,46 +354,171 @@ def run_batch_audio_remute(
     def _noop_emit(**kwargs: Any) -> None:
         pass
 
+    eff_batch = max(32, int(whisper_batch_size))
+    report_lock = threading.Lock()
+
+    def _save_report_locked() -> None:
+        state["summary"] = {
+            "total_eligible": len(rows),
+            "processed": len(done_map),
+            "remuted_movies": sum(1 for v in done_map.values() if v.get("status") == "REMUTED"),
+            "total_rescued_fwords": sum(int(v.get("rescued_count") or 0) for v in done_map.values()),
+            "total_removed_fps": sum(int(v.get("removed_fp_count") or 0) for v in done_map.values()),
+            "unchanged_movies": sum(1 for v in done_map.values() if v.get("status") == "UNCHANGED"),
+            "skipped_missing": sum(1 for v in done_map.values() if v.get("status") == "SKIPPED_MISSING"),
+            "errors": sum(1 for v in done_map.values() if v.get("status") == "ERROR"),
+            "elapsed_sec": round(time.perf_counter() - t_all, 1),
+        }
+        tmp_rep = report_path.with_suffix(".tmp")
+        tmp_rep.write_text(json.dumps(state, indent=2), encoding="utf-8")
+        tmp_rep.replace(report_path)
+
+    def _resolve_paths(job_obj: dict[str, Any]) -> tuple[Path | None, Path | None, bool]:
+        ed_str = str(job_obj.get("deployed_path") or "").strip()
+        bak_str = str(job_obj.get("backup_path") or "").strip()
+        orig_str = bak_str if (bak_str and Path(bak_str).is_file()) else str(job_obj.get("file_path") or "").strip()
+        ed_p = Path(ed_str) if ed_str else None
+        orig_p = Path(orig_str) if (orig_str and Path(orig_str).is_file()) else None
+        if orig_p is None and ed_p is not None and ed_p.is_file():
+            _bak_root = Path(r"E:\Original unblurred movies")
+            _ed_stem = ed_p.stem.replace("_censored", "").strip().lower()
+            if _bak_root.is_dir():
+                for _cand in _bak_root.rglob("*"):
+                    if _cand.is_file() and _cand.suffix.lower() in {".mp4", ".mkv", ".avi", ".m4v"}:
+                        if _ed_stem and (_ed_stem in _cand.stem.lower() or _cand.stem.lower() in _ed_stem):
+                            orig_p = _cand
+                            break
+        using_fb = False
+        if orig_p is None and ed_p is not None and ed_p.is_file():
+            orig_p = ed_p
+            using_fb = True
+        return ed_p, orig_p, using_fb
+
+    def _prefetch_wav(orig_path: Path, wav_dir: Path) -> Path | None:
+        try:
+            wav_dir.mkdir(parents=True, exist_ok=True)
+            wav_out = wav_dir / "prefetched_asr_16k_mono.wav"
+            subprocess.run(build_asr_wav_ffmpeg_cmd(orig_path, wav_out), check=True)
+            return wav_out if wav_out.is_file() and wav_out.stat().st_size > 1024 else None
+        except Exception:
+            return None
+
+    def _bg_remux_and_audit(
+        *,
+        idx_i: int,
+        jid_i: str,
+        title_i: str,
+        ed_p_i: Path,
+        orig_p_i: Path,
+        cache_db_i: str | None,
+        run_id_i: str | None,
+        new_events_i: list[ProfanityEventRecord],
+        old_ivs_i: list[tuple[float, float]],
+        new_ivs_i: list[tuple[float, float]],
+        newly_i: list[tuple[float, float]],
+        removed_fps_i: list[tuple[float, float]],
+        t_start_i: float,
+    ) -> None:
+        try:
+            remux_info = remux_edited_video_with_muted_original_audio(
+                edited_path=ed_p_i,
+                original_path=orig_p_i,
+                prof_events=new_events_i,
+            )
+            _update_cache_profanity_events(cache_db_i, run_id_i, new_events_i)
+            audit = audit_edited_audio_mutes(
+                ed_p_i,
+                [(s, e, "newly_rescued") for s, e in newly_i],
+            )
+            entry = {
+                "title": title_i,
+                "status": "REMUTED",
+                "old_mutes": len(old_ivs_i),
+                "new_mutes": len(new_ivs_i),
+                "rescued_count": len(newly_i),
+                "removed_fp_count": len(removed_fps_i),
+                "rescued_intervals": newly_i,
+                "removed_fp_intervals": removed_fps_i,
+                "audit_unmuted_leaks": audit["unmuted_leaks"],
+                "remux_sec": remux_info["elapsed_sec"],
+                "elapsed_sec": round(time.perf_counter() - t_start_i, 1),
+            }
+            print(
+                f"[{idx_i}/{len(targets)}] REMUTED {title_i}: +{len(newly_i)} rescued, -{len(removed_fps_i)} FP unmuted "
+                f"({len(old_ivs_i)}->{len(new_ivs_i)}) | leaks={audit['unmuted_leaks']} | remux={remux_info['elapsed_sec']}s",
+                flush=True,
+            )
+        except Exception as exc:
+            entry = {
+                "title": title_i,
+                "status": "ERROR",
+                "error": str(exc)[:500],
+                "elapsed_sec": round(time.perf_counter() - t_start_i, 1),
+            }
+            print(f"[{idx_i}/{len(targets)}] ERROR (remux) {title_i}: {exc}", flush=True)
+        with report_lock:
+            done_map[jid_i] = entry
+            _save_report_locked()
+
     client = PersistentWhisperClient(
         model=whisper_model,
-        batch_size=whisper_batch_size,
+        batch_size=eff_batch,
         beam_size=whisper_beam_size,
     )
+    remux_pool = ThreadPoolExecutor(max_workers=2)
+    wav_pool = ThreadPoolExecutor(max_workers=1)
+    pending_remux: list[Future[None]] = []
+    next_wav_fut: Future[Path | None] | None = None
+    next_wav_tmp: tempfile.TemporaryDirectory[str] | None = None
+    next_wav_jid: str | None = None
+
+    def _schedule_prefetch(next_pos: int) -> None:
+        nonlocal next_wav_fut, next_wav_tmp, next_wav_jid
+        if next_pos >= len(targets):
+            return
+        nj = targets[next_pos]
+        ned, norig, _ = _resolve_paths(nj)
+        if ned is not None and ned.is_file() and norig is not None and norig.is_file():
+            next_wav_tmp = tempfile.TemporaryDirectory(prefix=f"remute_pf_{nj['job_id']}_", ignore_cleanup_errors=True)
+            next_wav_jid = str(nj["job_id"])
+            next_wav_fut = wav_pool.submit(_prefetch_wav, norig, Path(next_wav_tmp.name))
+
     try:
+        _schedule_prefetch(0)
         for idx, job in enumerate(targets, 1):
             jid = str(job["job_id"])
             title = str(job["title"])
-            ed_str = str(job.get("deployed_path") or "").strip()
-            bak_str = str(job.get("backup_path") or "").strip()
-            orig_str = bak_str if (bak_str and Path(bak_str).is_file()) else str(job.get("file_path") or "").strip()
+            ed_p, orig_p, using_edited_fallback = _resolve_paths(job)
 
-            ed_p = Path(ed_str) if ed_str else None
-            orig_p = Path(orig_str) if (orig_str and Path(orig_str).is_file()) else None
-            if orig_p is None and ed_p is not None and ed_p.is_file():
-                # Auto-locate replacement original in E:\Original unblurred movies by matching folder/stem
-                _bak_root = Path(r"E:\Original unblurred movies")
-                _ed_stem = ed_p.stem.replace("_censored", "").strip().lower()
-                if _bak_root.is_dir():
-                    for _cand in _bak_root.rglob("*"):
-                        if _cand.is_file() and _cand.suffix.lower() in {".mp4", ".mkv", ".avi", ".m4v"}:
-                            if _ed_stem and (_ed_stem in _cand.stem.lower() or _cand.stem.lower() in _ed_stem):
-                                orig_p = _cand
-                                break
-            using_edited_fallback = False
-            if orig_p is None and ed_p is not None and ed_p.is_file():
-                # Fallback: audit & mute any still-unmuted f-words directly on the edited file's audio
-                orig_p = ed_p
-                using_edited_fallback = True
+            # Collect prefetched WAV for this item (if scheduled), then immediately prefetch item idx+1!
+            pf_wav: Path | None = None
+            cur_pf_tmp = next_wav_tmp if next_wav_jid == jid else None
+            if next_wav_jid == jid and next_wav_fut is not None:
+                try:
+                    pf_wav = next_wav_fut.result()
+                except Exception:
+                    pf_wav = None
+                next_wav_fut = None
+                next_wav_tmp = None
+                next_wav_jid = None
+            _schedule_prefetch(idx)
+
             if ed_p is None or not ed_p.is_file() or orig_p is None or not orig_p.is_file():
-                skipped_missing += 1
-                done_map[jid] = {
-                    "title": title,
-                    "status": "SKIPPED_MISSING",
-                    "edited_exists": bool(ed_p and ed_p.is_file()),
-                    "original_exists": bool(orig_p and orig_p.is_file()),
-                }
-                report_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+                if cur_pf_tmp is not None:
+                    cur_pf_tmp.cleanup()
+                with report_lock:
+                    done_map[jid] = {
+                        "title": title,
+                        "status": "SKIPPED_MISSING",
+                        "edited_exists": bool(ed_p and ed_p.is_file()),
+                        "original_exists": bool(orig_p and orig_p.is_file()),
+                    }
+                    _save_report_locked()
                 continue
+
+            # Backpressure: keep at most 3 background remuxes queued so HDD I/O stays fast
+            while len(pending_remux) >= 3:
+                pending_remux.pop(0).result()
 
             t_item = time.perf_counter()
             try:
@@ -403,10 +531,14 @@ def run_batch_audio_remute(
                         qual_dir=Path(tmpd),
                         emit_status=_noop_emit,
                         whisper_model=whisper_model,
-                        whisper_batch_size=whisper_batch_size,
+                        whisper_batch_size=eff_batch,
                         whisper_beam_size=whisper_beam_size,
                         persistent_whisper=client,
+                        prefetched_wav_path=pf_wav,
                     )
+                if cur_pf_tmp is not None:
+                    cur_pf_tmp.cleanup()
+
                 old_ivs = _load_old_profanity_intervals(job.get("cache_db_path"), job.get("existing_run_id"))
                 new_ivs = [(float(e.mute_start_sec), float(e.mute_end_sec)) for e in new_events]
                 newly = find_newly_discovered_mutes(old_ivs, new_ivs)
@@ -417,36 +549,23 @@ def run_batch_audio_remute(
                 )
 
                 if newly or removed_fps:
-                    remux_info = remux_edited_video_with_muted_original_audio(
-                        edited_path=ed_p,
-                        original_path=orig_p,
-                        prof_events=new_events,
+                    fut = remux_pool.submit(
+                        _bg_remux_and_audit,
+                        idx_i=idx,
+                        jid_i=jid,
+                        title_i=title,
+                        ed_p_i=ed_p,
+                        orig_p_i=orig_p,
+                        cache_db_i=job.get("cache_db_path"),
+                        run_id_i=job.get("existing_run_id"),
+                        new_events_i=list(new_events),
+                        old_ivs_i=old_ivs,
+                        new_ivs_i=new_ivs,
+                        newly_i=newly,
+                        removed_fps_i=removed_fps,
+                        t_start_i=t_item,
                     )
-                    _update_cache_profanity_events(job.get("cache_db_path"), job.get("existing_run_id"), new_events)
-                    audit = audit_edited_audio_mutes(
-                        ed_p,
-                        [(s, e, "newly_rescued") for s, e in newly],
-                    )
-                    remuted_count += 1
-                    new_mutes_total += len(newly)
-                    entry = {
-                        "title": title,
-                        "status": "REMUTED",
-                        "old_mutes": len(old_ivs),
-                        "new_mutes": len(new_ivs),
-                        "rescued_count": len(newly),
-                        "removed_fp_count": len(removed_fps),
-                        "rescued_intervals": newly,
-                        "removed_fp_intervals": removed_fps,
-                        "audit_unmuted_leaks": audit["unmuted_leaks"],
-                        "remux_sec": remux_info["elapsed_sec"],
-                        "elapsed_sec": round(time.perf_counter() - t_item, 1),
-                    }
-                    print(
-                        f"[{idx}/{len(targets)}] REMUTED {title}: +{len(newly)} rescued, -{len(removed_fps)} FP unmuted "
-                        f"({len(old_ivs)}->{len(new_ivs)}) | leaks={audit['unmuted_leaks']} | {entry['elapsed_sec']}s",
-                        flush=True,
-                    )
+                    pending_remux.append(fut)
                 else:
                     entry = {
                         "title": title,
@@ -454,37 +573,41 @@ def run_batch_audio_remute(
                         "old_mutes": len(old_ivs),
                         "new_mutes": len(new_ivs),
                         "rescued_count": 0,
+                        "removed_fp_count": 0,
                         "elapsed_sec": round(time.perf_counter() - t_item, 1),
                     }
                     print(
                         f"[{idx}/{len(targets)}] OK (unchanged) {title}: {len(old_ivs)}->{len(new_ivs)} mutes | {entry['elapsed_sec']}s",
                         flush=True,
                     )
-                done_map[jid] = entry
+                    with report_lock:
+                        done_map[jid] = entry
+                        _save_report_locked()
             except Exception as exc:
-                errors += 1
-                done_map[jid] = {
-                    "title": title,
-                    "status": "ERROR",
-                    "error": str(exc)[:500],
-                    "elapsed_sec": round(time.perf_counter() - t_item, 1),
-                }
+                if cur_pf_tmp is not None:
+                    cur_pf_tmp.cleanup()
+                with report_lock:
+                    done_map[jid] = {
+                        "title": title,
+                        "status": "ERROR",
+                        "error": str(exc)[:500],
+                        "elapsed_sec": round(time.perf_counter() - t_item, 1),
+                    }
+                    _save_report_locked()
                 print(f"[{idx}/{len(targets)}] ERROR {title}: {exc}", flush=True)
 
-            state["summary"] = {
-                "total_eligible": len(rows),
-                "processed": len(done_map),
-                "remuted_movies": sum(1 for v in done_map.values() if v.get("status") == "REMUTED"),
-                "total_rescued_fwords": sum(int(v.get("rescued_count") or 0) for v in done_map.values()),
-                "unchanged_movies": sum(1 for v in done_map.values() if v.get("status") == "UNCHANGED"),
-                "skipped_missing": sum(1 for v in done_map.values() if v.get("status") == "SKIPPED_MISSING"),
-                "errors": sum(1 for v in done_map.values() if v.get("status") == "ERROR"),
-                "elapsed_sec": round(time.perf_counter() - t_all, 1),
-            }
-            report_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+        # Drain all remaining background remuxes before exiting / handing off to full_library_runner
+        for f in pending_remux:
+            f.result()
     finally:
+        remux_pool.shutdown(wait=True)
+        wav_pool.shutdown(wait=False)
+        if next_wav_tmp is not None:
+            next_wav_tmp.cleanup()
         client.close()
 
+    with report_lock:
+        _save_report_locked()
     print(f"[AudioRemute] DONE: {json.dumps(state['summary'])}", flush=True)
     return state
 
