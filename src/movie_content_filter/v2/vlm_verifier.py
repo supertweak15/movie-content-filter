@@ -4867,9 +4867,85 @@ def seal_blur_event_tails_cut_aware(
 
     if frames_sealed:
         con.commit()
+
+    # Pass 2: Same-shot multi-track dropout damper (8 frames = ~0.33s).
+    # When one of multiple tracks in an active nudity shot drops out abruptly (e.g. a second
+    # background dancer in No Way Out 21:44.54 where union_x0 suddenly snaps inward by >=10%
+    # of frame width/height while another track continues), hold (OR-union) the previous frame's
+    # mask for up to 8 frames on already-masked same-shot frames (zero cross-cut bleed, zero new events!).
+    from .cache import decode_mask_zlib_bits, encode_mask_zlib_bits
+
+    dropout_damped = 0
+    rows2 = con.execute(
+        "SELECT frame_index, timestamp_sec, mask_width, mask_height, mask_zlib_bits, "
+        "union_x0, union_y0, union_x1, union_y1 FROM frame_masks WHERE run_id=? ORDER BY frame_index ASC",
+        (run_id,),
+    ).fetchall()
+    row_by_fi = {int(r[0]): r for r in rows2}
+    decoded_cache: dict[int, np.ndarray] = {}
+
+    def _dec_m(r_tup: tuple[Any, ...]) -> np.ndarray:
+        fi_k = int(r_tup[0])
+        if fi_k not in decoded_cache:
+            decoded_cache[fi_k] = decode_mask_zlib_bits(r_tup[4], int(r_tup[2]), int(r_tup[3]))
+        return decoded_cache[fi_k]
+
+    updated_masks: dict[int, np.ndarray] = {}
+    for idx_r in range(len(rows2) - 1):
+        r_prev = rows2[idx_r]
+        r_next = rows2[idx_r + 1]
+        fi_p, fi_n = int(r_prev[0]), int(r_next[0])
+        if fi_n != fi_p + 1:
+            continue
+        mw_r, mh_r = int(r_prev[2]), int(r_prev[3])
+        # Detect sudden inward snap of >=10% of mask width or height on any edge
+        shrink_x = max(int(r_next[5]) - int(r_prev[5]), int(r_prev[7]) - int(r_next[7]))
+        shrink_y = max(int(r_next[6]) - int(r_prev[6]), int(r_prev[8]) - int(r_next[8]))
+        if shrink_x < max(8, int(round(0.10 * mw_r))) and shrink_y < max(6, int(round(0.10 * mh_r))):
+            continue
+        fr_p = reader.grab(float(r_prev[1]))
+        if fr_p is None:
+            continue
+        sp = _sig(fr_p)
+        m_prev = updated_masks.get(fi_p)
+        if m_prev is None:
+            m_prev = _dec_m(r_prev)
+        for k in range(1, 9):
+            fi_t = fi_p + k
+            r_t = row_by_fi.get(fi_t)
+            if r_t is None:
+                break
+            fr_t = reader.grab(float(r_t[1]))
+            if fr_t is None:
+                break
+            st_t = _sig(fr_t)
+            corr_t = float(cv2.compareHist(sp[0], st_t[0], cv2.HISTCMP_CORREL))
+            mad_t = float(np.mean(np.abs(sp[1] - st_t[1])))
+            if corr_t < 0.78 or mad_t > 22.0:
+                break
+            m_cur = updated_masks.get(fi_t)
+            if m_cur is None:
+                m_cur = _dec_m(r_t)
+            if m_cur.shape == m_prev.shape:
+                merged_m = np.logical_or(m_cur, m_prev)
+                if not np.array_equal(merged_m, m_cur):
+                    updated_masks[fi_t] = merged_m
+                    dropout_damped += 1
+
+    if updated_masks:
+        for fi_u, m_u in updated_masks.items():
+            blob_u, _, _, ubox_u = encode_mask_zlib_bits(m_u)
+            con.execute(
+                "UPDATE frame_masks SET mask_zlib_bits=?, union_x0=?, union_y0=?, union_x1=?, union_y1=? "
+                "WHERE run_id=? AND frame_index=?",
+                (blob_u, ubox_u[0], ubox_u[1], ubox_u[2], ubox_u[3], run_id, fi_u),
+            )
+        con.commit()
+
     con.close()
     return {
         "events_checked": len(tail_rows),
         "frames_sealed": frames_sealed,
+        "dropout_damped": dropout_damped,
         "elapsed_sec": round(time.perf_counter() - t0, 2),
     }
