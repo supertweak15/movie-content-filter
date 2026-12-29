@@ -316,8 +316,9 @@ def run_tiled_pass(
                     max_z_conf = max((float(d.confidence) for d in z_ff_dets), default=0.0)
                     skip_zoom = (
                         (existing_strong_cnt >= 2 and z_motion < 12.0)
+                        or (max_z_conf >= 0.72)
                         or (max_z_conf >= 0.55 and z_motion < 5.0)
-                        or (dark_raw_lumas[fi] < 12.0 and z_ctx_cnt == 0 and not z_ff_dets)
+                        or (dark_raw_lumas[fi] < 22.0 and z_ctx_cnt == 0 and not z_ff_dets)
                     )
                     if not skip_zoom:
                         for x1, y1, crop in make_zoom_tiles(fr_raw):

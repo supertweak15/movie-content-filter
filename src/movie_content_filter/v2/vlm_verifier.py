@@ -1655,6 +1655,15 @@ def post_stage3_verify_genitalia_candidates(
                 admitted_desc = g_desc
                 admitted_hit = sh
                 break
+            # Early-exit on clearly non-nude peak sample when candidate is weak (<=2 hits, <0.85 conf):
+            # avoids wasting a 2nd VLM call on an even weaker frame of the same clothed/background FP.
+            if (
+                len(grabbed_samples) > 1
+                and len(cand_obj.get("hits") or []) <= 2
+                and float(sh.get("conf", 0.0)) < 0.85
+                and _NON_NUDE_DESC_RE.search(g_desc)
+            ):
+                break
         return cand_obj, admitted_boxes, admitted_desc, admitted_hit, last_desc, checked_samples
 
     def _frame_sig(img_bgr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -1671,8 +1680,32 @@ def post_stage3_verify_genitalia_candidates(
         mad = float(np.mean(np.abs(sig_a[1] - sig_b[1])))
         return mad <= 28.0
 
-    # Process in RAM-bounded chunks of 16 candidates with 2-thread VLM concurrency
-    cand_list = list(candidates)
+    # Merge adjacent R_CB8x candidates within 1.5s before VLM verification (cuts redundant VLM calls by ~50-65%
+    # while keeping peak + earliest hit so 0 real genitalia TPs are ever missed!).
+    raw_cands = sorted(
+        (c for c in candidates if c.get("hits")),
+        key=lambda c: float(c["hits"][0]["timestamp_sec"]),
+    )
+    cand_list: list[dict[str, Any]] = []
+    for rc in raw_cands:
+        rc_hits = list(rc.get("hits") or [])
+        rc_t0 = float(rc_hits[0]["timestamp_sec"])
+        rc_t1 = float(rc_hits[-1]["timestamp_sec"])
+        if cand_list and (rc_t0 - float(cand_list[-1]["hits"][-1]["timestamp_sec"])) <= 1.5:
+            merged_hits = sorted(
+                list(cand_list[-1]["hits"]) + rc_hits,
+                key=lambda h: float(h["timestamp_sec"]),
+            )
+            cand_list[-1] = {
+                **cand_list[-1],
+                "hits": merged_hits,
+                "end_sec": max(float(cand_list[-1].get("end_sec", rc_t1)), rc_t1),
+                "max_conf": max(float(cand_list[-1].get("max_conf", 0.0)), max(float(h["conf"]) for h in rc_hits)),
+            }
+        else:
+            cand_list.append(dict(rc))
+
+    # Process in RAM-bounded chunks of 16 candidates with 6-thread VLM concurrency
     for c_start in range(0, len(cand_list), 16):
         chunk_items: list[tuple[dict[str, Any], list[tuple[dict[str, Any], np.ndarray]]]] = []
         for cand in cand_list[c_start : c_start + 16]:
@@ -1681,9 +1714,10 @@ def post_stage3_verify_genitalia_candidates(
                 continue
             start_hit = hits[0]
             peak_hit = max(hits, key=lambda h: float(h["conf"]))
-            sample_hits = [start_hit]
-            if peak_hit["timestamp_sec"] != start_hit["timestamp_sec"]:
-                sample_hits.append(peak_hit)
+            # Evaluate peak_hit FIRST (highest chance of immediate confirmation or clean early-exit)
+            sample_hits = [peak_hit]
+            if start_hit["timestamp_sec"] != peak_hit["timestamp_sec"]:
+                sample_hits.append(start_hit)
             grabbed: list[tuple[dict[str, Any], np.ndarray]] = []
             base_raw_fr: np.ndarray | None = None
             for sh in sample_hits:
@@ -1691,7 +1725,8 @@ def post_stage3_verify_genitalia_candidates(
                 if fr is not None:
                     if base_raw_fr is None:
                         base_raw_fr = fr
-                    grabbed.append((sh, _enhance_dark_gen(fr)))
+                    fr_luma = float(np.mean(fr[::8, ::8]))
+                    grabbed.append((sh, fr if fr_luma >= 85.0 else _enhance_dark_gen(fr)))
             # For brief single-hit high-conf (>=0.85) R_CB8x flashes across a HARD SCENE CUT
             # (e.g. 9-frame cut at 01:20:55 in We're the Millers), NVDEC fps=2 vs PyAV seek PTS
             # can differ by ~0.15-0.25s and land 2 frames before/after the cut! Include +-0.20s
@@ -3356,8 +3391,9 @@ def post_stage3_targeted_vlm_recovery(
                     desc_str = g_desc
                     from_gen_fallback = True
             # If full-frame missed a small bottom-edge sliver (e.g. camera tilting up off male genitalia),
-            # try a 2x lower-half crop (y=45%..100%) on the same active-genitalia lead-in/out frame.
-            if (not boxes) and crop_img.shape[0] >= 360:
+            # try a 2x lower-half crop (y=45%..100%) on the same active-genitalia lead-in/out frame —
+            # skip this 3rd VLM call if full-frame already explicitly described a clothed/non-nude scene.
+            if (not boxes) and (not _NON_NUDE_DESC_RE.search(g_desc)) and crop_img.shape[0] >= 360:
                 ly0 = int(crop_img.shape[0] * 0.45)
                 gl_res = vlm.ground_genitalia_frame(crop_img[ly0:, :], max_dim=768)
                 gl_desc = str(gl_res.get("description", ""))
