@@ -999,16 +999,47 @@ def post_stage3_gemma12b_second_opinion(
         "gemma12b_female_rescue",
     }
 
+    # Split non-VLM Stage 3 segments at hard scene cuts when track_id sets change so a clothed/underwear
+    # shot cut between two topless shots (e.g. No Way Out 21:50-21:55) is audited independently by Gemma!
+    _cut_thumb_cache: dict[float, np.ndarray | None] = {}
+
+    def _is_cut_between_ts(t_a: float, t_b: float) -> bool:
+        if reader is None or not hasattr(reader, "grab") or abs(t_b - t_a) < 0.03:
+            return False
+        ka, kb = round(t_a, 2), round(t_b, 2)
+        for k in (ka, kb):
+            if k not in _cut_thumb_cache:
+                try:
+                    fr = reader.grab(k)
+                    _cut_thumb_cache[k] = cv2.resize(fr, (160, 90)).astype(np.float32) if fr is not None else None
+                except Exception:
+                    _cut_thumb_cache[k] = None
+        fa, fb = _cut_thumb_cache.get(ka), _cut_thumb_cache.get(kb)
+        if fa is None or fb is None:
+            return False
+        return float(np.mean(np.abs(fa - fb))) >= 25.0
+
     segments: list[list[tuple[Any, ...]]] = []
     vlm_anchor_ts: list[float] = []
     for row in det_rows:
         if str(row[10]) in _VLM_DETECTORS:
             vlm_anchor_ts.append(float(row[2]))
             continue
-        if not segments or (float(row[2]) - float(segments[-1][-1][2])) > 2.5:
+        if not segments:
             segments.append([row])
-        else:
-            segments[-1].append(row)
+            continue
+        prev_seg = segments[-1]
+        prev_row = prev_seg[-1]
+        dt = float(row[2]) - float(prev_row[2])
+        if dt > 2.5:
+            segments.append([row])
+            continue
+        cur_tid = row[9]
+        prev_tids = {r[9] for r in prev_seg if r[9] is not None}
+        if dt >= 0.03 and cur_tid is not None and prev_tids and (cur_tid not in prev_tids) and _is_cut_between_ts(float(prev_row[2]), float(row[2])):
+            segments.append([row])
+            continue
+        prev_seg.append(row)
 
     # Also include confirmed genitalia/buttocks timestamps as active-scene anchors
     try:
@@ -1124,6 +1155,7 @@ def post_stage3_gemma12b_second_opinion(
                         "clothing", "clothed", "fabric", "neckline", "cleavage", "dress", "gown",
                         "bikini", "bra", "shirt", "top", "corset", "garment", "underwear",
                         "panties", "lingerie", "shorts", "pants", "trousers", "khaki",
+                        "robe", "bathrobe", "nightgown", "slip", "satin", "silk",
                     )
                 )
                 for v in verdicts
@@ -1134,12 +1166,21 @@ def post_stage3_gemma12b_second_opinion(
             # where the nipple is clipped by the frame edge!); require explicit clothing/fabric or male chest!
             if near_active and not (all_explicit_clothing or all_shirtless_male):
                 continue
+            # Protect very high-confidence multi-frame Stage 3 bare-nipple tracks (>=0.85 conf & >=20 dets,
+            # e.g. No Way Out topless bar scenes at 21:55-22:16) from 0.90 Gemma cleavage false vetoes
+            # (e.g. string/shadow edge described as "fabric edge"): require >=0.95 certainty on those!
+            seg_max_conf = max(float(r[4]) for r in seg)
+            is_very_strong_nipple = seg_max_conf >= 0.85 and len(seg) >= 20
             # When Gemma explicitly sees clothing/fabric/bra/underwear on EVERY sampled frame, allow
             # standard cleavage_veto_min_conf (0.90) even inside +-20s (Gemma outputs 0.90 for clear
             # bras/lingerie like We're the Millers 01:16-01:18; non-clothing frames stay at 0.95).
             req_clv_conf = (
                 max(0.95, float(cleavage_veto_min_conf))
-                if ((near_active and not all_explicit_clothing) or (is_dark_seg and not all_explicit_clothing))
+                if (
+                    is_very_strong_nipple
+                    or (near_active and not all_explicit_clothing)
+                    or (is_dark_seg and not all_explicit_clothing)
+                )
                 else float(cleavage_veto_min_conf)
             )
 

@@ -3665,14 +3665,29 @@ def post_stage3_targeted_vlm_recovery(
             fi_start, fi_end = _cut_aware_hold_bounds(reader, ts, eff_hold, fps, duration_sec)
             # If the camera panned smoothly so _cut_aware_hold_bounds stopped slightly before an
             # already-existing continuous frame_mask track ended (e.g. last 4 frames of a 2-breast
-            # close-up pan in The Town 00:17:19), extend fi_end up to +0.5s while existing masks
-            # are already present (zero risk of bleeding into unmasked shots!).
+            # close-up pan in The Town 00:17:19), extend fi_end up to +0.75s (and fi_start -0.65s)
+            # while existing masks are already present — BUT stop immediately at any hard scene cut
+            # (MAD >= 25.0) so we NEVER bleed across a cut into a clothed/underwear shot (e.g. No Way Out 21:50/21:55)!
+            def _is_hard_cut_between(fi_a: int, fi_b: int) -> bool:
+                try:
+                    fa = reader.grab(fi_a / fps)
+                    fb = reader.grab(fi_b / fps)
+                    if fa is None or fb is None:
+                        return False
+                    sa = cv2.resize(fa, (160, 90)).astype(np.float32)
+                    sb = cv2.resize(fb, (160, 90)).astype(np.float32)
+                    return float(np.mean(np.abs(sa - sb))) >= 25.0
+                except Exception:
+                    return False
+
             max_ext = int(round(0.75 * fps))
             for _ in range(max_ext):
                 nxt_fi = fi_end + 1
                 if con.execute(
                     "SELECT 1 FROM frame_masks WHERE run_id=? AND frame_index=?", (run_id, nxt_fi)
                 ).fetchone() is not None:
+                    if _is_hard_cut_between(fi_end, nxt_fi):
+                        break
                     fi_end = nxt_fi
                 else:
                     break
@@ -3682,6 +3697,8 @@ def post_stage3_targeted_vlm_recovery(
                 if prv_fi >= 0 and con.execute(
                     "SELECT 1 FROM frame_masks WHERE run_id=? AND frame_index=?", (run_id, prv_fi)
                 ).fetchone() is not None:
+                    if _is_hard_cut_between(prv_fi, fi_start):
+                        break
                     fi_start = prv_fi
                 else:
                     break
@@ -3885,14 +3902,29 @@ def post_stage3_buttocks_triggered_vlm_ground(
             fi_start, fi_end = _cut_aware_hold_bounds(reader, ts, eff_hold, fps, duration_sec)
             # If the camera panned smoothly so _cut_aware_hold_bounds stopped slightly before an
             # already-existing continuous frame_mask track ended (e.g. last 4 frames of a 2-breast
-            # close-up pan in The Town 00:17:19), extend fi_end up to +0.5s while existing masks
-            # are already present (zero risk of bleeding into unmasked shots!).
+            # close-up pan in The Town 00:17:19), extend fi_end up to +0.75s (and fi_start -0.65s)
+            # while existing masks are already present — BUT stop immediately at any hard scene cut
+            # (MAD >= 25.0) so we NEVER bleed across a cut into a clothed/underwear shot (e.g. No Way Out 21:50/21:55)!
+            def _is_hard_cut_between(fi_a: int, fi_b: int) -> bool:
+                try:
+                    fa = reader.grab(fi_a / fps)
+                    fb = reader.grab(fi_b / fps)
+                    if fa is None or fb is None:
+                        return False
+                    sa = cv2.resize(fa, (160, 90)).astype(np.float32)
+                    sb = cv2.resize(fb, (160, 90)).astype(np.float32)
+                    return float(np.mean(np.abs(sa - sb))) >= 25.0
+                except Exception:
+                    return False
+
             max_ext = int(round(0.75 * fps))
             for _ in range(max_ext):
                 nxt_fi = fi_end + 1
                 if con.execute(
                     "SELECT 1 FROM frame_masks WHERE run_id=? AND frame_index=?", (run_id, nxt_fi)
                 ).fetchone() is not None:
+                    if _is_hard_cut_between(fi_end, nxt_fi):
+                        break
                     fi_end = nxt_fi
                 else:
                     break
@@ -3902,6 +3934,8 @@ def post_stage3_buttocks_triggered_vlm_ground(
                 if prv_fi >= 0 and con.execute(
                     "SELECT 1 FROM frame_masks WHERE run_id=? AND frame_index=?", (run_id, prv_fi)
                 ).fetchone() is not None:
+                    if _is_hard_cut_between(prv_fi, fi_start):
+                        break
                     fi_start = prv_fi
                 else:
                     break
@@ -4246,17 +4280,60 @@ def post_stage3_vlm_prune(
         con.close()
         return {"checked": 0, "vetoed": 0, "elapsed_sec": 0.0, "tracks": []}
 
-    # Group detections into per-class temporal segments (<= 2.5s gap) so shirtless-male chest
-    # tracks (NIPPLE_EXPOSED) or background FPs (e.g. shower window FEMALE_GENITALIA_EXPOSED)
-    # NEVER piggyback on an overlapping MALE_GENITALIA_EXPOSED track at the same timestamp!
-    by_class_segs: dict[str, list[list[tuple[Any, ...]]]] = {}
+    _VLM_STRONG_DETS = {
+        "qwen3_vl_ground",
+        "qwen3_vl_8b_ground",
+        "qwen3_vl_buttocks_ground",
+        "qwen3_vl_targeted_recovery",
+        "adetailer_cb8x_vlm_verified",
+    }
+    _VLM_PROTECTED_DETS = _VLM_STRONG_DETS | {"trt640m_buttocks_vlm_verified"}
+
+    # Cache tiny 160x90 frames for hard-cut checks between disjoint track_id groups so a clothed/underwear
+    # shot sandwiched between two real nude shots (e.g. No Way Out 21:50-21:55) is NEVER merged into the
+    # adjacent nude segment across a hard scene cut!
+    _cut_thumb_cache: dict[float, np.ndarray | None] = {}
+
+    def _is_cut_between_ts(t_a: float, t_b: float) -> bool:
+        if reader is None or not hasattr(reader, "grab") or abs(t_b - t_a) < 0.03:
+            return False
+        ka, kb = round(t_a, 2), round(t_b, 2)
+        for k in (ka, kb):
+            if k not in _cut_thumb_cache:
+                try:
+                    fr = reader.grab(k)
+                    _cut_thumb_cache[k] = cv2.resize(fr, (160, 90)).astype(np.float32) if fr is not None else None
+                except Exception:
+                    _cut_thumb_cache[k] = None
+        fa, fb = _cut_thumb_cache.get(ka), _cut_thumb_cache.get(kb)
+        if fa is None or fb is None:
+            return False
+        return float(np.mean(np.abs(fa - fb))) >= 25.0
+
+    # Group detections into per-class temporal segments (<= 2.5s gap), keeping VLM-grounded detections
+    # separate from non-VLM Stage 3 detections AND splitting non-VLM segments at hard scene cuts when
+    # track_id sets change (prevents cross-cut FP piggybacking!).
+    by_class_segs: dict[tuple[str, bool], list[list[tuple[Any, ...]]]] = {}
     for row in det_rows:
         cls_key = str(row[3] or "UNKNOWN")
-        cls_list = by_class_segs.setdefault(cls_key, [])
-        if not cls_list or (float(row[2]) - float(cls_list[-1][-1][2])) > 2.5:
+        is_vlm_row = str(row[10]) in _VLM_PROTECTED_DETS
+        cls_list = by_class_segs.setdefault((cls_key, is_vlm_row), [])
+        if not cls_list:
             cls_list.append([row])
-        else:
-            cls_list[-1].append(row)
+            continue
+        prev_seg = cls_list[-1]
+        prev_row = prev_seg[-1]
+        dt = float(row[2]) - float(prev_row[2])
+        if dt > 2.5:
+            cls_list.append([row])
+            continue
+        if (not is_vlm_row) and dt >= 0.03:
+            cur_tid = row[9]
+            prev_tids = {r[9] for r in prev_seg if r[9] is not None}
+            if cur_tid is not None and prev_tids and (cur_tid not in prev_tids) and _is_cut_between_ts(float(prev_row[2]), float(row[2])):
+                cls_list.append([row])
+                continue
+        prev_seg.append(row)
     segments: list[list[tuple[Any, ...]]] = sorted(
         (s for sl in by_class_segs.values() for s in sl),
         key=lambda s: float(s[0][2]),
@@ -4267,16 +4344,7 @@ def post_stage3_vlm_prune(
     strong_intervals: list[tuple[float, float]] = []
     for seg in segments:
         detectors = {str(r[10]) for r in seg}
-        is_vlm_strong = any(
-            d in detectors
-            for d in (
-                "qwen3_vl_ground",
-                "qwen3_vl_8b_ground",
-                "qwen3_vl_buttocks_ground",
-                "qwen3_vl_targeted_recovery",
-                "adetailer_cb8x_vlm_verified",
-            )
-        )
+        is_vlm_strong = any(d in _VLM_STRONG_DETS for d in detectors)
         if is_vlm_strong:
             strong_intervals.append((float(seg[0][2]), float(seg[-1][2])))
 
@@ -4285,17 +4353,7 @@ def post_stage3_vlm_prune(
     for seg in segments:
         detectors = {str(r[10]) for r in seg}
         # Never prune tracks that Qwen3-VL itself grounded or verified
-        if any(
-            d in detectors
-            for d in (
-                "qwen3_vl_ground",
-                "qwen3_vl_8b_ground",
-                "qwen3_vl_buttocks_ground",
-                "qwen3_vl_targeted_recovery",
-                "trt640m_buttocks_vlm_verified",
-                "adetailer_cb8x_vlm_verified",
-            )
-        ):
+        if any(d in _VLM_PROTECTED_DETS for d in detectors):
             continue
         max_c = max(float(r[4]) for r in seg)
         classes = {str(r[3]) for r in seg}
