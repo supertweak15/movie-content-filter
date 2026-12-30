@@ -2325,7 +2325,34 @@ def run_full_movie_qualification(
                         if res["track_records"]:
                             cache.add_nudity_tracks(run_id, res["track_records"])
                         if res["detection_records"]:
-                            cache.add_nudity_detections(run_id, res["detection_records"])
+                            # Scale Stage 3 proxy-resolution boxes (e.g. 1920x1080 on 4K movies)
+                            # back to native source video dimensions (e.g. 3840x2160) so Phase 2
+                            # VLM Prune (Qwen3-VL-4B/8B) & Gemma-3-12B draw boxes on the actual target!
+                            _fh, _fw = frames[0].shape[:2]
+                            _src_w = int(getattr(movie, "width", 0) or _fw)
+                            _src_h = int(getattr(movie, "height", 0) or _fh)
+                            if _fw > 0 and _fh > 0 and (_fw != _src_w or _fh != _src_h):
+                                _bx_sx = float(_src_w) / float(_fw)
+                                _bx_sy = float(_src_h) / float(_fh)
+                                scaled_dets = [
+                                    NudityDetectionRecord(
+                                        frame_index=d.frame_index,
+                                        timestamp_sec=d.timestamp_sec,
+                                        detector=d.detector,
+                                        class_name=d.class_name,
+                                        confidence=d.confidence,
+                                        x0=round(float(d.x0) * _bx_sx, 2),
+                                        y0=round(float(d.y0) * _bx_sy, 2),
+                                        x1=round(float(d.x1) * _bx_sx, 2),
+                                        y1=round(float(d.y1) * _bx_sy, 2),
+                                        track_id=d.track_id,
+                                        is_keyframe=d.is_keyframe,
+                                    )
+                                    for d in res["detection_records"]
+                                ]
+                                cache.add_nudity_detections(run_id, scaled_dets)
+                            else:
+                                cache.add_nudity_detections(run_id, res["detection_records"])
                         if res["mask_records"]:
                             cache.upsert_frame_masks(run_id, res["mask_records"])
                         cache.record_checkpoint(
