@@ -157,13 +157,13 @@ _ZOOM_CLOTHED_TOP_FP_RE = re.compile(
     r"|(?:with|and)\s+a\s+(?:red|blue|green|black|white|pink|gold|silver|dark|light-colored|wet|soaked|leopard-print|patterned|strapless|tattered|sequined|low-cut|revealing)\s+(?:top|bra|shirt|dress)"
     r"|wearing\s+a\s+(?:black|white|dark|red|blue|green|pink|gold|silver|light-colored|wet|soaked|lace|leopard-print|patterned|strapless|tattered|sequined|low-cut|revealing)?\s*(?:lace\s+bra|bra|lace\s+top|halter\s+top|tank\s+top|strapless\s+top|low-cut\s+top|revealing\s+top|top|slip|camisole|shirt|dress|nightgown)"
     r"|(?:under|through)\s+a\s+(?:sheer|translucent|low-cut|wet|soaked|black|white|dark|red|blue)\s+(?:garment|top|outfit|dress|fabric)"
-    r"|water\s+covering\s+(?:her|their)\s+(?:chest|breasts)|partially\s+submerged\s+(?:in\s+water|upper\s+body)|with\s+arms\s+raised,\s+partially\s+submerged"
+    r"|water\s+covering\s+(?:her|their)\s+(?:chest|breasts)|partially\s+submerged\s+(?:in\s+water|upper\s+body)|with\s+arms\s+raised,\s+partially\s+submerged|with\s+(?:her|his|their)\s+back\s+exposed,\s+showing\s+bare\s+skin"
     r"|bare\s+shoulders\s+and\s+(?:a\s+)?(?:partially\s+)?(?:visible\s+)?(?:upper\s+)?chest|visible\s+upper\s+chest|upper\s+chest\s+visible|bare\s+skin\s+on\s+her\s+chest\s+and\s+abdomen"
     r"|under\s+pants|with\s+suspenders|below\s+waistband)\b",
     re.IGNORECASE,
 )
 _ZOOM_MALE_CHEST_FP_RE = re.compile(
-    r"\b(?:a\s+man|shirtless\s+man|male)\s+with\s+(?:a\s+)?bare\s+chest\b",
+    r"\b(?:(?:a\s+)?(?:shirtless\s+)?(?:man|male)\s+with\s+(?:a\s+)?bare\s+chest|shirtless\s+man\s+with\s+bare\s+(?:chest|torso|shoulders))\b",
     re.IGNORECASE,
 )
 _GENITALIA_UPPER_BODY_FP_RE = re.compile(
@@ -3003,6 +3003,7 @@ def post_stage3_verify_and_blur_buttocks(
     for ev_hits, peak, v in all_b_results:
             is_child = _is_infant_or_child_reason(v.reason)
             is_clothed_contradiction = bool(_CLOTHED_CONTRADICTION_RE.search(str(v.reason or "")))
+            is_male_chest = bool(v.is_shirtless_male or _ZOOM_MALE_CHEST_FP_RE.search(str(v.reason or "")))
             is_adjacent_animal = (
                 len(ev_hits) <= 2
                 and any(abs(float(peak["timestamp_sec"]) - at) <= 10.0 for at in animal_reject_times)
@@ -3010,6 +3011,7 @@ def post_stage3_verify_and_blur_buttocks(
             admitted = bool(
                 (not is_child)
                 and (not is_clothed_contradiction)
+                and (not is_male_chest)
                 and (not is_adjacent_animal)
                 and v.exposed_female_buttocks
                 and (not v.is_uncertain)
