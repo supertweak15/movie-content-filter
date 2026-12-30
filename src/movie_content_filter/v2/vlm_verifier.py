@@ -131,7 +131,7 @@ _NON_NUDE_DESC_RE = re.compile(
     re.IGNORECASE,
 )
 _CLOTHED_CONTRADICTION_RE = re.compile(
-    r"\b(?:wearing\s+(?:a\s+|dark\s+|black\s+|white\s+|blue\s+|pink\s+|red\s+|brown\s+|grey\s+|gray\s+|teal\s+|purple\s+|yellow\s+|green\s+|floral\s+|striped\s+)?(?:pants|jeans|shorts|skirt|dress|leggings|underwear|panties|briefs|boxers|lingerie|corset|bodysuit|leotard|nightgown|bikini|bikini\s+top|bikini\s+bottom|swimsuit|swimwear|bathing\s+suit|two-piece|one-piece|bra|bralette|sports\s+bra|tank\s+top|crop\s+top|halter\s+top|tube\s+top|trousers|garment)"
+    r"\b(?:wearing\s+(?:only\s+)?(?:a\s+|dark\s+|black\s+|white\s+|light-colored\s+|blue\s+|pink\s+|red\s+|brown\s+|grey\s+|gray\s+|teal\s+|purple\s+|yellow\s+|green\s+|floral\s+|striped\s+|thin\s+|sheer\s+)?(?:pants|jeans|shorts|skirt|dress|leggings|underwear|panties|briefs|boxers|lingerie|corset|bodysuit|leotard|nightgown|bikini|bikini\s+top|bikini\s+bottom|swimsuit|swimwear|bathing\s+suit|two-piece|one-piece|bra|bralette|sports\s+bra|tank\s+top|crop\s+top|halter\s+top|tube\s+top|trousers|breeches|garment|fabric|cloth)"
     r"|covered\s+(?:only\s+)?by\s+(?:a\s+)?(?:garment|fabric|clothing|pants|shorts|skirt|dress|underwear|panties|briefs|boxers|lingerie|bikini|bikini\s+top|bikini\s+bottom|swimsuit|swimwear|bathing\s+suit|bra|bralette))\b",
     re.IGNORECASE,
 )
@@ -152,8 +152,8 @@ _ANIMAL_NONHUMAN_RE = re.compile(
     re.IGNORECASE,
 )
 _ZOOM_CLOTHED_TOP_FP_RE = re.compile(
-    r"\b(?:in\s+a\s+(?:dark|black|white|red|blue|green|yellow|pink|purple|brown|grey|gray|orange|gold|silver|metallic|light-colored|wet|soaked|drenched|lace|bloodied|torn|tattered|fringed|sequined|sparkly|velvet|satin|silk|strapless|sleeveless|off-shoulder|low-cut|revealing|translucent|sheer|halter|tank|crop|tube|leopard-print|patterned|floral|striped)?\s*(?:white|black|dark|red|blue|green|gold|silver|wet|soaked)?\s*(?:halter\s+top|tank\s+top|crop\s+top|tube\s+top|strapless\s+top|low-cut\s+top|revealing\s+top|top|lace\s+bra|bra|robe|bathrobe|lingerie|nightgown|slip|jacket|dress|shirt|outfit)"
-    r"|in\s+(?:ornate|patterned|traditional|medieval|revealing|translucent|sheer|wet|soaked)\s+(?:clothing|costumes?|outfits?|dresses?|gowns?|attire)"
+    r"\b(?:in\s+a\s+(?:dark|black|white|red|blue|green|yellow|pink|purple|brown|grey|gray|orange|gold|silver|metallic|light-colored|wet|soaked|drenched|period|historical|victorian|renaissance|lace|bloodied|torn|tattered|fringed|sequined|sparkly|velvet|satin|silk|strapless|sleeveless|off-shoulder|low-cut|revealing|translucent|sheer|halter|tank|crop|tube|leopard-print|patterned|floral|striped)?\s*(?:white|black|dark|red|blue|green|gold|silver|wet|soaked|period|historical)?\s*(?:halter\s+top|tank\s+top|crop\s+top|tube\s+top|strapless\s+top|low-cut\s+top|revealing\s+top|top|lace\s+bra|bra|robe|bathrobe|lingerie|nightgown|slip|jacket|dress|gown|shirt|outfit|costume)"
+    r"|in\s+(?:ornate|patterned|traditional|medieval|period|historical|victorian|renaissance|revealing|translucent|sheer|wet|soaked)\s+(?:clothing|costumes?|outfits?|dresses?|gowns?|attire)"
     r"|(?:with|and)\s+a\s+(?:red|blue|green|black|white|pink|gold|silver|dark|light-colored|wet|soaked|leopard-print|patterned|strapless|tattered|sequined|low-cut|revealing)\s+(?:top|bra|shirt|dress)"
     r"|wearing\s+a\s+(?:black|white|dark|red|blue|green|pink|gold|silver|light-colored|wet|soaked|lace|leopard-print|patterned|strapless|tattered|sequined|low-cut|revealing)?\s*(?:lace\s+bra|bra|lace\s+top|halter\s+top|tank\s+top|strapless\s+top|low-cut\s+top|revealing\s+top|top|slip|camisole|shirt|dress|nightgown)"
     r"|(?:under|through)\s+a\s+(?:sheer|translucent|low-cut|wet|soaked|black|white|dark|red|blue)\s+(?:garment|top|outfit|dress|fabric)"
@@ -4915,7 +4915,7 @@ def seal_blur_event_tails_cut_aware(
     cache_db: Path,
     run_id: str,
     reader: Any,
-    max_seal_frames: int = 12,
+    max_seal_frames: int = 26,
 ) -> dict[str, Any]:
     """Seal short pre-cut gaps (1..max_seal_frames) at the end of surviving blur events.
 
