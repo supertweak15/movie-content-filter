@@ -410,11 +410,14 @@ def _render_smart_segment_copy(
             margin = min(0.25, max(0.02, 0.45 * (s_cur - prev_kf)))
             cut_times.append(round(max(0.05, s_cur - margin), 4))
         seg_csv = seg_dir / "segments.csv"
-        # Use .ts (Annex-B with in-band VPS/SPS/PPS) for HEVC/H.265 so hevc_nvenc and x265 splice
-        # seamlessly with zero SPS mismatch; use .mkv for H.264 to avoid Annex-B 37-byte SEI errors!
+        # For HEVC/H.265: split to .mp4 first (computes exact stts/ctts DTS+PTS for B-pyramid MKVs;
+        # splitting MKV directly to .ts corrupts 1-in-3 frames into duplicate PTS / choppy 0.084s gaps!),
+        # then remux COPY segments .mp4 -> .ts (-bsf:v hevc_mp4toannexb) and encode BLUR segments to .ts
+        # so hevc_nvenc and x265 splice seamlessly with in-band VPS/SPS/PPS.
+        # For H.264: use .mkv throughout to avoid Annex-B 37-byte SEI errors.
         use_hevc_ts = src_codec in {"hevc", "h265"}
+        split_ext = ".mp4" if use_hevc_ts else ".mkv"
         part_ext = ".ts" if use_hevc_ts else ".mkv"
-        split_bsf_args = ["-bsf:v", "hevc_mp4toannexb"] if use_hevc_ts else []
         split_cmd = [
             ffmpeg_bin,
             "-hide_banner",
@@ -427,7 +430,6 @@ def _render_smart_segment_copy(
             "0:v:0",
             "-c:v",
             "copy",
-            *split_bsf_args,
             "-an",
             "-sn",
             "-f",
@@ -440,12 +442,12 @@ def _render_smart_segment_copy(
             str(seg_csv),
             "-segment_list_type",
             "csv",
-            str(seg_dir / f"part_%04d{part_ext}"),
+            str(seg_dir / f"part_%04d{split_ext}"),
         ]
         split_rc = subprocess.run(split_cmd, capture_output=True, text=True)
         if split_rc.returncode != 0:
             raise RuntimeError(f"Smart 1-pass segment split failed: {split_rc.stderr[-400:]}")
-        raw_parts = sorted(seg_dir.glob(f"part_*{part_ext}"))
+        raw_parts = sorted(seg_dir.glob(f"part_*{split_ext}"))
         if len(raw_parts) != len(segments):
             raise RuntimeError(
                 f"Smart 1-pass split count mismatch: got {len(raw_parts)} parts for {len(segments)} planned segments"
@@ -513,7 +515,33 @@ def _render_smart_segment_copy(
                 copy_pts = _read_part_pts(p_in)
                 if copy_pts:
                     prev_seg_end_pts = copy_pts[-1]
-                seg_files.append(p_in)
+                if use_hevc_ts:
+                    # Remux clean .mp4 (exact DTS+PTS) -> Annex-B .ts for seamless HEVC concat with zero PTS jitter
+                    copy_ts = seg_dir / f"copy_{idx:04d}.ts"
+                    remux_rc = subprocess.run(
+                        [
+                            ffmpeg_bin,
+                            "-hide_banner",
+                            "-loglevel",
+                            "error",
+                            "-y",
+                            "-i",
+                            str(p_in),
+                            "-c:v",
+                            "copy",
+                            "-bsf:v",
+                            "hevc_mp4toannexb",
+                            str(copy_ts),
+                        ],
+                        capture_output=True,
+                        text=True,
+                    )
+                    if remux_rc.returncode != 0:
+                        raise RuntimeError(f"Smart COPY segment {idx} mp4->ts remux failed: {remux_rc.stderr[-400:]}")
+                    p_in.unlink(missing_ok=True)
+                    seg_files.append(copy_ts)
+                else:
+                    seg_files.append(p_in)
                 continue
 
             blur_done += 1
@@ -529,12 +557,9 @@ def _render_smart_segment_copy(
                 raise RuntimeError(f"Smart BLUR segment {idx} has 0 video packets in {p_in.name}")
             part_p0 = p_pts[0]
             part_start_rel, part_end_rel = seg_csv_bounds[idx]
-            # Matroska (.mkv) shifts part_0000 by +p0_pts[0] (~0.083s B-frame DTS shift), and ffmpeg
-            # -segment_list csv carries that B-frame shift into idx > 0. For HEVC MPEG-TS (.ts),
-            # p0_pts[0] ALSO includes MPEG-TS's 1.40s muxdelay (~1.483s), which seg.csv does NOT include!
-            # Strip the 1.40s TS muxdelay before subtracting so BOTH .mkv and .ts snap to the exact
-            # source IDR keyframe in `keyframes` (0.000ms error!).
-            csv_bframe_shift = (ts_offset - 1.4) if (use_hevc_ts and ts_offset >= 1.2) else ts_offset
+            # Split parts are .mp4 (HEVC) or .mkv (H.264) — neither has MPEG-TS 1.40s muxdelay,
+            # so ts_offset is strictly the B-frame DTS shift carried by ffmpeg -segment_list csv.
+            csv_bframe_shift = ts_offset
             part_start_src = part_start_rel - (csv_bframe_shift if idx > 0 else 0.0) + (src_first_pts if idx == 0 else 0.0)
             if keyframes:
                 ki = bisect.bisect_left(keyframes, part_start_src)
@@ -831,17 +856,25 @@ def _render_smart_segment_copy(
         if mux_rc.returncode != 0:
             raise RuntimeError(f"Smart segment binary-join mux failed: {mux_rc.stderr[-600:]}")
 
-        # Verify output integrity: zero bitstream decode errors AND zero frozen/dropped GOPs (dur > 0.35s) at splice points!
+        # Verify output integrity: zero bitstream decode errors, zero frozen/dropped GOPs (dur > 0.35s)
+        # at splice points, AND zero duplicate-PTS choppy cadence!
         with av.open(str(out)) as vchk:
             vs = vchk.streams.video[0]
             vtb = float(vs.time_base)
             max_splice_dur = 0.0
             bad_splice_t = 0.0
             splice_pts = [s for _, s, _ in segments[1:]]
+            sample_pts: list[float] = []
+            pkt_idx = 0
             for pkt in vchk.demux(vs):
-                if pkt.pts is None or pkt.duration is None:
+                if pkt.pts is None:
                     continue
                 pt = float(pkt.pts * vtb)
+                if 60 <= pkt_idx < 460:
+                    sample_pts.append(pt)
+                pkt_idx += 1
+                if pkt.duration is None:
+                    continue
                 pd = float(pkt.duration * vtb)
                 if pd > 0.35 and any(abs(pt - sp) <= 2.0 for sp in splice_pts):
                     if pd > max_splice_dur:
@@ -851,6 +884,14 @@ def _render_smart_segment_copy(
                 raise RuntimeError(
                     f"Smart segment-copy splice freeze detected at {bad_splice_t:.2f}s (frame dur={max_splice_dur:.2f}s)"
                 )
+            if len(sample_pts) >= 100:
+                sample_pts.sort()
+                dup_pts = sum(1 for a, b in zip(sample_pts, sample_pts[1:]) if (b - a) < 0.005)
+                if dup_pts > max(12, int(len(sample_pts) * 0.05)):
+                    raise RuntimeError(
+                        f"Smart segment-copy PTS jitter detected ({dup_pts}/{len(sample_pts)} duplicate PTS); "
+                        f"falling back to full NVENC"
+                    )
         _ = validate_edited_media(src, out, ffmpeg_bin=ffmpeg_bin, ffprobe_bin=ffprobe_bin)
         splice_pts = [seg_s for kind, seg_s, _ in segments[1:] if kind == "BLUR" or seg_s > 0.5][:4]
         for sp_t in splice_pts:
