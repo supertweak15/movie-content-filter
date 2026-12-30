@@ -1010,7 +1010,8 @@ def render_full_edited_media(
                     cmd += ["-c:a", "copy"]
             if keep_subs:
                 cmd += ["-c:s", "copy"]
-            if out.suffix.lower() in {".mp4", ".m4v"}:
+            # Skip -movflags +faststart on >=500MB MP4s: avoids a 2nd full-file HDD copy pass (~2x faster remux)
+            if out.suffix.lower() in {".mp4", ".m4v"} and src.stat().st_size < 500 * 1024 * 1024:
                 cmd += ["-movflags", "+faststart"]
             cmd.append(str(out))
 

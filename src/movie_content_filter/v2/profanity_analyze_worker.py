@@ -694,7 +694,7 @@ def _transcribe_wav(
                         r_segs_iter, _ = raw_model.transcribe(
                             audio_f32,
                             language="en",
-                            beam_size=beam_size,
+                            beam_size=max(5, beam_size),
                             word_timestamps=True,
                             condition_on_previous_text=False,
                             initial_prompt=cue_prompt,
@@ -714,7 +714,7 @@ def _transcribe_wav(
                                 fc_segs_iter, _ = raw_model.transcribe(
                                     fc_audio,
                                     language="en",
-                                    beam_size=beam_size,
+                                    beam_size=max(5, beam_size),
                                     word_timestamps=True,
                                     condition_on_previous_text=False,
                                     initial_prompt=cue_prompt,
@@ -776,7 +776,7 @@ def _transcribe_wav(
                         r_segs, _ = raw_model.transcribe(
                             audio_f32,
                             language="en",
-                            beam_size=beam_size,
+                            beam_size=max(5, beam_size),
                             word_timestamps=True,
                             condition_on_previous_text=False,
                             initial_prompt="Warning: explicit audio containing swearing: fuck, fuuuuck, fucked, fucking, motherfucker.",

@@ -119,8 +119,8 @@ YOLO26_TRT_ENGINE_B16 = PROJECT_ROOT / "models" / "trt" / "yolo26s-nsfw_v2_fp16_
 ERAX_TRT_ENGINE = PROJECT_ROOT / "models" / "trt" / "erax_nsfw_yolo11m_fp16_s512_b32.engine"
 YOLO26_TRT_ENGINE = PROJECT_ROOT / "models" / "trt" / "yolo26s-nsfw_v2_fp16_s640_b32.engine"
 DEFAULT_WHISPER_MODEL = "large-v3-turbo"
-DEFAULT_WHISPER_BATCH_SIZE = 16
-DEFAULT_WHISPER_BEAM_SIZE = 5
+DEFAULT_WHISPER_BATCH_SIZE = 32
+DEFAULT_WHISPER_BEAM_SIZE = 1
 
 
 def _load_yolo_detector(pt_path: Path, trt_path: Path, *, imgsz: int, prefer_b16_path: Path | None = None) -> tuple[YOLO, int]:
