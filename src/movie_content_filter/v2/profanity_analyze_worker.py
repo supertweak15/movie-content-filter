@@ -413,7 +413,20 @@ def _extract_center_channel_window_f32(movie_path: Path, win_s: float, win_e: fl
 
 
 def _collect_segment_hits(seg, *, time_offset: float, max_word_duration: float) -> list[dict]:
-    """Extract f-word hits from a Whisper segment (1/2/3-token merges + segment-text fallback)."""
+    """Extract f-word hits from a Whisper segment (1/2/3-token merges + segment-text fallback).
+
+    Filters out Whisper prompt-echo / repetition-loop hallucinations (e.g. 'fuuuuck, fuuuuck, ...'
+    during battle noise or music in Troy).
+    """
+    seg_text = str(getattr(seg, "text", "") or "")
+    seg_text_l = seg_text.lower()
+    if "warning: explicit audio" in seg_text_l or "containing swearing" in seg_text_l:
+        return []
+    comp_ratio = float(getattr(seg, "compression_ratio", 0.0) or 0.0)
+    no_speech = float(getattr(seg, "no_speech_prob", 0.0) or 0.0)
+    if comp_ratio > 2.4:
+        return []
+
     seg_hits: list[dict] = []
     words = seg.words or []
     i = 0
@@ -437,6 +450,9 @@ def _collect_segment_hits(seg, *, time_offset: float, max_word_duration: float) 
                     span_text = (word.word + words[i + 1].word + words[i + 2].word).strip()
                     step = 3
         if matched:
+            if "fuuu" in span_text.lower():
+                i += step
+                continue
             st = time_offset + float(word.start)
             en = min(time_offset + span_end, st + max_word_duration)
             seg_hits.append(
@@ -448,8 +464,11 @@ def _collect_segment_hits(seg, *, time_offset: float, max_word_duration: float) 
                 }
             )
         i += step
-    if not seg_hits and getattr(seg, "text", ""):
-        if any(is_f_word(tok) for tok in _SRT_WORD_RE.findall(str(seg.text))):
+    # Reject non-speech repetition loops (e.g. 4+ identical f-words in a single high no_speech_prob segment)
+    if no_speech > 0.75 and len(seg_hits) >= 3:
+        return []
+    if not seg_hits and seg_text and "fuuu" not in seg_text_l:
+        if any(is_f_word(tok) for tok in _SRT_WORD_RE.findall(seg_text)):
             st = time_offset + float(seg.start)
             en = min(time_offset + float(seg.end), st + max_word_duration)
             seg_hits.append(
@@ -607,6 +626,9 @@ def _transcribe_wav(
 
     emit("transcribing", 3.0, 0.0, f"Transcribing audio ({model_name}, batch={batch_size})")
 
+    # Do NOT pass a swearing-biased initial_prompt on the full-movie pass: on battle/music noise
+    # (e.g. Troy), greedy/batched Whisper can echo 'fuuuuck,' from initial_prompt at >0.90 confidence!
+    # Subtitle-guided rescue + burst rescue still catch every real missed f-word cleanly.
     segs, _ = model.transcribe(
         asr_wav,
         language="en",
@@ -614,7 +636,6 @@ def _transcribe_wav(
         beam_size=beam_size,
         word_timestamps=True,
         condition_on_previous_text=False,
-        initial_prompt="Warning: explicit audio containing swearing: fuck, fuuuuck, fucked, fucking, motherfucker.",
         vad_filter=True,
         vad_parameters=dict(threshold=0.1, min_speech_duration_ms=50, min_silence_duration_ms=200, speech_pad_ms=300),
     )

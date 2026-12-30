@@ -154,3 +154,43 @@ def test_is_f_word_rejects_faking_faker_but_keeps_real_variants() -> None:
         assert not is_f_word(innocent), f"Should not match innocent word: {innocent}"
     for profane in ("fuck", "fucking", "motherfucker", "fuk", "f*ck", "fck", "fack", "phuck", "effing"):
         assert is_f_word(profane), f"Should match profane word: {profane}"
+
+
+def test_collect_segment_hits_rejects_prompt_echo_and_repetition_loops() -> None:
+    from types import SimpleNamespace
+    from movie_content_filter.v2.profanity_analyze_worker import _collect_segment_hits
+
+    w = lambda txt, s, e: SimpleNamespace(word=txt, start=s, end=e, probability=0.93)
+    # Prompt-echo loop like Troy ('fuuuuck, fuuuuck, ...')
+    seg_echo = SimpleNamespace(
+        text="fuuuuck, fuuuuck, fuuuuck,",
+        start=3162.0,
+        end=3166.0,
+        compression_ratio=1.5,
+        no_speech_prob=0.1,
+        words=[w("fuuuuck,", 3162.6, 3163.2), w("fuuuuck,", 3165.3, 3165.6)],
+    )
+    assert _collect_segment_hits(seg_echo, time_offset=0.0, max_word_duration=1.2) == []
+
+    # High compression_ratio repetition loop
+    seg_loop = SimpleNamespace(
+        text="fuck fuck fuck fuck fuck fuck fuck",
+        start=10.0,
+        end=15.0,
+        compression_ratio=3.1,
+        no_speech_prob=0.1,
+        words=[w("fuck", 10.0 + i * 0.5, 10.3 + i * 0.5) for i in range(7)],
+    )
+    assert _collect_segment_hits(seg_loop, time_offset=0.0, max_word_duration=1.2) == []
+
+    # Normal real f-word still passes
+    seg_real = SimpleNamespace(
+        text="What the fuck is going on?",
+        start=20.0,
+        end=22.0,
+        compression_ratio=1.1,
+        no_speech_prob=0.05,
+        words=[w("What", 20.0, 20.2), w("the", 20.2, 20.4), w("fuck", 20.4, 20.8)],
+    )
+    hits = _collect_segment_hits(seg_real, time_offset=0.0, max_word_duration=1.2)
+    assert len(hits) == 1 and hits[0]["word"] == "fuck"
