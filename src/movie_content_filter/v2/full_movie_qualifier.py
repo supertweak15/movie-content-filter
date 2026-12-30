@@ -2329,8 +2329,8 @@ def run_full_movie_qualification(
                             # back to native source video dimensions (e.g. 3840x2160) so Phase 2
                             # VLM Prune (Qwen3-VL-4B/8B) & Gemma-3-12B draw boxes on the actual target!
                             _fh, _fw = frames[0].shape[:2]
-                            _src_w = int(getattr(movie, "width", 0) or _fw)
-                            _src_h = int(getattr(movie, "height", 0) or _fh)
+                            _src_w = int(getattr(identity, "width", 0) or _fw)
+                            _src_h = int(getattr(identity, "height", 0) or _fh)
                             if _fw > 0 and _fh > 0 and (_fw != _src_w or _fh != _src_h):
                                 _bx_sx = float(_src_w) / float(_fw)
                                 _bx_sy = float(_src_h) / float(_fh)
