@@ -73,6 +73,8 @@ def _run_phase1(args: argparse.Namespace) -> int:
     os.environ["SAFEVISION_SAM_BF16"] = "1"
     os.environ["SAFEVISION_AUTO_UPDATE_MODELS"] = "0"
     os.environ["SAFEVISION_ENABLE_VLM_GATE"] = "0"
+    os.environ.setdefault("HF_HUB_OFFLINE", "1")
+    os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
 
     from .full_movie_qualifier import (
         DEFAULT_WHISPER_BATCH_SIZE,
@@ -251,8 +253,8 @@ def _run_phase2(args: argparse.Namespace) -> int:
                 mmproj_path=mmp4,
                 n_gpu_layers=99,
                 offload_mmproj=True,
-                ctx_size=1536,
-                parallel=6,
+                ctx_size=1024,
+                parallel=8,
             ) as vlm4:
                 if rcb_all:
                     _write_worker_progress(
@@ -260,13 +262,13 @@ def _run_phase2(args: argparse.Namespace) -> int:
                         2,
                         "R_CB8x Fast Pre-Screen (4B)",
                         15.0,
-                        f"Pre-screening {len(rcb_all)} genitalia candidates with Qwen3-VL-4B",
+                        f"Pre-screening {len(rcb_all)} genitalia candidates with Qwen3-VL-4B (--parallel 8)",
                     )
                     rcb_escalated, rcb_4b_dropped = post_stage3_prescreen_genitalia_candidates_4b(
                         candidates=rcb_all,
                         vlm4=vlm4,
                         reader=reader,
-                        reject_min_conf=0.90,
+                        reject_min_conf=0.92,
                     )
                 _write_worker_progress(
                     qual_dir,
@@ -300,8 +302,8 @@ def _run_phase2(args: argparse.Namespace) -> int:
                 mmproj_path=mmp8,
                 n_gpu_layers=99,
                 offload_mmproj=True,
-                ctx_size=1280,
-                parallel=6,
+                ctx_size=1024,
+                parallel=8,
             ) as vlm8:
                 if hasattr(vlm8, "_ensure_started") and not vlm8._ensure_started():
                     raise RuntimeError("Qwen3-VL-8B llama-server failed to start in Phase 2 (aborting to prevent un-pruned FPs / missed genitalia)")
@@ -409,8 +411,8 @@ def _run_phase2(args: argparse.Namespace) -> int:
                 mmproj_path=mmp8,
                 n_gpu_layers=99,
                 offload_mmproj=True,
-                ctx_size=1280,
-                parallel=6,
+                ctx_size=1024,
+                parallel=8,
             ) as vlm:
                 _write_worker_progress(
                     qual_dir,

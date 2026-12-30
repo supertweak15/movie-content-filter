@@ -1538,7 +1538,7 @@ def post_stage3_verify_genitalia_candidates(
         out = cv2.cvtColor(cv2.merge([_clahe_gen.apply(l_ch), a_ch, b_ch]), cv2.COLOR_LAB2BGR)
         return cv2.LUT(out, _gamma_lut)
 
-    n_workers = max(1, min(getattr(vlm, "parallel", 1), 6))
+    n_workers = max(1, min(getattr(vlm, "parallel", 1), 8))
     if n_workers > 1 and len(candidates) > 1:
         vlm._ensure_started()
 
@@ -2165,8 +2165,9 @@ def post_stage3_prescreen_genitalia_candidates_4b(
         best = max(hits, key=lambda h: float(h.get("conf", 0.0)))
         best_conf = float(best.get("conf", 0.0))
         ts = float(best.get("timestamp_sec", cand.get("start_sec", 0.0)))
-        near_other = any(j != idx and abs(cand_times[j] - ts) <= 30.0 for j in range(len(cand_times)))
-        if best_conf >= 0.80 or near_other:
+        # Only auto-keep high-confidence (>=0.85) hits directly for 8B; let fast 4B (--parallel 8)
+        # pre-screen all <0.85 candidates (previously +-30s near_other bypassed 96% of 4B pre-screening!).
+        if best_conf >= 0.85:
             auto_keep.append((idx, cand))
             continue
         box = [float(x) for x in best.get("box", [0, 0, 10, 10])]
@@ -2182,7 +2183,7 @@ def post_stage3_prescreen_genitalia_candidates_4b(
         drop = (not v.strictly_exposed) and (not v.is_uncertain) and float(v.confidence) >= float(reject_min_conf)
         return idx, cand, (not drop)
 
-    workers = max(1, min(int(getattr(vlm4, "parallel", 1) or 1), 6, len(work))) if work else 1
+    workers = max(1, min(int(getattr(vlm4, "parallel", 1) or 1), 8, len(work))) if work else 1
     if workers > 1:
         vlm4._ensure_started()
         with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -2961,7 +2962,7 @@ def post_stage3_verify_and_blur_buttocks(
     sx = float(mask_w) / max(1.0, float(vid_w))
     sy = float(mask_h) / max(1.0, float(vid_h))
 
-    n_workers = max(1, min(getattr(vlm, "parallel", 1), 6))
+    n_workers = max(1, min(getattr(vlm, "parallel", 1), 8))
     if n_workers > 1 and len(events) > 1:
         vlm._ensure_started()
 
@@ -3364,7 +3365,7 @@ def post_stage3_targeted_vlm_recovery(
     # Overlap PyAV frame grab with concurrent llama-server VLM inference (eliminates serial prefetch + CLAHE stall!)
     # Full-frame dark-enhanced catches left/bottom-edge breasts (00:36:41, 00:36:51, 00:37:24);
     # dark center-torso zoom (luma < 55, unmasked frames only) catches barred breasts (00:03:47).
-    n_workers = max(1, min(getattr(vlm, "parallel", 1), 6))
+    n_workers = max(1, min(getattr(vlm, "parallel", 1), 8))
 
     def _run_zoom_item(
         ts_val: float,
@@ -3889,7 +3890,7 @@ def post_stage3_buttocks_triggered_vlm_ground(
     from concurrent.futures import ThreadPoolExecutor
 
     hits: list[dict[str, Any]] = []
-    n_workers = max(1, min(getattr(vlm, "parallel", 1), 6))
+    n_workers = max(1, min(getattr(vlm, "parallel", 1), 8))
     if n_workers > 1 and len(buttocks_ts) > 1:
         vlm._ensure_started()
 
@@ -4505,7 +4506,7 @@ def post_stage3_vlm_prune(
         if not vlm.is_available():
             con.close()
             return {"checked": 0, "vetoed": 0, "elapsed_sec": 0.0, "tracks": [], "error": "vlm_unavailable"}
-        n_workers = max(1, min(getattr(vlm, "parallel", 1), 6))
+        n_workers = max(1, min(getattr(vlm, "parallel", 1), 8))
         if n_workers > 1 and len(candidates) > 1:
             vlm._ensure_started()
 
