@@ -413,9 +413,9 @@ class FullLibraryOrchestrator:
         self.completed_durations: list[float] = []
         self._persistent_whisper: PersistentWhisperClient | None = None
         self._lock = threading.RLock()
-        self._deploy_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sv2-deploy")
+        self._deploy_pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="sv2-deploy")
         self._audio_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sv2-wav-prefetch")
-        self._pending_deploy_fut: Future[None] | None = None
+        self._pending_deploy_futs: list[Future[None]] = []
         self._bg_deploy_title: str = ""
         self._fatal_disk_error: InsufficientDiskSpaceError | None = None
         self._prefetched_wav_job_id: int | None = None
@@ -430,14 +430,25 @@ class FullLibraryOrchestrator:
                 pass
             self._persistent_whisper = None
 
+    def _await_deploy_slot(self, max_inflight: int = 4) -> None:
+        """Keep at most ``max_inflight`` background renders/deploys queued so GPU never stalls."""
+        self._pending_deploy_futs = [f for f in self._pending_deploy_futs if not f.done()]
+        while len(self._pending_deploy_futs) >= max_inflight:
+            oldest = self._pending_deploy_futs.pop(0)
+            oldest.result()
+        if self._fatal_disk_error is not None:
+            err = self._fatal_disk_error
+            self._fatal_disk_error = None
+            raise err
+
     def _await_pending_deploy(self) -> None:
-        fut = self._pending_deploy_fut
-        if fut is not None:
-            try:
+        futs = list(self._pending_deploy_futs)
+        self._pending_deploy_futs.clear()
+        try:
+            for fut in futs:
                 fut.result()
-            finally:
-                self._pending_deploy_fut = None
-                self._bg_deploy_title = ""
+        finally:
+            self._bg_deploy_title = ""
         if self._fatal_disk_error is not None:
             err = self._fatal_disk_error
             self._fatal_disk_error = None
@@ -1418,8 +1429,8 @@ class FullLibraryOrchestrator:
                     progress_cb=_on_render_progress,
                 )
 
-            # Drain any previous background deploy (at most 1 in-flight deploy for clean HDD/USB I/O)
-            self._await_pending_deploy()
+            # Allow up to 4 in-flight background CPU/HDD deploys (3 worker threads) so RTX 5070 never stalls!
+            self._await_deploy_slot(max_inflight=4)
             self._bg_deploy_title = title
 
             def _bg_finish_and_deploy() -> None:
@@ -1637,7 +1648,7 @@ class FullLibraryOrchestrator:
                         pass
                     self._bg_deploy_title = ""
 
-            self._pending_deploy_fut = self._deploy_pool.submit(_bg_finish_and_deploy)
+            self._pending_deploy_futs.append(self._deploy_pool.submit(_bg_finish_and_deploy))
             handed_off_to_bg = True
             self.emit_dashboard(
                 state="RUNNING",
