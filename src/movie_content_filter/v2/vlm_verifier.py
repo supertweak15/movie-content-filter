@@ -2889,7 +2889,11 @@ def _sam_nvof_buttocks_masks_for_event(
             else:
                 pm_small = pm > 0
             if np.any(pm_small):
-                out[fi_win_start + li] = pm_small
+                # Convert SAM body-contour silhouette to a clean rectangular box (no body outline)
+                ys, xs = np.where(pm_small)
+                rect = np.zeros((mask_h, mask_w), dtype=np.bool_)
+                rect[int(ys.min()) : int(ys.max()) + 1, int(xs.min()) : int(xs.max()) + 1] = True
+                out[fi_win_start + li] = rect
     return out
 
 
