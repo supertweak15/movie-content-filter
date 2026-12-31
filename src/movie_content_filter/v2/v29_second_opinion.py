@@ -843,7 +843,7 @@ _GEMMA_CLEAVAGE_SYSTEM_PROMPT = (
     '{"visible_nipple_or_areola": boolean, "is_clothed_cleavage_or_non_nude": boolean, '
     '"is_shirtless_male": boolean, "confidence": float_0_to_1, "reason": "short phrase"}. '
     "CRITICAL RULES:\n"
-    "1. visible_nipple_or_areola is TRUE if an actual bare female nipple/areola or fully unclothed bare female breast is physically visible inside the red box — INCLUDING wardrobe slips where a dress, top, bra, or lacy neckline is right next to the breast but the nipple/areola is peeking out past the fabric edge!\n"
+    "1. visible_nipple_or_areola is TRUE if an actual bare female nipple/areola or fully unclothed bare female breast is physically visible inside the red box — INCLUDING bare breasts with only tiny nipple pasties/tassels, bare breasts exposed above a cupless/shelf bra or underwire strap, bare breasts with a feather boa or prop held below them, and wardrobe slips where a dress, top, bra, or lacy neckline is right next to the breast but the nipple/areola is peeking out past the fabric edge!\n"
     "2. Plunging necklines, Renaissance/period gowns, corsets, low-cut dresses, bikinis, bras, and upper-chest cleavage ONLY where the nipple/areola is completely covered by fabric MUST have visible_nipple_or_areola=false and is_clothed_cleavage_or_non_nude=true.\n"
     "3. Bare shirtless men MUST have visible_nipple_or_areola=false and is_shirtless_male=true.\n"
     "4. If genuinely blurry/dark/ambiguous, set confidence <= 0.70."
@@ -1167,11 +1167,24 @@ def post_stage3_gemma12b_second_opinion(
             # where the nipple is clipped by the frame edge!); require explicit clothing/fabric or male chest!
             if near_active and not (all_explicit_clothing or all_shirtless_male):
                 continue
-            # Protect very high-confidence multi-frame Stage 3 bare-nipple tracks (>=0.85 conf & >=20 dets,
-            # e.g. No Way Out topless bar scenes at 21:55-22:16) from 0.90 Gemma cleavage false vetoes
-            # (e.g. string/shadow edge described as "fabric edge"): require >=0.95 certainty on those!
+            # Protect very high-confidence or multi-frame Stage 3 bare-nipple tracks, OR tracks co-occurring
+            # on the exact same dense topless shot (>=8 other NIPPLE_EXPOSED dets within +-2.5s, e.g. Wolf of
+            # Wall Street 38:36-38:37 fast-panning topless parade with shelf-bras/pasties/feather boas) from
+            # 0.90 Gemma cleavage false vetoes: require >=0.95 certainty on those while keeping 0.90 on isolated
+            # clothed/bra/underwear cutaways (e.g. No Way Out 21:50, Obsession 01:11-01:19).
             seg_max_conf = max(float(r[4]) for r in seg)
-            is_very_strong_nipple = seg_max_conf >= 0.85 and len(seg) >= 20
+            seg_tids = {r[9] for r in seg if r[9] is not None}
+            other_nipple_nearby = sum(
+                1
+                for r_o in det_rows
+                if (seg_t0 - 2.5) <= float(r_o[2]) <= (seg_t1 + 2.5)
+                and (r_o[9] is None or r_o[9] not in seg_tids)
+            )
+            is_very_strong_nipple = (
+                (seg_max_conf >= 0.85 and len(seg) >= 20)
+                or (near_active and (seg_max_conf >= 0.85 or len(seg) >= 15))
+                or (other_nipple_nearby >= 8)
+            )
             # When Gemma explicitly sees clothing/fabric/bra/underwear on EVERY sampled frame, allow
             # standard cleavage_veto_min_conf (0.90) even inside +-20s (Gemma outputs 0.90 for clear
             # bras/lingerie like We're the Millers 01:16-01:18; non-clothing frames stay at 0.95).

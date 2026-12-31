@@ -5014,7 +5014,9 @@ def seal_blur_event_tails_cut_aware(
             sk = _sig(fk)
             corr = float(cv2.compareHist(s0[0], sk[0], cv2.HISTCMP_CORREL))
             mad = float(np.mean(np.abs(s0[1] - sk[1])))
-            if corr < 0.72 or mad > 28.0:
+            # Pan-invariant cut check: fast camera pans in the same room keep high HSV corr (>=0.86)
+            # even when pixel MAD > 28; hard scene cuts drop corr (<0.70) or drop both (corr<0.86 & mad>28).
+            if corr < 0.70 or (corr < 0.86 and mad > 28.0):
                 cut_k = k
                 break
         if cut_k is not None and cut_k > 1:
@@ -5092,7 +5094,7 @@ def seal_blur_event_tails_cut_aware(
             st_t = _sig(fr_t)
             corr_t = float(cv2.compareHist(sp[0], st_t[0], cv2.HISTCMP_CORREL))
             mad_t = float(np.mean(np.abs(sp[1] - st_t[1])))
-            if corr_t < 0.78 or mad_t > 22.0:
+            if corr_t < 0.75 or (corr_t < 0.86 and mad_t > 24.0):
                 break
             m_cur = updated_masks.get(fi_t)
             if m_cur is None:
