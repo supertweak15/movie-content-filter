@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     SafeVision 2.0 Live Production Dashboard (PowerShell 7).
     Reads actual checkpoints and telemetry from dashboard-telemetry.json,
@@ -189,13 +189,18 @@ print(json.dumps({
                     $idx++
                     $ttl = "$($hr[0])"
                     if ($ttl.Length -gt 38) { $ttl = $ttl.Substring(0, 35) + '...' }
-                    $mode = "$($hr[1])"
+                    $mode = switch ("$($hr[1])") {
+                        'BOTH'           { 'B&M' }
+                        'BLUR_ONLY'      { 'B' }
+                        'PROFANITY_ONLY' { 'M' }
+                        default          { '-' }
+                    }
                     $sec = [double]($hr[2])
                     $sumSec += $sec
                     $bStr = if ($null -eq $hr[3]) { '   -' } elseif ([int]$hr[3] -eq 0) { '   -' } else { ('{0,4}' -f [int]$hr[3]) }
                     $mStr = if ($null -eq $hr[4]) { '    -' } elseif ([int]$hr[4] -eq 0) { '    -' } else { ('{0,5}' -f [int]$hr[4]) }
                     $minStr = ('{0,5:N1} min' -f ($sec / 60.0))
-                    $completedLines += (' {0,4}. {1,-38} | {2,-14} | {3} | {4} | {5}' -f $idx, $ttl, $mode, $bStr, $mStr, $minStr)
+                    $completedLines += (' {0,4}. {1,-38} | {2,-3} | {3} | {4} | {5}' -f $idx, $ttl, $mode, $bStr, $mStr, $minStr)
                 }
                 if ($idx -gt 0) {
                     $avgMinText = ('Avg: {0:N1} min' -f (($sumSec / $idx) / 60.0))
@@ -299,12 +304,12 @@ print(json.dumps({
     Write-Host '==========================================================================' -ForegroundColor Cyan
     if ($completedLines.Count -gt 0) {
         Write-Host (" Processed Items (1 to {0}) — {1} | {2}" -f $completedLines.Count, $avgMinText, $totalsText) -ForegroundColor Cyan
-        Write-Host '-----------------------------------------------------------------------------------------' -ForegroundColor DarkGray
-        Write-Host '    #  Title                                  | Mode           | Blurs | Mutes |     Time' -ForegroundColor Gray
-        Write-Host '-----------------------------------------------------------------------------------------' -ForegroundColor DarkGray
+        Write-Host '------------------------------------------------------------------------------' -ForegroundColor DarkGray
+        Write-Host '    #  Title                                  | Typ | Blur | Mutes |     Time' -ForegroundColor Gray
+        Write-Host '------------------------------------------------------------------------------' -ForegroundColor DarkGray
         foreach ($cl in $completedLines) {
             Write-Host $cl -ForegroundColor White
         }
-        Write-Host '=========================================================================================' -ForegroundColor Cyan
+        Write-Host '==============================================================================' -ForegroundColor Cyan
     }
 }
