@@ -147,6 +147,16 @@ _RCB_GORE_CLOTHED_FP_RE = re.compile(
     r"|newspaper|magazine|poster|wall\s+painting)\b",
     re.IGNORECASE,
 )
+_RCB_CLOTHED_LOWER_FP_RE = re.compile(
+    r"\b(?:in\s+a\s+(?:[a-z-]+\s+){0,2}(?:tank\s+top|shirt|t-shirt)\s+and\s+(?:[a-z-]+\s+){0,2}(?:shorts|pants|trousers|jeans)"
+    r"|wearing\s+(?:a\s+)?(?:[a-z-]+\s+){0,2}(?:shorts|pants|trousers|jeans|underwear|briefs|boxers)"
+    r"|(?:object|item|cloth|fabric|rag|tool|weapon)\s+near\s+(?:his|her|their)\s+(?:groin|crotch))\b",
+    re.IGNORECASE,
+)
+_RCB_EXPOSED_GEN_OVERRIDE_RE = re.compile(
+    r"\b(?:pulled\s+down|bare\s+(?:penis|vulva|genitalia)|exposed\s+(?:penis|vulva|genitalia))\b",
+    re.IGNORECASE,
+)
 _ANIMAL_NONHUMAN_RE = re.compile(
     r"\b(?:horse|horses|equine|animal|animals|dog|dogs|cow|cows|cattle|deer|goat|sheep|pig|pigs|statue|sculpture|mannequin)\b",
     re.IGNORECASE,
@@ -1572,6 +1582,7 @@ def post_stage3_verify_genitalia_candidates(
             )
             if (
                 is_full_gore_fp
+                or (_RCB_CLOTHED_LOWER_FP_RE.search(g_desc) and not _RCB_EXPOSED_GEN_OVERRIDE_RE.search(g_desc))
                 or (_GENITALIA_UPPER_BODY_FP_RE.search(g_desc) and not _GENITALIA_LOWER_BODY_GUARD_RE.search(g_desc))
                 or _SWIMWEAR_CONTRADICTION_RE.search(g_desc)
                 or bool(re.search(r"\bindistinct\s+(?:genital|area|shape|figure)\b", g_desc, re.IGNORECASE))
@@ -3463,10 +3474,12 @@ def post_stage3_targeted_vlm_recovery(
             else:
                 if (not ver.strictly_exposed) or ver.confidence < 0.78:
                     continue
-                # Reject explicit clothed-top/bra/bloodied-top Zoom8B hallucinations unconditionally
-                # (e.g. Gone Girl 00:43:02 "in a dark top", 02:05:08-25 "in a bloodied top" / "wearing a black bra and panties")
+                # Reject explicit clothed-top/bra/bloodied-top or non-anatomical object-near-groin Zoom8B hallucinations
+                # (e.g. Gone Girl 00:43:02 "in a dark top", Memories of Murder 01:13:23 "red object near his groin")
                 if _ZOOM_CLOTHED_TOP_FP_RE.search(desc_str) or (
                     _RCB_GORE_CLOTHED_FP_RE.search(desc_str) and not _RCB_MORGUE_OVERRIDE_RE.search(desc_str)
+                ) or (
+                    _RCB_CLOTHED_LOWER_FP_RE.search(desc_str) and not _RCB_EXPOSED_GEN_OVERRIDE_RE.search(desc_str)
                 ):
                     continue
                 # Reject bare-back/shoulders descriptions that don't mention breasts/nipples/genitalia
