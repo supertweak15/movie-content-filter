@@ -1167,8 +1167,10 @@ class FullLibraryOrchestrator:
                     latest_action=f"Reused existing cache run {run_id[:10]} for {title}",
                 )
             else:
-                # 2. Check embedded subtitles for PROFANITY_ONLY candidates before spinning up Whisper
-                if run_prof and not run_blur:
+                # 2. Check embedded subtitles for non-R / non-TV-MA PROFANITY_ONLY candidates before spinning up Whisper
+                # (for R / NC-17 / TV-MA we always run faster-whisper directly, so skip the wasted full-file ffmpeg sub scan!)
+                norm_r = str(row["content_rating"]).upper().replace("-", "").strip()
+                if run_prof and not run_blur and norm_r not in {"R", "NC17", "TVMA"}:
                     self.emit_dashboard(
                         state="RUNNING",
                         stage="Pre-Checking Embedded Subtitles for F-Words",
@@ -1178,28 +1180,24 @@ class FullLibraryOrchestrator:
                     )
                     emb_sub = scan_subtitles_for_f_words(file_path, check_embedded=True)
                     if emb_sub.scanned and emb_sub.f_word_count == 0:
-                        # Double check: only trust embedded subtitles for clean skip on non-R/non-TV-MA items
-                        # (for R / TV-MA, let faster-whisper verify audio directly so censored subtitles never slip past!)
-                        norm_r = str(row["content_rating"]).upper().replace("-", "").strip()
-                        if norm_r not in {"R", "NC17", "TVMA"}:
-                            with self._lock, self._conn:
-                                self._conn.execute(
-                                    "UPDATE full_library_jobs SET status='SKIPPED', reason=?, elapsed_seconds=?, updated_utc=? WHERE job_id=?",
-                                    (
-                                        f"Embedded subtitle verified 0 f-words ({emb_sub.source}) and no Moderate/Severe nudity",
-                                        round(time.perf_counter() - t_job, 2),
-                                        utc_now_iso(),
-                                        job_id,
-                                    ),
-                                )
-                            self.emit_dashboard(
-                                state="RUNNING",
-                                stage="Skipped (0 F-Words)",
-                                current_item=title,
-                                current_item_pct=100.0,
-                                latest_action=f"Skipped {title}: 0 f-words in {emb_sub.source}",
+                        with self._lock, self._conn:
+                            self._conn.execute(
+                                "UPDATE full_library_jobs SET status='SKIPPED', reason=?, elapsed_seconds=?, updated_utc=? WHERE job_id=?",
+                                (
+                                    f"Embedded subtitle verified 0 f-words ({emb_sub.source}) and no Moderate/Severe nudity",
+                                    round(time.perf_counter() - t_job, 2),
+                                    utc_now_iso(),
+                                    job_id,
+                                ),
                             )
-                            return
+                        self.emit_dashboard(
+                            state="RUNNING",
+                            stage="Skipped (0 F-Words)",
+                            current_item=title,
+                            current_item_pct=100.0,
+                            latest_action=f"Skipped {title}: 0 f-words in {emb_sub.source}",
+                        )
+                        return
 
                 # 3. Run C4_fp_filtered Analyze-Once in PRODUCTION mode!
                 qual_dir = cache_db_path.parent
