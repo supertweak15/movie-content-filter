@@ -90,20 +90,9 @@ n_clean = 0
 
 def _resolve_counts(cdb_str, dep_str):
     blurs, mutes = None, None
-    # 1. Fast path: full-movie-qualification-report.json (exact synced blur scene count & profanity count)
-    if cdb_str:
-        rep = pathlib.Path(cdb_str).parent / 'full-movie-qualification-report.json'
-        if rep.is_file():
-            try:
-                rj = json.loads(rep.read_text(encoding='utf-8'))
-                if 'total_blur_events' in rj:
-                    blurs = int(rj['total_blur_events'] or 0)
-                if 'total_profanity_events' in rj:
-                    mutes = int(rj['total_profanity_events'] or 0)
-            except Exception:
-                pass
-    # 2. Fallback for blur scenes: count numbered lines in *Blur Timestamps*.txt next to deployed file
-    if blurs is None and dep_str:
+    # 1. Ground truth for blur scenes: count numbered lines in *Blur Timestamps*.txt next to deployed file
+    # (always matches final post-VLM-prune scenes even on older movies whose report.json predated Phase-2 sync!)
+    if dep_str:
         dep_p = pathlib.Path(dep_str)
         if dep_p.parent.is_dir():
             for txt in dep_p.parent.glob('*Blur Timestamps*.txt'):
@@ -113,6 +102,18 @@ def _resolve_counts(cdb_str, dep_str):
                     break
                 except Exception:
                     pass
+    # 2. Fast path for profanity mutes (and fallback for blurs if no Blur Timestamps.txt)
+    if cdb_str:
+        rep = pathlib.Path(cdb_str).parent / 'full-movie-qualification-report.json'
+        if rep.is_file():
+            try:
+                rj = json.loads(rep.read_text(encoding='utf-8'))
+                if blurs is None and 'total_blur_events' in rj:
+                    blurs = int(rj['total_blur_events'] or 0)
+                if 'total_profanity_events' in rj:
+                    mutes = int(rj['total_profanity_events'] or 0)
+            except Exception:
+                pass
     # 3. Fallback: read directly from per-movie SQLite cache if present
     if (blurs is None or mutes is None) and cdb_str and pathlib.Path(cdb_str).is_file():
         try:
