@@ -209,7 +209,7 @@ def run_tiled_pass(
             prev_t_thumb = th
             prev_t_fi = fi
             continue
-        if prev_t_thumb is not None and (fi - prev_t_fi) <= (stride * 2) and frame_motion < 2.4:
+        if prev_t_thumb is not None and (fi - prev_t_fi) <= (stride * 2) and frame_motion < 3.2:
             tiled_static_follow.setdefault(prev_t_fi, []).append(fi)
         else:
             prev_t_thumb = th
@@ -296,7 +296,7 @@ def run_tiled_pass(
                 is_static_dup = (
                     prev_zoom_thumb is not None
                     and (fi - prev_zoom_fi) <= (raw_stride * 3)
-                    and z_motion < 2.6
+                    and z_motion < 3.5
                 )
                 if is_static_dup:
                     zoom_static_follow.setdefault(prev_zoom_fi, []).append(fi)

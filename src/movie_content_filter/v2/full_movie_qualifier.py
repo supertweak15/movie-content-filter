@@ -114,10 +114,13 @@ PROFANITY_PYTHON = (
     else (_LEGACY_PROFANITY_PY if _LEGACY_PROFANITY_PY.is_file() else Path(sys.executable))
 )
 PROFANITY_WORKER = PROJECT_ROOT / "src" / "movie_content_filter" / "v2" / "profanity_analyze_worker.py"
-ERAX_TRT_ENGINE_B16 = PROJECT_ROOT / "models" / "trt" / "erax_nsfw_yolo11m_fp16_s512_b16.engine"
-YOLO26_TRT_ENGINE_B16 = PROJECT_ROOT / "models" / "trt" / "yolo26s-nsfw_v2_fp16_s640_b16.engine"
-ERAX_TRT_ENGINE = PROJECT_ROOT / "models" / "trt" / "erax_nsfw_yolo11m_fp16_s512_b32.engine"
-YOLO26_TRT_ENGINE = PROJECT_ROOT / "models" / "trt" / "yolo26s-nsfw_v2_fp16_s640_b32.engine"
+from .cache import resolve_models_root
+
+MODELS_ROOT = resolve_models_root(PROJECT_ROOT)
+ERAX_TRT_ENGINE_B16 = MODELS_ROOT / "trt" / "erax_nsfw_yolo11m_fp16_s512_b16.engine"
+YOLO26_TRT_ENGINE_B16 = MODELS_ROOT / "trt" / "yolo26s-nsfw_v2_fp16_s640_b16.engine"
+ERAX_TRT_ENGINE = MODELS_ROOT / "trt" / "erax_nsfw_yolo11m_fp16_s512_b32.engine"
+YOLO26_TRT_ENGINE = MODELS_ROOT / "trt" / "yolo26s-nsfw_v2_fp16_s640_b32.engine"
 DEFAULT_WHISPER_MODEL = "large-v3-turbo"
 DEFAULT_WHISPER_BATCH_SIZE = 32
 DEFAULT_WHISPER_BEAM_SIZE = 1
@@ -1870,6 +1873,7 @@ def run_full_movie_qualification(
     whisper_beam_size: int = DEFAULT_WHISPER_BEAM_SIZE,
     persistent_whisper: PersistentWhisperClient | None = None,
     prefetched_wav_path: Path | None = None,
+    cache_db_override: Path | None = None,
 ) -> dict[str, Any]:
     """Run SafeVision 2.0 Analyze-Once in any selective mode: BOTH, PROFANITY_ONLY, BLUR_ONLY, or SKIP.
 
@@ -1981,7 +1985,7 @@ def run_full_movie_qualification(
             except Exception:
                 pass
 
-    cache_db = qual_dir / "safevision-v2-metadata.sqlite"
+    cache_db = Path(cache_db_override) if cache_db_override is not None else (qual_dir / "safevision-v2-metadata.sqlite")
     stage_seconds: dict[str, float] = {}
 
     try:
@@ -2200,7 +2204,7 @@ def run_full_movie_qualification(
             target_h = max(32, (round(proxy_h * 0.20) // 16) * 16)
             nvof = HardwareNvofEngine(target_w, target_h, smoothing="none")
             verifier_640m = NudeNet640mVerifier()
-            felldude_path = PROJECT_ROOT / "models" / "felldude" / "felldude-yolo11-nsfw-customclasses.pt"
+            felldude_path = resolve_models_root(PROJECT_ROOT) / "felldude" / "felldude-yolo11-nsfw-customclasses.pt"
             felldude_model = YOLO(str(felldude_path)) if felldude_path.is_file() else None
             clip_verifier: ClipSemanticVerifier | None = None
             if enable_clip_male_veto or enable_clip_screen_recovery:

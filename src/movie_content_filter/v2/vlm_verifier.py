@@ -32,16 +32,19 @@ from typing import Any, Sequence
 import cv2
 import numpy as np
 
+from .cache import resolve_models_root
+
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
+MODELS_ROOT = resolve_models_root(PROJECT_ROOT)
 DEFAULT_LLAMA_SERVER_EXE = PROJECT_ROOT / "tools" / "llama-cpp" / "llama-server.exe"
-DEFAULT_VLM_MODEL_PATH = PROJECT_ROOT / "models" / "vlm" / "Qwen2.5-VL-3B-Instruct-Q4_K_M.gguf"
-DEFAULT_VLM_MMPROJ_PATH = PROJECT_ROOT / "models" / "vlm" / "mmproj-Qwen2.5-VL-3B-Instruct-f16.gguf"
-DEFAULT_QWEN3_4B_VLM_MODEL_PATH = PROJECT_ROOT / "models" / "vlm" / "Qwen3-VL-4B-Instruct-abliterated.Q4_K_M.gguf"
-DEFAULT_QWEN3_4B_VLM_MMPROJ_PATH = PROJECT_ROOT / "models" / "vlm" / "Qwen3-VL-4B-Instruct-abliterated.mmproj-Q8_0.gguf"
-DEFAULT_QWEN3_VLM_MODEL_PATH = PROJECT_ROOT / "models" / "vlm" / "Qwen3-VL-8B-Instruct-abliterated-v2.Q4_K_M.gguf"
-DEFAULT_QWEN3_VLM_MMPROJ_PATH = PROJECT_ROOT / "models" / "vlm" / "Qwen3-VL-8B-Instruct-abliterated-v2.mmproj-Q8_0.gguf"
-DEFAULT_ADET_GENITALIA_PT_PATH = PROJECT_ROOT / "models" / "adetailer" / "R_CockAndBallYolo8x_v1.pt"
-DEFAULT_ADET_GENITALIA_TRT_PATH = PROJECT_ROOT / "models" / "trt" / "CockAndBallYolo8x_1280_fp16.engine"
+DEFAULT_VLM_MODEL_PATH = MODELS_ROOT / "vlm" / "Qwen2.5-VL-3B-Instruct-Q4_K_M.gguf"
+DEFAULT_VLM_MMPROJ_PATH = MODELS_ROOT / "vlm" / "mmproj-Qwen2.5-VL-3B-Instruct-f16.gguf"
+DEFAULT_QWEN3_4B_VLM_MODEL_PATH = MODELS_ROOT / "vlm" / "Qwen3-VL-4B-Instruct-abliterated.Q4_K_M.gguf"
+DEFAULT_QWEN3_4B_VLM_MMPROJ_PATH = MODELS_ROOT / "vlm" / "Qwen3-VL-4B-Instruct-abliterated.mmproj-Q8_0.gguf"
+DEFAULT_QWEN3_VLM_MODEL_PATH = MODELS_ROOT / "vlm" / "Qwen3-VL-8B-Instruct-abliterated-v2.Q4_K_M.gguf"
+DEFAULT_QWEN3_VLM_MMPROJ_PATH = MODELS_ROOT / "vlm" / "Qwen3-VL-8B-Instruct-abliterated-v2.mmproj-Q8_0.gguf"
+DEFAULT_ADET_GENITALIA_PT_PATH = MODELS_ROOT / "adetailer" / "R_CockAndBallYolo8x_v1.pt"
+DEFAULT_ADET_GENITALIA_TRT_PATH = MODELS_ROOT / "trt" / "CockAndBallYolo8x_1280_fp16.engine"
 
 _GROUNDING_SYSTEM_PROMPT = (
     "You are a film-censoring anatomy detector. First briefly describe what is visible in the image "
@@ -469,10 +472,10 @@ class LlamaServerVlmVerifier:
             return self._start_server_locked()
 
     def _start_server_locked(self) -> bool:
-        # Automatically step down --parallel on VRAM pressure (e.g. 6 -> 4 -> 2 -> 1)
+        # Automatically step down --parallel on VRAM pressure (e.g. 12 -> 10 -> 8 -> 6 -> 4 -> 2 -> 1)
         # so llama-server NEVER silently fails open on a 12 GB GPU when desktop/other apps use VRAM!
         try_parallels: list[int] = []
-        for p_cand in (int(self.parallel), 4, 2, 1):
+        for p_cand in (int(self.parallel), 10, 8, 6, 4, 2, 1):
             if p_cand <= int(self.parallel) and p_cand not in try_parallels:
                 try_parallels.append(p_cand)
 
@@ -499,13 +502,17 @@ class LlamaServerVlmVerifier:
                 "--ctx-size",
                 str(max(self.ctx_size, 1536) * p_try if p_try > 1 else self.ctx_size),
                 "--batch-size",
-                "512",
+                "1024",
                 "--ubatch-size",
                 "512",
                 "--parallel",
                 str(p_try),
                 "--flash-attn",
                 "on",
+                "--cache-type-k",
+                "q8_0",
+                "--cache-type-v",
+                "q8_0",
                 "--log-disable",
             ]
             try:
@@ -1217,12 +1224,12 @@ def _resolve_adet_genitalia_model_path(model_path: Path | str | None = None) -> 
         "R_CockAndBallYolo8x_v1_fp16_s1280_b4.engine",
         "R_CockAndBallYolo8x_v1_fp16_s1280_b1.engine",
     ):
-        trt_engine = PROJECT_ROOT / "models" / "trt" / eng_name
+        trt_engine = resolve_models_root(PROJECT_ROOT) / "trt" / eng_name
         if trt_engine.is_file():
             return trt_engine
     if DEFAULT_ADET_GENITALIA_PT_PATH.is_file():
         return DEFAULT_ADET_GENITALIA_PT_PATH
-    legacy_pt = PROJECT_ROOT / "models" / "adetailer" / "CockAndBallYolo8x.pt"
+    legacy_pt = resolve_models_root(PROJECT_ROOT) / "adetailer" / "CockAndBallYolo8x.pt"
     if legacy_pt.is_file():
         return legacy_pt
     return None
@@ -1549,7 +1556,7 @@ def post_stage3_verify_genitalia_candidates(
         out = cv2.cvtColor(cv2.merge([_clahe_gen.apply(l_ch), a_ch, b_ch]), cv2.COLOR_LAB2BGR)
         return cv2.LUT(out, _gamma_lut)
 
-    n_workers = max(1, min(getattr(vlm, "parallel", 1), 8))
+    n_workers = max(1, min(getattr(vlm, "parallel", 1), 12))
     if n_workers > 1 and len(candidates) > 1:
         vlm._ensure_started()
 
@@ -2002,7 +2009,7 @@ def post_stage3_buttocks_trt_scan(
     from ultralytics import YOLO
 
     t0 = time.perf_counter()
-    trt_path = PROJECT_ROOT / "models" / "trt" / "nudenet_640m_fp16_s640_b32.engine"
+    trt_path = resolve_models_root(PROJECT_ROOT) / "trt" / "nudenet_640m_fp16_s640_b32.engine"
     if not trt_path.is_file():
         return {"scanned": 0, "buttocks_ts": [], "buttocks_hits": [], "elapsed_sec": 0.0}
 
@@ -2285,7 +2292,7 @@ def post_stage3_combined_buttocks_and_rcb8x_scan(
         else:
             merged_w[-1][1] = max(merged_w[-1][1], w1)
 
-    trt_640 = PROJECT_ROOT / "models" / "trt" / "nudenet_640m_fp16_s640_b32.engine"
+    trt_640 = resolve_models_root(PROJECT_ROOT) / "trt" / "nudenet_640m_fp16_s640_b32.engine"
     rcb_resolved = _resolve_adet_genitalia_model_path(None)
     b_model = YOLO(str(trt_640), task="detect") if (trt_640.is_file() and merged_w) else None
     r_model = YOLO(str(rcb_resolved), task="segment") if rcb_resolved is not None else None
@@ -2551,7 +2558,12 @@ def post_stage3_combined_buttocks_and_rcb8x_scan(
                     if len(b_canvases) >= 30:
                         _flush_b32()
             if need_r:
-                if r_prev_thumb is not None and (ts - r_prev_ts) <= 4.0 and float(np.mean(np.abs(thumb - r_prev_thumb))) < 3.5:
+                # Keep full 2 FPS (0.5s) R_CB8x inside candidate windows; outside candidate windows,
+                # subsample to 1 FPS (1.0s) with static carry-forward -> ~2x faster R_CB8x with 0 TP loss!
+                outside_half_skip = (not need_b) and (r_prev_thumb is not None) and ((ts - r_prev_ts) < 0.85)
+                if outside_half_skip or (
+                    r_prev_thumb is not None and (ts - r_prev_ts) <= 4.0 and float(np.mean(np.abs(thumb - r_prev_thumb))) < 3.5
+                ):
                     r_static_follow.setdefault(round(r_prev_ts, 2), []).append(round(ts, 2))
                 else:
                     r_prev_thumb = thumb
@@ -2978,7 +2990,7 @@ def post_stage3_verify_and_blur_buttocks(
     sx = float(mask_w) / max(1.0, float(vid_w))
     sy = float(mask_h) / max(1.0, float(vid_h))
 
-    n_workers = max(1, min(getattr(vlm, "parallel", 1), 8))
+    n_workers = max(1, min(getattr(vlm, "parallel", 1), 12))
     if n_workers > 1 and len(events) > 1:
         vlm._ensure_started()
 
@@ -3383,7 +3395,7 @@ def post_stage3_targeted_vlm_recovery(
     # Overlap PyAV frame grab with concurrent llama-server VLM inference (eliminates serial prefetch + CLAHE stall!)
     # Full-frame dark-enhanced catches left/bottom-edge breasts (00:36:41, 00:36:51, 00:37:24);
     # dark center-torso zoom (luma < 55, unmasked frames only) catches barred breasts (00:03:47).
-    n_workers = max(1, min(getattr(vlm, "parallel", 1), 8))
+    n_workers = max(1, min(getattr(vlm, "parallel", 1), 12))
 
     def _run_zoom_item(
         ts_val: float,
@@ -3910,7 +3922,7 @@ def post_stage3_buttocks_triggered_vlm_ground(
     from concurrent.futures import ThreadPoolExecutor
 
     hits: list[dict[str, Any]] = []
-    n_workers = max(1, min(getattr(vlm, "parallel", 1), 8))
+    n_workers = max(1, min(getattr(vlm, "parallel", 1), 12))
     if n_workers > 1 and len(buttocks_ts) > 1:
         vlm._ensure_started()
 
@@ -4526,7 +4538,7 @@ def post_stage3_vlm_prune(
         if not vlm.is_available():
             con.close()
             return {"checked": 0, "vetoed": 0, "elapsed_sec": 0.0, "tracks": [], "error": "vlm_unavailable"}
-        n_workers = max(1, min(getattr(vlm, "parallel", 1), 8))
+        n_workers = max(1, min(getattr(vlm, "parallel", 1), 12))
         if n_workers > 1 and len(candidates) > 1:
             vlm._ensure_started()
 

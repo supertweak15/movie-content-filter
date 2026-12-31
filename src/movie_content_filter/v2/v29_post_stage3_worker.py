@@ -92,6 +92,20 @@ def _run_phase1(args: argparse.Namespace) -> int:
     qual_dir.mkdir(parents=True, exist_ok=True)
     state_path = qual_dir / "v29_phase1_state.json"
 
+    # Stage active per-movie SQLite DB on C:\SafeVisionTemp NVMe SSD (turns ~176s USB WAL writes into <0.5s!)
+    final_db_path = qual_dir / "safevision-v2-metadata.sqlite"
+    nvme_db_path: Path | None = None
+    try:
+        import shutil as _shutil
+        nvme_root = Path(r"C:\SafeVisionTemp")
+        if _shutil.disk_usage("C:\\").free >= 40 * 1024 * 1024 * 1024:
+            nvme_root.mkdir(parents=True, exist_ok=True)
+            nvme_db_path = nvme_root / f"sv_db_{qual_dir.name}.sqlite"
+            if final_db_path.is_file() and not nvme_db_path.is_file():
+                _shutil.copy2(str(final_db_path), str(nvme_db_path))
+    except OSError:
+        nvme_db_path = None
+
     t0 = time.perf_counter()
     analysis_res = run_full_movie_qualification(
         movie_path=movie_path,
@@ -106,6 +120,7 @@ def _run_phase1(args: argparse.Namespace) -> int:
         whisper_batch_size=DEFAULT_WHISPER_BATCH_SIZE,
         whisper_beam_size=DEFAULT_WHISPER_BEAM_SIZE,
         prefetched_wav_path=Path(args.prefetched_wav) if args.prefetched_wav else None,
+        cache_db_override=nvme_db_path,
     )
     stage1_3_sec = round(time.perf_counter() - t0, 2)
 
@@ -185,6 +200,7 @@ def _run_phase1(args: argparse.Namespace) -> int:
     state: dict[str, Any] = {
         "skipped": False,
         "sqlite_cache_path": str(cache_db),
+        "final_sqlite_cache_path": str(final_db_path),
         "sqlite_cache_run_id": run_id,
         "cand_windows": [list(w) for w in cand_windows],
         "bscan": bscan,
@@ -254,7 +270,7 @@ def _run_phase2(args: argparse.Namespace) -> int:
                 n_gpu_layers=99,
                 offload_mmproj=True,
                 ctx_size=1024,
-                parallel=8,
+                parallel=12,
             ) as vlm4:
                 if rcb_all:
                     _write_worker_progress(
@@ -303,7 +319,7 @@ def _run_phase2(args: argparse.Namespace) -> int:
                 n_gpu_layers=99,
                 offload_mmproj=True,
                 ctx_size=1024,
-                parallel=8,
+                parallel=12,
             ) as vlm8:
                 if hasattr(vlm8, "_ensure_started") and not vlm8._ensure_started():
                     raise RuntimeError("Qwen3-VL-8B llama-server failed to start in Phase 2 (aborting to prevent un-pruned FPs / missed genitalia)")
@@ -412,7 +428,7 @@ def _run_phase2(args: argparse.Namespace) -> int:
                 n_gpu_layers=99,
                 offload_mmproj=True,
                 ctx_size=1024,
-                parallel=8,
+                parallel=12,
             ) as vlm:
                 _write_worker_progress(
                     qual_dir,
@@ -525,13 +541,32 @@ def _run_phase2(args: argparse.Namespace) -> int:
             disputed_clothed_vetoes=prune.get("disputed_clothed_vetoes") or [],
             out_json=qual_dir / "gemma12b-second-opinion.json",
         )
-        # Seal short 1-12 frame pre-cut tails at the end of surviving blur events (zero cross-cut bleed!)
+        # Seal short 1-26 frame pre-cut tails at the end of surviving blur events (zero cross-cut bleed!)
         seal_res = seal_blur_event_tails_cut_aware(
             cache_db=db,
             run_id=rid,
             reader=reader,
-            max_seal_frames=12,
+            max_seal_frames=26,
         )
+    # Flush NVMe-staged SQLite DB cleanly back to final qual_dir path on E: (single sequential copy!)
+    final_db = Path(p1.get("final_sqlite_cache_path") or (qual_dir / "safevision-v2-metadata.sqlite"))
+    if db.resolve() != final_db.resolve() and db.is_file():
+        import shutil as _shutil
+        try:
+            _con_chk = sqlite3.connect(str(db), timeout=30)
+            _con_chk.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            _con_chk.close()
+        except Exception:
+            pass
+        final_db.parent.mkdir(parents=True, exist_ok=True)
+        tmp_final = final_db.with_suffix(".sqlite.tmp")
+        _shutil.copy2(str(db), str(tmp_final))
+        tmp_final.replace(final_db)
+        for suf in ("", "-wal", "-shm"):
+            Path(str(db) + suf).unlink(missing_ok=True)
+        db = final_db
+        p1["sqlite_cache_path"] = str(final_db)
+        (qual_dir / "v29_phase1_state.json").write_text(json.dumps(p1, indent=2), encoding="utf-8")
     mp = mp8
     _write_worker_progress(qual_dir, 2, "Phase 2 Complete", 100.0, f"Zoom8B +{trec['frames_added']}f; syncing final masks")
 

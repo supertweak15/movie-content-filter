@@ -28,6 +28,7 @@ from typing import Any, Callable, Sequence
 
 import numpy as np
 
+from .cache import resolve_models_root
 from .clip_verifier import (
     ChestClipScore,
     ClipSemanticVerifier,
@@ -37,7 +38,8 @@ from .clip_verifier import (
 )
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
-NUDENET_640M_MODEL = PROJECT_ROOT / "models" / "640m.onnx"
+MODELS_ROOT = resolve_models_root(PROJECT_ROOT)
+NUDENET_640M_MODEL = MODELS_ROOT / "640m.onnx"
 
 # YOLO26s-nsfw_v2 all-class taxonomy
 YOLO26_EXPOSED_CLASS_MAP: dict[str, str] = {
@@ -376,7 +378,7 @@ def _group_detections_into_tracks(
     return tracks
 
 
-NUDENET_640M_TRT_ENGINE = PROJECT_ROOT / "models" / "trt" / "nudenet_640m_fp16_s640_b32.engine"
+NUDENET_640M_TRT_ENGINE = MODELS_ROOT / "trt" / "nudenet_640m_fp16_s640_b32.engine"
 _NUDENET_LABELS = (
     "FEMALE_GENITALIA_COVERED",
     "FACE_FEMALE",

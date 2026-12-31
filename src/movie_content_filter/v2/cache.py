@@ -30,6 +30,20 @@ import numpy as np
 
 CURRENT_SCHEMA_VERSION = 1
 FAST_FINGERPRINT_CHUNK_BYTES = 4 * 1024 * 1024  # 4 MiB head + mid + tail
+DEFAULT_NVME_MODELS_DIR = Path(r"C:\SafeVisionModels")
+
+
+def resolve_models_root(project_root: Path | None = None) -> Path:
+    """Prefer C:\\SafeVisionModels (NVMe SSD) when populated; fallback to <project_root>/models."""
+    env_dir = os.environ.get("SAFEVISION_MODELS_DIR", "").strip()
+    if env_dir:
+        p = Path(env_dir)
+        if p.is_dir():
+            return p
+    if (DEFAULT_NVME_MODELS_DIR / "trt").is_dir() and (DEFAULT_NVME_MODELS_DIR / "vlm").is_dir():
+        return DEFAULT_NVME_MODELS_DIR
+    root = project_root if project_root is not None else Path(__file__).resolve().parents[3]
+    return root / "models"
 
 
 def utc_now_iso() -> str:
@@ -354,6 +368,8 @@ class SafeVisionMetadataCache:
             self._conn.row_factory = sqlite3.Row
             self._conn.execute("PRAGMA journal_mode = WAL;")
             self._conn.execute("PRAGMA synchronous = NORMAL;")
+            self._conn.execute("PRAGMA temp_store = MEMORY;")
+            self._conn.execute("PRAGMA cache_size = -65536;")
             self._conn.execute("PRAGMA foreign_keys = ON;")
             self._init_schema()
 

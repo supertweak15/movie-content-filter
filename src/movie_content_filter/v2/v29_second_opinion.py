@@ -32,18 +32,19 @@ from typing import Any
 import cv2
 import numpy as np
 
-from .cache import encode_mask_zlib_bits
+from .cache import encode_mask_zlib_bits, resolve_models_root
 from .clip_verifier import enhance_dark_bgr
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
+MODELS_ROOT = resolve_models_root(PROJECT_ROOT)
 DEFAULT_GEMMA12B_MODEL_PATH = (
-    PROJECT_ROOT / "models" / "vlm" / "mlabonne_gemma-3-12b-it-abliterated-Q4_K_M.gguf"
+    MODELS_ROOT / "vlm" / "mlabonne_gemma-3-12b-it-abliterated-Q4_K_M.gguf"
 )
 DEFAULT_GEMMA12B_MMPROJ_PATH = (
-    PROJECT_ROOT / "models" / "vlm" / "mmproj-mlabonne_gemma-3-12b-it-abliterated-f16.gguf"
+    MODELS_ROOT / "vlm" / "mmproj-mlabonne_gemma-3-12b-it-abliterated-f16.gguf"
 )
 DEFAULT_ERAX_TRT_ENGINE = (
-    PROJECT_ROOT / "models" / "trt" / "erax_nsfw_yolo11m_fp16_s512_b32.engine"
+    MODELS_ROOT / "trt" / "erax_nsfw_yolo11m_fp16_s512_b32.engine"
 )
 
 
@@ -323,7 +324,7 @@ def post_stage3_rotated_supine_scan(
 
     # Pass 1B: NudeNet 640m on 180-deg-flipped top-half center crop (catches upside-down arched
     # breasts near the top edge of the frame, e.g. The Town 00:17:22, verified by Qwen3-VL-8B at 0.98!).
-    nn_eng = Path(__file__).resolve().parents[3] / "models" / "trt" / "nudenet_640m_fp16_s640_b32.engine"
+    nn_eng = resolve_models_root(PROJECT_ROOT) / "trt" / "nudenet_640m_fp16_s640_b32.engine"
     if nn_eng.is_file() and orig_w > 0 and orig_h > 0:
         cx0 = int(orig_w * 0.20)
         cx1 = int(orig_w * 0.80)
@@ -379,8 +380,8 @@ def post_stage3_rotated_supine_scan(
     # Pass 1C: assdetailer-seg (prefer TRT FP16 engine, one-time auto-export if missing, fallback to .pt)
     # on already-decoded active-scene frames (catches macro/neon/side-angle bare buttocks).
     ass_hits: list[dict[str, Any]] = []
-    ass_trt = Path(__file__).resolve().parents[3] / "models" / "trt" / "assdetailer_seg_fp16_s640_b32.engine"
-    ass_pt = Path(__file__).resolve().parents[3] / "models" / "adetailer" / "assdetailer-seg.pt"
+    ass_trt = resolve_models_root(PROJECT_ROOT) / "trt" / "assdetailer_seg_fp16_s640_b32.engine"
+    ass_pt = resolve_models_root(PROJECT_ROOT) / "adetailer" / "assdetailer-seg.pt"
     if (not ass_trt.is_file()) and ass_pt.is_file() and frames:
         try:
             ass_trt.parent.mkdir(parents=True, exist_ok=True)
@@ -1071,7 +1072,7 @@ def post_stage3_gemma12b_second_opinion(
             n_gpu_layers=99,
             offload_mmproj=True,
             ctx_size=1024,
-            parallel=2,
+            parallel=6,
         )
 
     vetoed_cleavage: list[dict[str, Any]] = []
@@ -1081,7 +1082,7 @@ def post_stage3_gemma12b_second_opinion(
 
     from concurrent.futures import ThreadPoolExecutor
 
-    n_workers = max(1, min(int(getattr(vlm, "parallel", 2) or 2), 4))
+    n_workers = max(1, min(int(getattr(vlm, "parallel", 6) or 6), 8))
     if n_workers > 1 and hasattr(vlm, "_ensure_started"):
         vlm._ensure_started()
 
