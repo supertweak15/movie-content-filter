@@ -165,13 +165,13 @@ _ANIMAL_NONHUMAN_RE = re.compile(
     re.IGNORECASE,
 )
 _ZOOM_CLOTHED_TOP_FP_RE = re.compile(
-    r"\b(?:in\s+a\s+(?:dark|black|white|red|blue|green|yellow|pink|purple|brown|grey|gray|orange|gold|silver|metallic|light-colored|wet|soaked|drenched|period|historical|victorian|renaissance|lace|bloodied|torn|tattered|fringed|sequined|sparkly|velvet|satin|silk|strapless|sleeveless|off-shoulder|low-cut|revealing|translucent|sheer|halter|tank|crop|tube|leopard-print|patterned|floral|striped)?\s*(?:white|black|dark|red|blue|green|gold|silver|wet|soaked|period|historical)?\s*(?:halter\s+top|tank\s+top|crop\s+top|tube\s+top|strapless\s+top|low-cut\s+top|revealing\s+top|top|lace\s+bra|bra|robe|bathrobe|lingerie|nightgown|slip|jacket|dress|gown|shirt|outfit|costume)"
+    r"\b(?:in\s+a\s+(?:dark|black|white|black-and-white|red|blue|green|yellow|pink|purple|brown|grey|gray|orange|gold|silver|metallic|light-colored|wet|soaked|drenched|period|historical|victorian|renaissance|lace|bloodied|torn|tattered|fringed|sequined|sparkly|velvet|satin|silk|strapless|sleeveless|off-shoulder|low-cut|revealing|translucent|sheer|halter|tank|crop|tube|leopard-print|patterned|checkered|floral|striped)?\s*(?:white|black|dark|red|blue|green|gold|silver|wet|soaked|period|historical|checkered|patterned)?\s*(?:halter\s+top|tank\s+top|crop\s+top|tube\s+top|strapless\s+top|low-cut\s+top|revealing\s+top|top|lace\s+bra|bra|robe|bathrobe|lingerie|nightgown|slip|jacket|dress|gown|shirt|outfit|costume)"
     r"|in\s+(?:ornate|patterned|traditional|medieval|period|historical|victorian|renaissance|revealing|translucent|sheer|wet|soaked)\s+(?:clothing|costumes?|outfits?|dresses?|gowns?|attire)"
-    r"|(?:with|and)\s+a\s+(?:red|blue|green|black|white|pink|gold|silver|dark|light-colored|wet|soaked|leopard-print|patterned|strapless|tattered|sequined|low-cut|revealing)\s+(?:top|bra|shirt|dress)"
-    r"|wearing\s+a\s+(?:black|white|dark|red|blue|green|pink|gold|silver|light-colored|wet|soaked|lace|leopard-print|patterned|strapless|tattered|sequined|low-cut|revealing)?\s*(?:lace\s+bra|bra|lace\s+top|halter\s+top|tank\s+top|strapless\s+top|low-cut\s+top|revealing\s+top|top|slip|camisole|shirt|dress|nightgown)"
+    r"|(?:with|and)\s+a\s+(?:red|blue|green|black|white|pink|gold|silver|dark|light-colored|wet|soaked|leopard-print|patterned|checkered|strapless|tattered|sequined|low-cut|revealing)\s+(?:top|bra|shirt|dress)"
+    r"|wearing\s+a\s+(?:black|white|dark|red|blue|green|pink|gold|silver|light-colored|wet|soaked|lace|leopard-print|patterned|checkered|strapless|tattered|sequined|low-cut|revealing)?\s*(?:lace\s+bra|bra|lace\s+top|halter\s+top|tank\s+top|strapless\s+top|low-cut\s+top|revealing\s+top|top|slip|camisole|shirt|dress|nightgown)"
     r"|(?:under|through)\s+a\s+(?:sheer|translucent|low-cut|wet|soaked|black|white|dark|red|blue)\s+(?:garment|top|outfit|dress|fabric)"
     r"|water\s+covering\s+(?:her|their)\s+(?:chest|breasts)|partially\s+submerged\s+(?:in\s+water|upper\s+body)|with\s+arms\s+raised,\s+partially\s+submerged|with\s+(?:her|his|their)\s+back\s+exposed,\s+showing\s+bare\s+skin"
-    r"|bare\s+shoulders\s+and\s+(?:a\s+)?(?:partially\s+)?(?:visible\s+)?(?:upper\s+)?chest|visible\s+upper\s+chest|upper\s+chest\s+visible|bare\s+skin\s+on\s+her\s+chest\s+and\s+abdomen"
+    r"|bare\s+shoulders?\s+and\s+(?:a\s+)?(?:partially\s+)?(?:visible\s+)?(?:upper\s+)?chest|visible\s+upper\s+chest|upper\s+chest\s+visible|bare\s+skin\s+on\s+her\s+chest\s+and\s+abdomen"
     r"|under\s+pants|with\s+suspenders|below\s+waistband)\b",
     re.IGNORECASE,
 )
@@ -3491,13 +3491,13 @@ def post_stage3_targeted_vlm_recovery(
             else:
                 if (not ver.strictly_exposed) or ver.confidence < 0.78:
                     continue
-                # Reject explicit clothed-top/bra/bloodied-top or non-anatomical object-near-groin Zoom8B hallucinations
-                # (e.g. Gone Girl 00:43:02 "in a dark top", Memories of Murder 01:13:23 "red object near his groin")
+                # Reject explicit clothed-top/bra/bloodied-top, indistinct-genitalia, or non-anatomical object-near-groin Zoom8B hallucinations
+                # (e.g. Gone Girl 00:43:02 "in a dark top", Memories of Murder 01:13:23 "red object near his groin", Wolf 01:02:05 "indistinct genitalia")
                 if _ZOOM_CLOTHED_TOP_FP_RE.search(desc_str) or (
                     _RCB_GORE_CLOTHED_FP_RE.search(desc_str) and not _RCB_MORGUE_OVERRIDE_RE.search(desc_str)
                 ) or (
                     _RCB_CLOTHED_LOWER_FP_RE.search(desc_str) and not _RCB_EXPOSED_GEN_OVERRIDE_RE.search(desc_str)
-                ):
+                ) or bool(re.search(r"\bindistinct\s+(?:genital|area|shape|figure)\b", desc_str, re.IGNORECASE)):
                     continue
                 # Reject bare-back/shoulders descriptions that don't mention breasts/nipples/genitalia
                 if (
@@ -3961,8 +3961,19 @@ def post_stage3_buttocks_triggered_vlm_ground(
             g_results = [_eval_bgnd(it) for it in g_items]
         for ts, res in g_results:
             boxes = res.get("boxes") or []
-            if boxes:
-                hits.append({"timestamp_sec": ts, "boxes": boxes, "description": res.get("description", "")})
+            g_desc = str(res.get("description", ""))
+            if not boxes:
+                continue
+            # Reject swimwear/bikini/clothed-top/child/indistinct hallucinations on buttocks-triggered grounding
+            # (e.g. Wolf of Wall Street 00:53:28 "in a bikini top", 00:59:31 "in a black-and-white checkered top")
+            if (
+                _is_infant_or_child_reason(g_desc)
+                or _SWIMWEAR_CONTRADICTION_RE.search(g_desc)
+                or _ZOOM_CLOTHED_TOP_FP_RE.search(g_desc)
+                or bool(re.search(r"\bindistinct\s+(?:genital|area|shape|figure)\b", g_desc, re.IGNORECASE))
+            ):
+                continue
+            hits.append({"timestamp_sec": ts, "boxes": boxes, "description": g_desc})
 
     frames_added = 0
     if hits:
