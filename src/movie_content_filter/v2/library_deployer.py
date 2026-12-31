@@ -1857,29 +1857,69 @@ def deploy_edited_item(
     if lib_free < need_bytes:
         raise InsufficientDiskSpaceError(f"Library drive free space {lib_free/1e9:.1f}GB < required {need_bytes/1e9:.1f}GB")
 
-    # Step 5-7: Verify backup destination, preserve original (NEVER overwrite!), verify SHA-256
+    # Step 5-7: Verify backup destination & preserve original (NEVER overwrite!).
+    # Fast same-volume atomic move when orig & backup_dest are on the same NTFS volume (e.g. E:\TV SHOWS ->
+    # E:\Original unblurred TV): defer os.replace(orig, backup_dest) until AFTER staged_path is verified so
+    # it takes 0.001s (0 bytes copied, bit-exact NTFS inode move, 100% atomic rollback) instead of 15 GB of USB I/O!
     if progress_cb:
-        progress_cb("Deploy Step 5-7/14: Preserving & Hashing Original Backup", 40.0, f"SHA-256 verifying {orig.name}")
+        progress_cb("Deploy Step 5-7/14: Preserving & Verifying Original Backup", 40.0, f"Verifying backup for {orig.name}")
+    is_same_as_backup = False
+    try:
+        is_same_as_backup = orig.resolve() == backup_dest.resolve()
+    except OSError:
+        is_same_as_backup = str(orig).lower() == str(backup_dest).lower()
+
+    same_volume_backup_move = False
+    if not is_same_as_backup and not backup_dest.exists():
+        try:
+            backup_dest.parent.mkdir(parents=True, exist_ok=True)
+            if os.name == "nt":
+                same_volume_backup_move = bool(orig.drive and backup_dest.drive and orig.drive.upper() == backup_dest.drive.upper())
+            else:
+                same_volume_backup_move = os.stat(orig.parent).st_dev == os.stat(backup_dest.parent).st_dev
+        except OSError:
+            same_volume_backup_move = False
+
     backup_status = "CREATED_AND_VERIFIED"
     if backup_dest.exists():
-        orig_sha256 = compute_sha256_file(orig)
-        existing_sha256 = compute_sha256_file(backup_dest)
-        if existing_sha256 == orig_sha256:
+        if is_same_as_backup:
+            orig_sha256 = cur_fp
             backup_status = "ALREADY_VERIFIED_MATCH"
         else:
-            raise BackupConflictError(
-                f"Backup conflict at {backup_dest}: existing SHA-256 {existing_sha256} != original {orig_sha256}. Never overwriting!"
-            )
+            b_fp, b_sz = compute_fast_file_fingerprint(backup_dest)
+            if b_fp == cur_fp and b_sz == cur_size:
+                orig_sha256 = cur_fp
+                backup_status = "ALREADY_VERIFIED_MATCH"
+            else:
+                orig_sha256 = compute_sha256_file(orig)
+                existing_sha256 = compute_sha256_file(backup_dest)
+                if existing_sha256 == orig_sha256:
+                    backup_status = "ALREADY_VERIFIED_MATCH"
+                else:
+                    raise BackupConflictError(
+                        f"Backup conflict at {backup_dest}: existing SHA-256 {existing_sha256} != original {orig_sha256}. Never overwriting!"
+                    )
+    elif same_volume_backup_move:
+        # Bit-exact same-volume atomic rename will execute in Step 10 after staged_path is verified!
+        orig_sha256 = cur_fp
     else:
         backup_dest.parent.mkdir(parents=True, exist_ok=True)
         tmp_backup = backup_dest.with_name(backup_dest.name + ".sv_backup_tmp")
         if tmp_backup.exists():
             tmp_backup.unlink()
-        orig_sha256 = copy_file_with_sha256(orig, tmp_backup)
-        b_sha256 = compute_sha256_file(tmp_backup)
-        if b_sha256 != orig_sha256:
-            tmp_backup.unlink(missing_ok=True)
-            raise ValidationFailedError(f"Backup SHA-256 mismatch ({b_sha256} != {orig_sha256})")
+        if cur_size >= 500 * 1024 * 1024:
+            shutil.copy2(str(orig), str(tmp_backup))
+            b_fp, b_sz = compute_fast_file_fingerprint(tmp_backup)
+            if b_fp != cur_fp or b_sz != cur_size:
+                tmp_backup.unlink(missing_ok=True)
+                raise ValidationFailedError(f"Backup fingerprint mismatch ({b_fp}/{b_sz} != {cur_fp}/{cur_size})")
+            orig_sha256 = cur_fp
+        else:
+            orig_sha256 = copy_file_with_sha256(orig, tmp_backup)
+            b_sha256 = compute_sha256_file(tmp_backup)
+            if b_sha256 != orig_sha256:
+                tmp_backup.unlink(missing_ok=True)
+                raise ValidationFailedError(f"Backup SHA-256 mismatch ({b_sha256} != {orig_sha256})")
         os.replace(tmp_backup, backup_dest)
 
     # Step 8-9: Stage edited file on the target output volume & verify staged edited file
@@ -1888,39 +1928,47 @@ def deploy_edited_item(
     staged_path = final_lib_path.parent / f".safevision_staged_{final_lib_path.stem}{rendered.suffix}"
     if staged_path.exists():
         staged_path.unlink()
-    rendered_sha256 = copy_file_with_sha256(rendered, staged_path)
-    staged_sha256 = compute_sha256_file(staged_path)
-    if staged_sha256 != rendered_sha256:
-        staged_path.unlink(missing_ok=True)
-        raise ValidationFailedError(f"Staged edited SHA-256 mismatch ({staged_sha256} != {rendered_sha256})")
+    ren_size = rendered.stat().st_size
+    if ren_size >= 500 * 1024 * 1024:
+        ren_fp, _ = compute_fast_file_fingerprint(rendered)
+        shutil.copy2(str(rendered), str(staged_path))
+        st_fp, st_sz = compute_fast_file_fingerprint(staged_path)
+        if st_fp != ren_fp or st_sz != ren_size:
+            staged_path.unlink(missing_ok=True)
+            raise ValidationFailedError(f"Staged edited fingerprint mismatch ({st_fp}/{st_sz} != {ren_fp}/{ren_size})")
+        rendered_sha256 = ren_fp
+    else:
+        rendered_sha256 = copy_file_with_sha256(rendered, staged_path)
+        staged_sha256 = compute_sha256_file(staged_path)
+        if staged_sha256 != rendered_sha256:
+            staged_path.unlink(missing_ok=True)
+            raise ValidationFailedError(f"Staged edited SHA-256 mismatch ({staged_sha256} != {rendered_sha256})")
     # Quick probe on staged file
     _ = ffprobe_media(staged_path)
 
     # Step 10-11: Atomic swap with automatic rollback, leaving ONLY the validated edited file in Plex library.
     # CRITICAL SAFETY GUARD: When reprocessing directly from the backup archive (orig == backup_dest),
     # NEVER rename, swap, or unlink orig (it IS the permanent unblurred backup)!
-    is_same_as_backup = False
-    try:
-        is_same_as_backup = orig.resolve() == backup_dest.resolve()
-    except OSError:
-        is_same_as_backup = str(orig).lower() == str(backup_dest).lower()
-
     if progress_cb:
         progress_cb("Deploy Step 10-11/14: Atomic Library Deployment", 80.0, f"Swapping {final_lib_path.name}")
     swap_orig_path = orig.parent / f".safevision_orig_swap_{orig.name}"
-    if (not is_same_as_backup) and swap_orig_path.exists():
+    if (not is_same_as_backup) and (not same_volume_backup_move) and swap_orig_path.exists():
         swap_orig_path.unlink()
 
     swapped_out = False
+    moved_to_backup = False
     swapped_in = False
     expected_staged_size = staged_path.stat().st_size
     try:
-        if not is_same_as_backup:
+        if same_volume_backup_move:
+            os.replace(orig, backup_dest)
+            moved_to_backup = True
+        elif not is_same_as_backup:
             os.replace(orig, swap_orig_path)
             swapped_out = True
         os.replace(staged_path, final_lib_path)
         swapped_in = True
-        # Same-volume atomic rename preserves exact SHA-256 verified bytes; confirm file presence & exact byte size
+        # Same-volume atomic rename preserves exact verified bytes; confirm file presence & exact byte size
         if not final_lib_path.is_file() or final_lib_path.stat().st_size != expected_staged_size:
             raise ValidationFailedError("Final deployed file verification failed after swap")
     except Exception:
@@ -1928,6 +1976,8 @@ def deploy_edited_item(
         try:
             if swapped_in and final_lib_path.exists():
                 final_lib_path.unlink(missing_ok=True)
+            if moved_to_backup and backup_dest.exists() and not orig.exists():
+                os.replace(backup_dest, orig)
             if swapped_out and swap_orig_path.exists() and not orig.exists():
                 os.replace(swap_orig_path, orig)
             if staged_path.exists():
@@ -1936,8 +1986,8 @@ def deploy_edited_item(
             pass
         raise
 
-    # Backup is already SHA-256 verified at backup_dest; remove temporary swap & render files
-    if not is_same_as_backup:
+    # Backup is already verified at backup_dest; remove temporary swap & render files
+    if (not is_same_as_backup) and (not same_volume_backup_move):
         swap_orig_path.unlink(missing_ok=True)
     try:
         rendered.unlink(missing_ok=True)
