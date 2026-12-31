@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     SafeVision 2.0 Live Production Dashboard (PowerShell 7).
     Reads actual checkpoints and telemetry from dashboard-telemetry.json,
@@ -31,6 +31,10 @@ $bootTime = Get-Date
 $lastHistoryFetch = [DateTime]::MinValue
 $completedLines = @()
 $avgMinText = ''
+$totalsText = ''
+$cntBlurredItems = 0
+$cntMutedOnlyItems = 0
+$cntCleanItems = 0
 $paused = $false
 $lastRender = [DateTime]::MinValue
 $needsRedraw = $true
@@ -57,32 +61,145 @@ while ($true) {
     if (((Get-Date) - $lastHistoryFetch).TotalSeconds -ge 10 -and (Test-Path -LiteralPath $QueueDbPath) -and (Test-Path -LiteralPath $PythonExe)) {
         try {
             $pyCode = @'
-import json, sqlite3, sys
-uri = 'file:///' + sys.argv[1].replace('\\', '/') + '?mode=ro'
-c = sqlite3.connect(uri, uri=True)
-rows = c.execute("SELECT title, year, processing_mode, elapsed_seconds FROM full_library_jobs WHERE status='COMPLETE' ORDER BY updated_utc ASC").fetchall()
+import json, pathlib, re, sqlite3, sys
+
+db_path = sys.argv[1]
+cache_file = pathlib.Path(r'E:\movie-content-filter\reports\v2-full-library\dashboard-counts-cache.json')
+counts_cache = {}
+if cache_file.is_file():
+    try:
+        counts_cache = json.loads(cache_file.read_text(encoding='utf-8'))
+    except Exception:
+        counts_cache = {}
+
+uri = 'file:///' + db_path.replace('\\', '/') + '?mode=ro'
+c = sqlite3.connect(uri, uri=True, timeout=5)
+rows = c.execute(
+    "SELECT job_id, title, year, processing_mode, elapsed_seconds, updated_utc, cache_db_path, deployed_path, media_type, series_title, season_number, episode_number "
+    "FROM full_library_jobs WHERE status='COMPLETE' ORDER BY updated_utc ASC"
+).fetchall()
 c.close()
-print(json.dumps({"rows": rows}))
+
+dirty = False
+out_rows = []
+tot_blurs = 0
+tot_mutes = 0
+n_blurred = 0
+n_muted_only = 0
+n_clean = 0
+
+def _resolve_counts(cdb_str, dep_str):
+    blurs, mutes = None, None
+    # 1. Fast path: full-movie-qualification-report.json (exact synced blur scene count & profanity count)
+    if cdb_str:
+        rep = pathlib.Path(cdb_str).parent / 'full-movie-qualification-report.json'
+        if rep.is_file():
+            try:
+                rj = json.loads(rep.read_text(encoding='utf-8'))
+                if 'total_blur_events' in rj:
+                    blurs = int(rj['total_blur_events'] or 0)
+                if 'total_profanity_events' in rj:
+                    mutes = int(rj['total_profanity_events'] or 0)
+            except Exception:
+                pass
+    # 2. Fallback for blur scenes: count numbered lines in *Blur Timestamps*.txt next to deployed file
+    if blurs is None and dep_str:
+        dep_p = pathlib.Path(dep_str)
+        if dep_p.parent.is_dir():
+            for txt in dep_p.parent.glob('*Blur Timestamps*.txt'):
+                try:
+                    lines = txt.read_text(encoding='utf-8', errors='ignore').splitlines()
+                    blurs = sum(1 for ln in lines if re.match(r'^\s*\d+\.\s+\d{2}:\d{2}:\d{2}', ln))
+                    break
+                except Exception:
+                    pass
+    # 3. Fallback: read directly from per-movie SQLite cache if present
+    if (blurs is None or mutes is None) and cdb_str and pathlib.Path(cdb_str).is_file():
+        try:
+            u2 = 'file:///' + cdb_str.replace('\\', '/') + '?mode=ro'
+            cc = sqlite3.connect(u2, uri=True, timeout=2)
+            if mutes is None:
+                mutes = int(cc.execute("SELECT COUNT(*) FROM profanity_events").fetchone()[0])
+            if blurs is None:
+                ts_vals = [float(x[0]) for x in cc.execute("SELECT timestamp_sec FROM frame_masks ORDER BY timestamp_sec ASC").fetchall()]
+                ev_c = 0
+                last_t = None
+                for tv in ts_vals:
+                    if last_t is None or (tv - last_t) > 2.0:
+                        ev_c += 1
+                    last_t = tv
+                blurs = ev_c
+            cc.close()
+        except Exception:
+            pass
+    return blurs, mutes
+
+for jid, title, year, mode, el_sec, upd, cdb, dep, mtype, series, snum, enum in rows:
+    ck = f"{jid}:{upd}"
+    entry = counts_cache.get(ck)
+    if entry is None:
+        b_cnt, m_cnt = _resolve_counts(cdb, dep)
+        entry = [b_cnt, m_cnt]
+        counts_cache[ck] = entry
+        dirty = True
+    b_cnt, m_cnt = entry[0], entry[1]
+    if b_cnt is not None:
+        tot_blurs += b_cnt
+    if m_cnt is not None:
+        tot_mutes += m_cnt
+    if (b_cnt or 0) > 0:
+        n_blurred += 1
+    elif (m_cnt or 0) > 0:
+        n_muted_only += 1
+    elif b_cnt == 0 and m_cnt == 0:
+        n_clean += 1
+    if mtype == 'tv' and series and snum is not None and enum is not None:
+        disp = f"{series} S{int(snum):02d}E{int(enum):02d}"
+    else:
+        disp = f"{title} ({year})" if year else f"{title}"
+    out_rows.append([disp, mode or '', float(el_sec or 0.0), b_cnt, m_cnt])
+
+if dirty:
+    try:
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
+        cache_file.write_text(json.dumps(counts_cache), encoding='utf-8')
+    except Exception:
+        pass
+
+print(json.dumps({
+    "rows": out_rows,
+    "tot_blurs": tot_blurs,
+    "tot_mutes": tot_mutes,
+    "n_blurred": n_blurred,
+    "n_muted_only": n_muted_only,
+    "n_clean": n_clean,
+}))
 '@
             $histJson = & $PythonExe -c $pyCode $QueueDbPath 2>$null
             if ($histJson) {
                 $histObj = $histJson | ConvertFrom-Json
                 $histRows = @($histObj.rows)
+                $cntBlurredItems = [int]$histObj.n_blurred
+                $cntMutedOnlyItems = [int]$histObj.n_muted_only
+                $cntCleanItems = [int]$histObj.n_clean
                 $completedLines = @()
                 $sumSec = 0.0
                 $idx = 0
                 foreach ($hr in $histRows) {
                     $idx++
-                    $ttl = if ($hr[1]) { "$($hr[0]) ($($hr[1]))" } else { "$($hr[0])" }
-                    if ($ttl.Length -gt 40) { $ttl = $ttl.Substring(0, 37) + '...' }
-                    $mode = "$($hr[2])"
-                    $sec = [double]($hr[3])
+                    $ttl = "$($hr[0])"
+                    if ($ttl.Length -gt 38) { $ttl = $ttl.Substring(0, 35) + '...' }
+                    $mode = "$($hr[1])"
+                    $sec = [double]($hr[2])
                     $sumSec += $sec
+                    $bStr = if ($null -eq $hr[3]) { '   -' } elseif ([int]$hr[3] -eq 0) { '   -' } else { ('{0,4}' -f [int]$hr[3]) }
+                    $mStr = if ($null -eq $hr[4]) { '    -' } elseif ([int]$hr[4] -eq 0) { '    -' } else { ('{0,5}' -f [int]$hr[4]) }
                     $minStr = ('{0,5:N1} min' -f ($sec / 60.0))
-                    $completedLines += (' {0,3}. {1,-40} | {2,-14} | {3}' -f $idx, $ttl, $mode, $minStr)
+                    $completedLines += (' {0,4}. {1,-38} | {2,-14} | {3} | {4} | {5}' -f $idx, $ttl, $mode, $bStr, $mStr, $minStr)
                 }
                 if ($idx -gt 0) {
                     $avgMinText = ('Avg: {0:N1} min' -f (($sumSec / $idx) / 60.0))
+                    $totalsText = ('Totals: {0:N0} blur scenes · {1:N0} mutes' -f [int]$histObj.tot_blurs, [int]$histObj.tot_mutes)
                 }
             }
             $lastHistoryFetch = Get-Date
@@ -168,7 +285,7 @@ print(json.dumps({"rows": rows}))
     Write-Host (" Item Progress: {0}" -f (Format-Bar $curPct)) -ForegroundColor Green
     Write-Host (" Overall      : {0}" -f (Format-Bar $ovrPct)) -ForegroundColor Cyan
     Write-Host '--------------------------------------------------------------------------' -ForegroundColor DarkGray
-    Write-Host (" Completed: {0,-5} | Remaining: {1,-5} | Skipped: {2,-5} | Failed: {3,-4} | Blocked: {4}" -f $compCnt, $remCnt, $skipCnt, $failCnt, $blkCnt) -ForegroundColor White
+    Write-Host (" Completed: {0,-5} (Blurred: {1} | Muted-Only: {2} | Clean: {3}) | Remaining: {4,-4} | Skipped: {5,-4} | Failed: {6}" -f $compCnt, $cntBlurredItems, $cntMutedOnlyItems, $cntCleanItems, $remCnt, $skipCnt, $failCnt) -ForegroundColor White
     Write-Host (" Elapsed  : {0,-10} | ETA: {1,-10} (Confidence: {2})" -f (Format-Dur $elapsed), (Format-Dur $etaSec), $etaConf) -ForegroundColor White
     Write-Host '--------------------------------------------------------------------------' -ForegroundColor DarkGray
     Write-Host (" CPU / RAM    : CPU {0,5:N1}% | RAM {1:N1} / {2:N1} GB ({3:N1} GB free)" -f $cpuPct, $ramUsedGb, $ramTotalGb, $ramFreeGb) -ForegroundColor Gray
@@ -181,11 +298,13 @@ print(json.dumps({"rows": rows}))
     Write-Host (" Warnings: {0,-4} | Errors: {1,-4} | Updated: {2} | [P] Pause to Scroll | [R] Refresh | [Q] Quit" -f $warnCnt, $errCnt, (Get-Date -Format 'HH:mm:ss')) -ForegroundColor $warnColor
     Write-Host '==========================================================================' -ForegroundColor Cyan
     if ($completedLines.Count -gt 0) {
-        Write-Host (" Processed Movies (1 to {0}) — {1}" -f $completedLines.Count, $avgMinText) -ForegroundColor Cyan
-        Write-Host '--------------------------------------------------------------------------' -ForegroundColor DarkGray
+        Write-Host (" Processed Items (1 to {0}) — {1} | {2}" -f $completedLines.Count, $avgMinText, $totalsText) -ForegroundColor Cyan
+        Write-Host '-----------------------------------------------------------------------------------------' -ForegroundColor DarkGray
+        Write-Host '    #  Title                                  | Mode           | Blurs | Mutes |     Time' -ForegroundColor Gray
+        Write-Host '-----------------------------------------------------------------------------------------' -ForegroundColor DarkGray
         foreach ($cl in $completedLines) {
             Write-Host $cl -ForegroundColor White
         }
-        Write-Host '==========================================================================' -ForegroundColor Cyan
+        Write-Host '=========================================================================================' -ForegroundColor Cyan
     }
 }
