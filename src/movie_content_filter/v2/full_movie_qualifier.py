@@ -1032,7 +1032,13 @@ def _analyze_chunk_c4_fp_filtered(
                 orig_dets_per_frame[f_idx] = dets
                 has_spatial = any(d.spatial_candidate for d in dets)
                 has_ctx = any(d.normalized_class == "SEXUAL_ACTIVITY_EVIDENCE" for d in dets)
-                if has_spatial or has_ctx or (f_idx % 4 == 0):
+                if has_spatial or has_ctx or (
+                    (f_idx % 4 == 0)
+                    and (
+                        (f_idx % 8 == 0)
+                        or float(np.mean(frames[f_idx][::16, ::16])) < 80.0
+                    )
+                ):
                     enhance_indices.append(f_idx)
                     prep_futures.append(prep_pool.submit(_prep_clahe_gamma_pair, f_idx))
 
@@ -2259,9 +2265,9 @@ def run_full_movie_qualification(
                         nonlocal prefetch_fut, prefetch_idx
                         if nxt_idx >= len(chunks):
                             return
-                        # Only prefetch 1 chunk ahead when >= 8 GB RAM is free (safe RAM cap)
+                        # Prefetch 1 chunk ahead whenever >= 4 GB RAM is free (keeps GPU fed continuously!)
                         avail_gb = psutil.virtual_memory().available / (1024 ** 3)
-                        if avail_gb < 8.0:
+                        if avail_gb < 4.0:
                             return
                         _, ns, ne = chunks[nxt_idx]
                         prefetch_idx = nxt_idx
@@ -2387,8 +2393,11 @@ def run_full_movie_qualification(
                         )
 
                         del frames, pts_ms
-                        gc.collect()
-                        torch.cuda.empty_cache()
+                        # Avoid stop-the-world GC + CUDA allocator teardown on every single chunk (210x/movie!);
+                        # run only every 10 chunks or when free RAM drops below 6 GB.
+                        if ((c_idx + 1) % 10 == 0) or (psutil.virtual_memory().available < 6 * 1024 ** 3):
+                            gc.collect()
+                            torch.cuda.empty_cache()
 
                         pct = 45.0 + 42.0 * ((c_idx + 1) / max(1, len(chunks)))
                         conf_lvl = "HIGH" if (c_idx + 1) >= max(5, len(chunks) // 4) else "MEDIUM"
