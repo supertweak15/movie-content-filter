@@ -44,12 +44,7 @@ DEFAULT_MOVIE_MUTE_RATINGS = [
 ]
 
 DEFAULT_TV_MUTE_RATINGS = [
-    "TV-14",
     "TV-MA",
-    "TV-NR",
-    "Unrated",
-    "NR",
-    "Not Rated",
 ]
 
 # Legacy combined default retained for backward compatibility with existing configs/tests
@@ -284,13 +279,14 @@ class EligibilityPolicy:
     include_unrated_for_profanity: bool = True
     include_unrated_for_blur: bool = False
 
-    # Separate TV Show rating & Kometa classification rules
+    # Separate TV Show rating & Kometa classification rules:
+    # Profanity muting strictly on TV-MA (no Unknown/Unrated/TV-14 sports or network broadcasts);
+    # Nudity blur strictly on Moderate/Severe nudity-labeled shows.
     tv_mute_ratings: list[str] = field(default_factory=lambda: list(DEFAULT_TV_MUTE_RATINGS))
     tv_blur_nudity_levels: list[str] = field(default_factory=lambda: list(DEFAULT_BLUR_NUDITY_LEVELS))
-    tv_include_unrated_for_profanity: bool = True
+    tv_include_unrated_for_profanity: bool = False
     tv_include_unrated_for_blur: bool = False
-    # Any TV show/episode with any f-word must be processed for profanity (even if rated TV-PG/Unknown)
-    check_all_tv_for_f_words: bool = True
+    check_all_tv_for_f_words: bool = False
 
     video_extensions: list[str] = field(default_factory=lambda: [".mkv", ".mp4", ".m4v", ".avi", ".mov", ".ts"])
     ignore_filename_substrings: list[str] = field(

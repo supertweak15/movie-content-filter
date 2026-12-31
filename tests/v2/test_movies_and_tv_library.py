@@ -160,13 +160,14 @@ def test_separate_movie_vs_tv_kometa_eligibility_and_unattended_lock(tmp_path: P
     assert tv_ma.run_profanity is True
     assert tv_ma.run_nudity_blur is True
 
-    # Live Plex/Kometa collection 'Nudity Auto-Scan' triggers nudity blur for both Movies and TV
+    # Live Plex/Kometa collection 'Nudity Auto-Scan' triggers nudity blur for both Movies and TV;
+    # TV profanity muting is strictly TV-MA only (so TV-14 gets BLUR_ONLY, not profanity).
     auto_scan_tv = evaluate_eligibility(
         MediaClassification("ep3.mkv", content_rating="TV-14", kometa_labels=("Nudity Auto-Scan",), media_type="tv"),
         policy,
     )
     assert auto_scan_tv.eligible is True
-    assert auto_scan_tv.run_profanity is True
+    assert auto_scan_tv.run_profanity is False
     assert auto_scan_tv.run_nudity_blur is True
 
     # Neither Unrated Movie nor Unrated TV blurs without explicit Moderate/Severe nudity!
