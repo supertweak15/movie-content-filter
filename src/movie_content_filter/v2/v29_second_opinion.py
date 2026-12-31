@@ -1072,7 +1072,7 @@ def post_stage3_gemma12b_second_opinion(
             n_gpu_layers=99,
             offload_mmproj=True,
             ctx_size=1024,
-            parallel=6,
+            parallel=2,
         )
 
     vetoed_cleavage: list[dict[str, Any]] = []
@@ -1082,7 +1082,7 @@ def post_stage3_gemma12b_second_opinion(
 
     from concurrent.futures import ThreadPoolExecutor
 
-    n_workers = max(1, min(int(getattr(vlm, "parallel", 6) or 6), 8))
+    n_workers = max(1, min(int(getattr(vlm, "parallel", 2) or 2), 4))
     if n_workers > 1 and hasattr(vlm, "_ensure_started"):
         vlm._ensure_started()
 
