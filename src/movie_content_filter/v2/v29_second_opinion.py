@@ -1087,33 +1087,9 @@ def post_stage3_gemma12b_second_opinion(
         vlm._ensure_started()
 
     try:
-        # Pass A: Tight 2-panel macro cleavage-vs-nipple audit (pre-encode JPEGs, query concurrently!)
-        seg_jobs: list[tuple[list[tuple[Any, ...]], list[bytes], float]] = []
-        for seg in segments:
-            peak = max(seg, key=lambda r: float(r[4]))
-            farthest = max(seg, key=lambda r: abs(float(r[2]) - float(peak[2])))
-            picks = [peak] if peak[0] == farthest[0] else [peak, farthest]
-            jpgs: list[bytes] = []
-            lumas: list[float] = []
-            for pk in picks:
-                fr = reader.grab(float(pk[2]))
-                if fr is None:
-                    continue
-                lm = float(np.mean(fr[::8, ::8]))
-                lumas.append(lm)
-                fr_enh = enhance_dark_bgr(fr) if (3.0 <= lm < 65.0) else fr
-                jpg = _build_two_panel_macro_jpeg(fr_enh, [float(pk[5]), float(pk[6]), float(pk[7]), float(pk[8])])
-                if jpg is not None:
-                    jpgs.append(jpg)
-            if jpgs:
-                seg_jobs.append((seg, jpgs, min(lumas) if lumas else 100.0))
-
-        # Flatten all HTTP calls so both Gemma-3-12B parallel slots stay 100% saturated
-        flat_calls: list[tuple[int, bytes]] = []
-        for s_idx, (_, jpgs, _) in enumerate(seg_jobs):
-            for jpg in jpgs:
-                flat_calls.append((s_idx, jpg))
-
+        # Pass A: Tight 2-panel macro cleavage-vs-nipple audit (pipelined: submit each segment's
+        # JPEGs to Gemma-3-12B IMMEDIATELY as frames are decoded so 6-slot GPU inference overlaps
+        # 100% with video seeking & JPEG encoding!).
         def _run_clv_call(item: tuple[int, bytes]) -> tuple[int, dict[str, Any]]:
             s_i, jb = item
             v = _query_vlm_json(
@@ -1124,16 +1100,46 @@ def post_stage3_gemma12b_second_opinion(
             )
             return s_i, v
 
+        seg_jobs: list[tuple[list[tuple[Any, ...]], list[bytes], float]] = []
         verdicts_by_seg: dict[int, list[dict[str, Any]]] = {}
-        if flat_calls:
-            if n_workers > 1 and len(flat_calls) > 1:
-                with ThreadPoolExecutor(max_workers=n_workers) as pool:
-                    for s_i, v in pool.map(_run_clv_call, flat_calls):
-                        verdicts_by_seg.setdefault(s_i, []).append(v)
-            else:
-                for it in flat_calls:
-                    s_i, v = _run_clv_call(it)
-                    verdicts_by_seg.setdefault(s_i, []).append(v)
+        clv_pool = ThreadPoolExecutor(max_workers=n_workers) if n_workers > 1 else None
+        pending_clv: list[Any] = []
+        max_inflight_clv = max(4, n_workers * 2)
+        try:
+            for seg in segments:
+                peak = max(seg, key=lambda r: float(r[4]))
+                farthest = max(seg, key=lambda r: abs(float(r[2]) - float(peak[2])))
+                picks = [peak] if peak[0] == farthest[0] else [peak, farthest]
+                jpgs: list[bytes] = []
+                lumas: list[float] = []
+                for pk in picks:
+                    fr = reader.grab(float(pk[2]))
+                    if fr is None:
+                        continue
+                    lm = float(np.mean(fr[::8, ::8]))
+                    lumas.append(lm)
+                    fr_enh = enhance_dark_bgr(fr) if (3.0 <= lm < 65.0) else fr
+                    jpg = _build_two_panel_macro_jpeg(fr_enh, [float(pk[5]), float(pk[6]), float(pk[7]), float(pk[8])])
+                    if jpg is not None:
+                        jpgs.append(jpg)
+                if jpgs:
+                    s_idx = len(seg_jobs)
+                    seg_jobs.append((seg, jpgs, min(lumas) if lumas else 100.0))
+                    for jpg in jpgs:
+                        if clv_pool is not None:
+                            pending_clv.append(clv_pool.submit(_run_clv_call, (s_idx, jpg)))
+                            if len(pending_clv) >= max_inflight_clv:
+                                r_si, r_v = pending_clv.pop(0).result()
+                                verdicts_by_seg.setdefault(r_si, []).append(r_v)
+                        else:
+                            r_si, r_v = _run_clv_call((s_idx, jpg))
+                            verdicts_by_seg.setdefault(r_si, []).append(r_v)
+            for fut_c in pending_clv:
+                r_si, r_v = fut_c.result()
+                verdicts_by_seg.setdefault(r_si, []).append(r_v)
+        finally:
+            if clv_pool is not None:
+                clv_pool.shutdown(wait=True)
 
         for s_idx, (seg, _, min_luma) in enumerate(seg_jobs):
             verdicts = verdicts_by_seg.get(s_idx, [])
