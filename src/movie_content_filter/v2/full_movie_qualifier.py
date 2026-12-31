@@ -714,7 +714,7 @@ def _stage2_full_movie_discovery_scan(
         while not stop_wd.wait(5.0):
             if proc.poll() is not None:
                 return
-            if (time.perf_counter() - last_frame_t[0]) > 45.0:
+            if (time.perf_counter() - last_frame_t[0]) > 120.0:
                 stalled[0] = True
                 try:
                     proc.kill()
@@ -780,7 +780,7 @@ def _stage2_full_movie_discovery_scan(
 
     if stalled[0]:
         raise RuntimeError(
-            f"Damaged/corrupt video stream: Stage 2 decoder stalled >45s at frame {frames_scanned}/{expected_frames}"
+            f"Damaged/corrupt video stream: Stage 2 decoder stalled >120s at frame {frames_scanned}/{expected_frames}"
         )
     if expected_frames >= 120 and frames_scanned < int(expected_frames * 0.80):
         raise RuntimeError(

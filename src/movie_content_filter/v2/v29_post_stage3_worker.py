@@ -199,7 +199,8 @@ def _run_phase1(args: argparse.Namespace) -> int:
 
     state: dict[str, Any] = {
         "skipped": False,
-        "sqlite_cache_path": str(cache_db),
+        "sqlite_cache_path": str(final_db_path),
+        "nvme_sqlite_cache_path": str(cache_db),
         "final_sqlite_cache_path": str(final_db_path),
         "sqlite_cache_run_id": run_id,
         "cand_windows": [list(w) for w in cand_windows],
@@ -242,7 +243,7 @@ def _run_phase2(args: argparse.Namespace) -> int:
     if p1.get("skipped"):
         return 0
 
-    db = Path(p1["sqlite_cache_path"])
+    db = Path(p1.get("nvme_sqlite_cache_path") or p1["sqlite_cache_path"])
     rid = str(p1["sqlite_cache_run_id"])
     cand_windows = [tuple(w) for w in p1.get("cand_windows", [])]
 
@@ -562,8 +563,11 @@ def _run_phase2(args: argparse.Namespace) -> int:
         tmp_final = final_db.with_suffix(".sqlite.tmp")
         _shutil.copy2(str(db), str(tmp_final))
         tmp_final.replace(final_db)
-        for suf in ("", "-wal", "-shm"):
-            Path(str(db) + suf).unlink(missing_ok=True)
+        # Only unlink the NVMe temp DB if full_library_runner already points to final_db (prevents
+        # FileNotFoundError for any in-flight Phase 1 job started before this fix!).
+        if str(p1.get("sqlite_cache_path") or "") == str(final_db):
+            for suf in ("", "-wal", "-shm"):
+                Path(str(db) + suf).unlink(missing_ok=True)
         db = final_db
         p1["sqlite_cache_path"] = str(final_db)
         (qual_dir / "v29_phase1_state.json").write_text(json.dumps(p1, indent=2), encoding="utf-8")
