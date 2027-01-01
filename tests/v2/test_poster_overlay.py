@@ -53,3 +53,17 @@ def test_stamp_poster_badge_modifies_top_left_and_preserves_size() -> None:
 def test_stamp_poster_badge_noop_when_no_edits() -> None:
     raw = _make_poster_jpeg((400, 600))
     assert stamp_poster_badge(raw, has_profanity_muting=False, has_nudity_blur=False) == raw
+
+
+def test_clean_title_for_plex_match_strips_noise_and_collapses_initials() -> None:
+    from movie_content_filter.v2.library_deployer import clean_title_for_plex_match
+
+    c1 = clean_title_for_plex_match("Wall Street REMASTERED [muted]")
+    assert "Wall Street" in c1
+
+    c2 = clean_title_for_plex_match("10,000 B C [muted]")
+    assert "10,000 BC" in c2
+
+    c3 = clean_title_for_plex_match("U S Marshals [muted]")
+    assert "U.S. Marshals" in c3
+

@@ -1615,6 +1615,116 @@ def check_plex_active_playback(
         return 0
 
 
+_PLEX_MATCH_NOISE_RE = re.compile(
+    r"\b(?:REMASTERED|UNRATED|EXTENDED|THEATRICAL|DIRECTORS?\s*CUT|DC|REPACK|PROPER|"
+    r"1080p|2160p|720p|4K|UHD|HDR10?|DV|BLURAY|BRRIP|BDRIP|WEBRIP|WEB[\s.-]?DL|"
+    r"X264|X265|H264|H265|HEVC|10BIT|AAC5?\.?1?|DD5?\.?1?|AC3|DTS|YIFY|YTS(?:\.[A-Z]+)?|"
+    r"RARBG|BONE|ETRG|GALAXYRG|CLEAN|CENSORED)\b",
+    re.IGNORECASE,
+)
+_PLEX_TAG_STRIP_RE = re.compile(r"\s*\[[^\]]+\]\s*")
+_SPACED_INITIALS_RE = re.compile(r"\b([A-Za-z])\s+([A-Za-z])\b")
+
+
+def clean_title_for_plex_match(raw_title: str) -> list[str]:
+    """Return ordered clean title candidates to help Plex match awkward/noisy filenames."""
+    base = _PLEX_TAG_STRIP_RE.sub(" ", str(raw_title or "")).strip()
+    base = base.replace("_", " ").replace(".", " ")
+    base = _PLEX_MATCH_NOISE_RE.sub(" ", base)
+    base = re.sub(r"\s+", " ", base).strip(" -–—")
+    if not base:
+        return []
+    cands: list[str] = [base]
+    # Collapse spaced single-letter abbreviations: "10,000 B C" -> "10,000 BC", "U S Marshals" -> "U.S. Marshals"
+    collapsed = _SPACED_INITIALS_RE.sub(r"\1\2", base)
+    dotted = _SPACED_INITIALS_RE.sub(r"\1.\2.", base)
+    for alt in (collapsed, dotted):
+        if alt and alt not in cands:
+            cands.append(alt)
+    return cands
+
+
+def _auto_match_plex_movie_if_unmatched(
+    *,
+    base: str,
+    rkey: str,
+    cur_title: str,
+    cur_year: str,
+    req_xml: Callable[[str, str], ET.Element | None],
+) -> ET.Element | None:
+    """If Plex left a movie unmatched (local://), query Plex's /matches API with cleaned titles
+    and apply the best match (score >= 70) so Plex pulls official title, metadata, and poster."""
+    candidates = clean_title_for_plex_match(cur_title)
+    if not candidates:
+        return None
+
+    best_guid = ""
+    best_name = ""
+    best_score = -1
+
+    # Try each cleaned title with year first, then without year (handles wrong filename years like 2008 vs 2004)
+    queries: list[tuple[str, str]] = []
+    for cand in candidates:
+        if cur_year:
+            queries.append((cand, str(cur_year)))
+    for cand in candidates:
+        queries.append((cand, ""))
+
+    for q_title, q_year in queries:
+        q_params: list[tuple[str, str]] = [("manual", "1"), ("title", q_title)]
+        if q_year:
+            q_params.append(("year", q_year))
+        try:
+            m_xml = req_xml("GET", f"{base}/library/metadata/{rkey}/matches?{urllib.parse.urlencode(q_params)}")
+        except Exception:
+            continue
+        if m_xml is None:
+            continue
+        for rank_idx, sr in enumerate(m_xml.findall(".//SearchResult")):
+            g = sr.attrib.get("guid", "")
+            nm = sr.attrib.get("name", "")
+            sr_yr = sr.attrib.get("year", "")
+            if not g:
+                continue
+            raw_sc = sr.attrib.get("score")
+            if raw_sc is not None:
+                try:
+                    sc = int(raw_sc)
+                except ValueError:
+                    sc = 0
+            else:
+                # Modern Plex movie agent returns results pre-ranked best-first without a 'score' attribute.
+                norm_q = re.sub(r"[^a-z0-9]+", "", q_title.lower())
+                norm_n = re.sub(r"[^a-z0-9]+", "", nm.lower())
+                exact_title = bool(norm_q and norm_q == norm_n)
+                year_ok = bool(cur_year and sr_yr and str(sr_yr) == str(cur_year))
+                if exact_title and year_ok:
+                    sc = 100 - rank_idx
+                elif exact_title:
+                    sc = 92 - rank_idx
+                elif rank_idx == 0 and year_ok:
+                    sc = 90
+                elif rank_idx == 0:
+                    sc = 82
+                else:
+                    sc = max(50, 78 - rank_idx * 4)
+            if sc > best_score:
+                best_score = sc
+                best_guid = g
+                best_name = nm
+        if best_score >= 88:
+            break
+
+    if not best_guid or best_score < 70:
+        return None
+
+    match_params = urllib.parse.urlencode([("guid", best_guid), ("name", best_name)])
+    req_xml("PUT", f"{base}/library/metadata/{rkey}/match?{match_params}")
+    # Wait briefly for Plex to fetch matched metadata & official poster
+    time.sleep(2.5)
+    return req_xml("GET", f"{base}/library/metadata/{rkey}")
+
+
 def update_and_verify_plex_edited_metadata(
     *,
     plex_base_url: str,
@@ -1718,6 +1828,24 @@ def update_and_verify_plex_edited_metadata(
 
     cur_title = video_node.attrib.get("title") or fallback_title
     cur_year = video_node.attrib.get("year") or fallback_year
+    cur_guid = video_node.attrib.get("guid", "")
+    if target_sec_type == "movie" and (cur_guid.startswith("local://") or not cur_guid):
+        try:
+            matched_xml = _auto_match_plex_movie_if_unmatched(
+                base=base,
+                rkey=str(rkey),
+                cur_title=cur_title,
+                cur_year=str(cur_year or ""),
+                req_xml=_req_xml,
+            )
+            if matched_xml is not None:
+                m_node = matched_xml.find(".//Video")
+                if m_node is not None and not m_node.attrib.get("guid", "").startswith("local://"):
+                    video_node = m_node
+                    cur_title = video_node.attrib.get("title") or cur_title
+                    cur_year = video_node.attrib.get("year") or cur_year
+        except Exception:
+            pass
     new_title = format_plex_edited_title(
         media_type=media_type,
         title=cur_title,
