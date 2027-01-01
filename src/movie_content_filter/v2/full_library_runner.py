@@ -319,7 +319,8 @@ _CLEAN_ONLY_STEM_RE = re.compile(r"(?:[\s._\-]+clean\b|_clean\b)", re.IGNORECASE
 
 
 def _is_already_censored_filename(path_str: str) -> bool:
-    return bool(_CENSORED_STEM_RE.search(Path(path_str).stem))
+    stem = Path(path_str).stem
+    return bool(_CENSORED_STEM_RE.search(stem)) or stem.upper().endswith("_CLEAN")
 
 
 def _is_clean_only_filename(path_str: str) -> bool:
@@ -1098,6 +1099,44 @@ class FullLibraryOrchestrator:
                 continue
         return None
 
+    def _copy_clean_movie_from_backup_to_movies_root(self, src: Path, title: str) -> None:
+        """When a replacement original in E:\\Original unblurred movies verifies 0 f-words & 0 nudity,
+        copy it asynchronously to D:\\Movies\\<Folder>\\<stem>_CLEAN<ext> so Plex sees it and SafeVision
+        never re-scans or reprocesses it."""
+        try:
+            in_backup = src.resolve().is_relative_to(self.movie_backup_root.resolve())
+        except (ValueError, OSError):
+            in_backup = False
+        if not in_backup:
+            return
+        try:
+            rel_parent = src.resolve().parent.relative_to(self.movie_backup_root.resolve())
+        except ValueError:
+            rel_parent = Path(src.parent.name)
+        dst_dir = self.movie_root / (rel_parent if rel_parent != Path(".") else Path(src.stem))
+        dst = dst_dir / f"{src.stem}_CLEAN{src.suffix}"
+        if dst.is_file():
+            return
+
+        def _do_copy() -> None:
+            try:
+                dst_dir.mkdir(parents=True, exist_ok=True)
+                tmp = dst.with_name(dst.name + ".sv_clean_tmp")
+                shutil.copy2(str(src), str(tmp))
+                os.replace(tmp, dst)
+                # Also copy sidecar subtitles if present
+                for sub_ext in (".srt", ".vtt", ".ass", ".ssa", ".sub", ".idx"):
+                    for sc in src.parent.glob(f"*{sub_ext}"):
+                        sc_dst = dst_dir / sc.name
+                        if sc.is_file() and not sc_dst.exists():
+                            shutil.copy2(str(sc), str(sc_dst))
+            except Exception as exc:
+                with self._lock:
+                    self.warnings.append(f"Clean-copy failed for {title}: {exc}")
+
+        with self._lock:
+            self._pending_deploy_futs.append(self._deploy_pool.submit(_do_copy))
+
     def process_one_job(
         self,
         row: sqlite3.Row,
@@ -1202,6 +1241,8 @@ class FullLibraryOrchestrator:
                                     job_id,
                                 ),
                             )
+                        if media_type == "movie":
+                            self._copy_clean_movie_from_backup_to_movies_root(file_path, title)
                         self.emit_dashboard(
                             state="RUNNING",
                             stage="Skipped (0 F-Words)",
@@ -1405,6 +1446,8 @@ class FullLibraryOrchestrator:
                                 job_id,
                             ),
                         )
+                    if media_type == "movie":
+                        self._copy_clean_movie_from_backup_to_movies_root(file_path, title)
                     self.emit_dashboard(
                         state="RUNNING",
                         stage="Skipped (No Content to Filter)",
