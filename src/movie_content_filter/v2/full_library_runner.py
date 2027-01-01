@@ -1904,29 +1904,23 @@ class FullLibraryOrchestrator:
                 break
             with self._lock:
                 next_rows = self._conn.execute(
-                    "SELECT * FROM full_library_jobs WHERE status = 'QUEUED' ORDER BY priority ASC, job_id ASC LIMIT 3"
+                    "SELECT * FROM full_library_jobs WHERE status = 'QUEUED' ORDER BY priority ASC, job_id ASC LIMIT 2"
                 ).fetchall()
             if not next_rows:
                 break
 
-            # Multi-Worker GPU Whisper Turbo Mode: when >=2 consecutive PROFANITY_ONLY jobs are queued,
-            # run up to 3 persistent faster-whisper workers concurrently (~7.2 GB / 12.2 GB VRAM,
-            # ~95-100% RTX 5070 GPU) in a continuous sliding window with 1-pass NVMe staging,
+            # 2-Worker GPU Whisper Turbo Mode: when >=2 consecutive PROFANITY_ONLY jobs are queued,
+            # run 2 persistent faster-whisper workers concurrently (~9.6 GB / 12.2 GB active VRAM,
+            # 0 RAM spill, ~95-100% RTX 5070 GPU) in a continuous sliding window with 1-pass NVMe staging,
             # and drain/unload cleanly before any BOTH/BLUR_ONLY nudity job starts.
+            # (3 active batch=32 workers spike to ~14.4 GB VRAM and spill into system RAM on 12 GB GPUs.)
             consec_prof = 0
             for _nr in next_rows:
                 if bool(_nr["run_profanity"]) and not bool(_nr["run_nudity_blur"]):
                     consec_prof += 1
                 else:
                     break
-            req_workers = int(os.environ.get("SAFEVISION_PROFANITY_TURBO_WORKERS", "3"))
-            try:
-                import psutil as _psutil
-                avail_gb = _psutil.virtual_memory().available / (1024**3)
-                if avail_gb < 6.0:
-                    req_workers = min(req_workers, 2)
-            except Exception:
-                pass
+            req_workers = int(os.environ.get("SAFEVISION_PROFANITY_TURBO_WORKERS", "2"))
             turbo_workers = min(max(2, req_workers), consec_prof)
             if max_items is not None:
                 turbo_workers = min(turbo_workers, max(0, max_items - processed_count))
