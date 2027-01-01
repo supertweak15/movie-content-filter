@@ -414,6 +414,16 @@ class FullLibraryOrchestrator:
         self.completed_durations: list[float] = []
         self._persistent_whisper: PersistentWhisperClient | None = None
         self._lock = threading.RLock()
+        self._usb_stage_lock = threading.Lock()
+        self._staged_src_dir = self.render_tmp_dir / "staged_src"
+        self._staged_src_dir.mkdir(parents=True, exist_ok=True)
+        # Clean up any leftover NVMe-staged sources from an interrupted prior run
+        for _stale in self._staged_src_dir.glob("*"):
+            try:
+                if _stale.is_file():
+                    _stale.unlink(missing_ok=True)
+            except OSError:
+                pass
         self._deploy_pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="sv2-deploy")
         self._audio_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sv2-wav-prefetch")
         self._pending_deploy_futs: list[Future[None]] = []
@@ -1099,16 +1109,72 @@ class FullLibraryOrchestrator:
                 continue
         return None
 
-    def _copy_clean_movie_from_backup_to_movies_root(self, src: Path, title: str) -> None:
+    def _stage_usb_source_to_nvme(self, src: Path, job_id: int, title: str) -> Path | None:
+        """Stage a source movie ONCE sequentially from USB HDD (e.g. E:\\) onto fast local NVMe SSD.
+
+        Eliminates double-reading (WAV extract + audio-mute remux) and USB drive-head thrashing
+        when multiple GPU Whisper workers and background deployers are active simultaneously.
+        Returns the NVMe-staged Path on success, or None to read directly from ``src``.
+        """
+        try:
+            src_drive = src.drive.upper()
+            tmp_drive = self._staged_src_dir.drive.upper()
+            if not src_drive or not tmp_drive or src_drive == tmp_drive:
+                return None
+            if src_drive != "E:":
+                return None
+            fsize = src.stat().st_size
+            # Skip staging very large 4K remuxes (>25 GB) or when NVMe has <40 GB free
+            if fsize <= 0 or fsize > 25 * (1024**3):
+                return None
+            free_bytes = shutil.disk_usage(str(self._staged_src_dir)).free
+            if free_bytes < max(40 * (1024**3), fsize * 3):
+                return None
+            dst = self._staged_src_dir / f"job_{job_id}_{src.name}"
+            tmp = dst.with_name(dst.name + ".sv_stage_tmp")
+            self.emit_dashboard(
+                state="RUNNING",
+                stage="Staging Source to NVMe (1-Pass USB Read)",
+                current_item=title,
+                current_item_pct=3.0,
+                latest_action=f"Copying {fsize / (1024**3):.2f} GB sequentially from {src_drive} to NVMe SSD",
+            )
+            with self._usb_stage_lock:
+                # Re-check free space under lock before copying
+                if shutil.disk_usage(str(self._staged_src_dir)).free < max(35 * (1024**3), fsize * 2):
+                    return None
+                shutil.copy2(str(src), str(tmp))
+                os.replace(str(tmp), str(dst))
+            return dst
+        except Exception as exc:
+            try:
+                tmp_cand = self._staged_src_dir / f"job_{job_id}_{src.name}.sv_stage_tmp"
+                tmp_cand.unlink(missing_ok=True)
+            except OSError:
+                pass
+            with self._lock:
+                self.warnings.append(f"NVMe source staging skipped for {title}: {exc}")
+            return None
+
+    def _copy_clean_movie_from_backup_to_movies_root(
+        self,
+        src: Path,
+        title: str,
+        *,
+        staged_src: Path | None = None,
+    ) -> bool:
         """When a replacement original in E:\\Original unblurred movies verifies 0 f-words & 0 nudity,
         copy it asynchronously to D:\\Movies\\<Folder>\\<stem>_CLEAN<ext> so Plex sees it and SafeVision
-        never re-scans or reprocesses it."""
+        never re-scans or reprocesses it.
+
+        Returns True if ownership of ``staged_src`` was handed off to the background copy task.
+        """
         try:
             in_backup = src.resolve().is_relative_to(self.movie_backup_root.resolve())
         except (ValueError, OSError):
             in_backup = False
         if not in_backup:
-            return
+            return False
         try:
             rel_parent = src.resolve().parent.relative_to(self.movie_backup_root.resolve())
         except ValueError:
@@ -1116,13 +1182,17 @@ class FullLibraryOrchestrator:
         dst_dir = self.movie_root / (rel_parent if rel_parent != Path(".") else Path(src.stem))
         dst = dst_dir / f"{src.stem}_CLEAN{src.suffix}"
         if dst.is_file():
-            return
+            return False
 
         def _do_copy() -> None:
             try:
                 dst_dir.mkdir(parents=True, exist_ok=True)
                 tmp = dst.with_name(dst.name + ".sv_clean_tmp")
-                shutil.copy2(str(src), str(tmp))
+                if staged_src is not None and staged_src.is_file():
+                    shutil.copy2(str(staged_src), str(tmp))
+                else:
+                    with self._usb_stage_lock:
+                        shutil.copy2(str(src), str(tmp))
                 os.replace(tmp, dst)
                 # Also copy sidecar subtitles if present
                 for sub_ext in (".srt", ".vtt", ".ass", ".ssa", ".sub", ".idx"):
@@ -1133,9 +1203,16 @@ class FullLibraryOrchestrator:
             except Exception as exc:
                 with self._lock:
                     self.warnings.append(f"Clean-copy failed for {title}: {exc}")
+            finally:
+                if staged_src is not None:
+                    try:
+                        staged_src.unlink(missing_ok=True)
+                    except OSError:
+                        pass
 
         with self._lock:
             self._pending_deploy_futs.append(self._deploy_pool.submit(_do_copy))
+        return staged_src is not None
 
     def process_one_job(
         self,
@@ -1178,6 +1255,9 @@ class FullLibraryOrchestrator:
 
         render_out = self.render_tmp_dir / f"job_{job_id}_{file_path.stem[:48]}{file_path.suffix}"
         handed_off_to_bg = False
+        staged_src: Path | None = None
+        staged_handed_off = False
+        work_file_path: Path = file_path
         prefetched_wav: Path | None = None
         try:
             if not file_path.is_file():
@@ -1218,9 +1298,41 @@ class FullLibraryOrchestrator:
                     latest_action=f"Reused existing cache run {run_id[:10]} for {title}",
                 )
             else:
-                # 2. Check embedded subtitles for non-R / non-TV-MA PROFANITY_ONLY candidates before spinning up Whisper
-                # (for R / NC-17 / TV-MA we always run faster-whisper directly, so skip the wasted full-file ffmpeg sub scan!)
+                # 2. Check sidecar subtitles first (instant, zero USB read!) for non-R / non-TV-MA PROFANITY_ONLY
                 norm_r = str(row["content_rating"]).upper().replace("-", "").strip()
+                if run_prof and not run_blur and norm_r not in {"R", "NC17", "TVMA"}:
+                    sidecar_sub = scan_subtitles_for_f_words(file_path, check_embedded=False)
+                    if sidecar_sub.scanned and sidecar_sub.f_word_count == 0:
+                        with self._lock, self._conn:
+                            self._conn.execute(
+                                "UPDATE full_library_jobs SET status='SKIPPED', reason=?, elapsed_seconds=?, updated_utc=? WHERE job_id=?",
+                                (
+                                    f"Sidecar subtitle verified 0 f-words ({sidecar_sub.source}) and no Moderate/Severe nudity",
+                                    round(time.perf_counter() - t_job, 2),
+                                    utc_now_iso(),
+                                    job_id,
+                                ),
+                            )
+                        if media_type == "movie":
+                            self._copy_clean_movie_from_backup_to_movies_root(file_path, title)
+                        self.emit_dashboard(
+                            state="RUNNING",
+                            stage="Skipped (0 F-Words)",
+                            current_item=title,
+                            current_item_pct=100.0,
+                            latest_action=f"Skipped {title}: 0 f-words in {sidecar_sub.source}",
+                        )
+                        return
+
+                # 2b. For PROFANITY_ONLY movies on USB HDD (E:), stage ONCE sequentially to NVMe SSD
+                #     so embedded-sub check, WAV extract (~3s), and audio-mute remux (~8s) run at NVMe speed!
+                if run_prof and not run_blur and media_type == "movie":
+                    staged_src = self._stage_usb_source_to_nvme(file_path, job_id, title)
+                    if staged_src is not None:
+                        work_file_path = staged_src
+
+                # 2c. Check embedded subtitles for non-R / non-TV-MA PROFANITY_ONLY candidates before spinning up Whisper
+                # (for R / NC-17 / TV-MA we always run faster-whisper directly, so skip the wasted full-file ffmpeg sub scan!)
                 if run_prof and not run_blur and norm_r not in {"R", "NC17", "TVMA"}:
                     self.emit_dashboard(
                         state="RUNNING",
@@ -1229,7 +1341,7 @@ class FullLibraryOrchestrator:
                         current_item_pct=5.0,
                         latest_action=f"Scanning embedded subtitles on {title}",
                     )
-                    emb_sub = scan_subtitles_for_f_words(file_path, check_embedded=True)
+                    emb_sub = scan_subtitles_for_f_words(work_file_path, check_embedded=True)
                     if emb_sub.scanned and emb_sub.f_word_count == 0:
                         with self._lock, self._conn:
                             self._conn.execute(
@@ -1242,7 +1354,9 @@ class FullLibraryOrchestrator:
                                 ),
                             )
                         if media_type == "movie":
-                            self._copy_clean_movie_from_backup_to_movies_root(file_path, title)
+                            staged_handed_off = self._copy_clean_movie_from_backup_to_movies_root(
+                                file_path, title, staged_src=staged_src
+                            )
                         self.emit_dashboard(
                             state="RUNNING",
                             stage="Skipped (0 F-Words)",
@@ -1419,7 +1533,7 @@ class FullLibraryOrchestrator:
                         }
                 else:
                     analysis_res = run_full_movie_qualification(
-                        movie_path=file_path,
+                        movie_path=work_file_path,
                         qual_dir=qual_dir,
                         enable_clip_male_veto=True,
                         enable_clip_screen_recovery=True,
@@ -1447,7 +1561,9 @@ class FullLibraryOrchestrator:
                             ),
                         )
                     if media_type == "movie":
-                        self._copy_clean_movie_from_backup_to_movies_root(file_path, title)
+                        staged_handed_off = self._copy_clean_movie_from_backup_to_movies_root(
+                            file_path, title, staged_src=staged_src
+                        )
                     self.emit_dashboard(
                         state="RUNNING",
                         stage="Skipped (No Content to Filter)",
@@ -1485,8 +1601,8 @@ class FullLibraryOrchestrator:
                     progress_cb=_on_render_progress,
                 )
 
-            # Allow up to 4 in-flight background CPU/HDD deploys (3 worker threads) so RTX 5070 never stalls!
-            self._await_deploy_slot(max_inflight=4)
+            # Allow up to 6 in-flight background CPU/NVMe deploys (3 worker threads) so RTX 5070 never stalls!
+            self._await_deploy_slot(max_inflight=6)
             self._bg_deploy_title = title
 
             def _bg_finish_and_deploy() -> None:
@@ -1494,7 +1610,7 @@ class FullLibraryOrchestrator:
                     render_res = pre_rendered_res
                     if render_res is None:
                         render_res = render_full_edited_media(
-                            movie_path=file_path,
+                            movie_path=work_file_path,
                             cache_db_path=active_cache_db,
                             run_id=run_id,
                             output_path=render_out,
@@ -1702,11 +1818,17 @@ class FullLibraryOrchestrator:
                         render_out.unlink(missing_ok=True)
                     except OSError:
                         pass
+                    if staged_src is not None:
+                        try:
+                            staged_src.unlink(missing_ok=True)
+                        except OSError:
+                            pass
                     self._bg_deploy_title = ""
 
             with self._lock:
                 self._pending_deploy_futs.append(self._deploy_pool.submit(_bg_finish_and_deploy))
             handed_off_to_bg = True
+            staged_handed_off = staged_src is not None
             self.emit_dashboard(
                 state="RUNNING",
                 stage="Handed Off to Background CPU/Disk Deployer",
@@ -1760,6 +1882,11 @@ class FullLibraryOrchestrator:
                     prefetched_wav.unlink(missing_ok=True)
                 except OSError:
                     pass
+            if staged_src is not None and not staged_handed_off:
+                try:
+                    staged_src.unlink(missing_ok=True)
+                except OSError:
+                    pass
             if not handed_off_to_bg:
                 try:
                     render_out.unlink(missing_ok=True)
@@ -1777,20 +1904,34 @@ class FullLibraryOrchestrator:
                 break
             with self._lock:
                 next_rows = self._conn.execute(
-                    "SELECT * FROM full_library_jobs WHERE status = 'QUEUED' ORDER BY priority ASC, job_id ASC LIMIT 2"
+                    "SELECT * FROM full_library_jobs WHERE status = 'QUEUED' ORDER BY priority ASC, job_id ASC LIMIT 3"
                 ).fetchall()
             if not next_rows:
                 break
 
-            # 2-Worker GPU Whisper Turbo Mode: when >=2 consecutive PROFANITY_ONLY jobs are queued,
-            # run 2 persistent faster-whisper workers concurrently (~8-10.5 GB VRAM, ~99% RTX 5070 GPU,
-            # ~2x throughput!) and drain/unload cleanly before any BOTH/BLUR_ONLY nudity job starts.
-            both_prof_only = (
-                len(next_rows) >= 2
-                and all(bool(r["run_profanity"]) and not bool(r["run_nudity_blur"]) for r in next_rows)
-                and (max_items is None or (processed_count + 2 <= max_items))
-            )
-            if both_prof_only:
+            # Multi-Worker GPU Whisper Turbo Mode: when >=2 consecutive PROFANITY_ONLY jobs are queued,
+            # run up to 3 persistent faster-whisper workers concurrently (~7.2 GB / 12.2 GB VRAM,
+            # ~95-100% RTX 5070 GPU) in a continuous sliding window with 1-pass NVMe staging,
+            # and drain/unload cleanly before any BOTH/BLUR_ONLY nudity job starts.
+            consec_prof = 0
+            for _nr in next_rows:
+                if bool(_nr["run_profanity"]) and not bool(_nr["run_nudity_blur"]):
+                    consec_prof += 1
+                else:
+                    break
+            req_workers = int(os.environ.get("SAFEVISION_PROFANITY_TURBO_WORKERS", "3"))
+            try:
+                import psutil as _psutil
+                avail_gb = _psutil.virtual_memory().available / (1024**3)
+                if avail_gb < 6.0:
+                    req_workers = min(req_workers, 2)
+            except Exception:
+                pass
+            turbo_workers = min(max(2, req_workers), consec_prof)
+            if max_items is not None:
+                turbo_workers = min(turbo_workers, max(0, max_items - processed_count))
+
+            if turbo_workers >= 2:
                 self._cancel_or_cleanup_prefetched_wav()
                 if self._persistent_whisper is None:
                     self._persistent_whisper = PersistentWhisperClient(
@@ -1798,12 +1939,16 @@ class FullLibraryOrchestrator:
                         batch_size=DEFAULT_WHISPER_BATCH_SIZE,
                         beam_size=DEFAULT_WHISPER_BEAM_SIZE,
                     )
-                w0 = self._persistent_whisper
-                w1 = PersistentWhisperClient(
-                    model=DEFAULT_WHISPER_MODEL,
-                    batch_size=DEFAULT_WHISPER_BATCH_SIZE,
-                    beam_size=DEFAULT_WHISPER_BEAM_SIZE,
-                )
+                extra_clients: list[PersistentWhisperClient] = []
+                for _ in range(turbo_workers - 1):
+                    extra_clients.append(
+                        PersistentWhisperClient(
+                            model=DEFAULT_WHISPER_MODEL,
+                            batch_size=DEFAULT_WHISPER_BATCH_SIZE,
+                            beam_size=DEFAULT_WHISPER_BEAM_SIZE,
+                        )
+                    )
+                all_clients = [self._persistent_whisper, *extra_clients]
                 count_lock = threading.Lock()
 
                 def _prof_worker_loop(wc: PersistentWhisperClient) -> None:
@@ -1827,16 +1972,16 @@ class FullLibraryOrchestrator:
                             processed_count += 1
 
                 try:
-                    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="sv2-prof-gpu") as prof_pool:
-                        f0 = prof_pool.submit(_prof_worker_loop, w0)
-                        f1 = prof_pool.submit(_prof_worker_loop, w1)
-                        f0.result()
-                        f1.result()
+                    with ThreadPoolExecutor(max_workers=len(all_clients), thread_name_prefix="sv2-prof-gpu") as prof_pool:
+                        futs = [prof_pool.submit(_prof_worker_loop, wc) for wc in all_clients]
+                        for fut in futs:
+                            fut.result()
                 finally:
-                    try:
-                        w1.close()
-                    except Exception:
-                        pass
+                    for ec in extra_clients:
+                        try:
+                            ec.close()
+                        except Exception:
+                            pass
                 continue
 
             self.process_one_job(next_rows[0])
