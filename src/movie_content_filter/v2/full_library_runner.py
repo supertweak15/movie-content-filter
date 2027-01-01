@@ -1927,10 +1927,15 @@ class FullLibraryOrchestrator:
 
             if turbo_workers >= 2:
                 self._cancel_or_cleanup_prefetched_wav()
+                # Use batch_size=16 per worker in 2-worker Turbo Mode (~7.5-8.5 GB / 12.2 GB VRAM,
+                # 0 shared-memory RAM spill, higher GPU power/throughput than 2x batch=32 which hits 11.8 GB VRAM).
+                turbo_batch = min(DEFAULT_WHISPER_BATCH_SIZE, int(os.environ.get("SAFEVISION_TURBO_WHISPER_BATCH", "16")))
+                if self._persistent_whisper is not None and getattr(self._persistent_whisper, "batch_size", None) != turbo_batch:
+                    self._shutdown_persistent_whisper()
                 if self._persistent_whisper is None:
                     self._persistent_whisper = PersistentWhisperClient(
                         model=DEFAULT_WHISPER_MODEL,
-                        batch_size=DEFAULT_WHISPER_BATCH_SIZE,
+                        batch_size=turbo_batch,
                         beam_size=DEFAULT_WHISPER_BEAM_SIZE,
                     )
                 extra_clients: list[PersistentWhisperClient] = []
@@ -1938,7 +1943,7 @@ class FullLibraryOrchestrator:
                     extra_clients.append(
                         PersistentWhisperClient(
                             model=DEFAULT_WHISPER_MODEL,
-                            batch_size=DEFAULT_WHISPER_BATCH_SIZE,
+                            batch_size=turbo_batch,
                             beam_size=DEFAULT_WHISPER_BEAM_SIZE,
                         )
                     )
