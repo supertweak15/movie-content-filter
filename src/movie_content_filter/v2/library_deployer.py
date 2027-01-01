@@ -1766,6 +1766,21 @@ def update_and_verify_plex_edited_metadata(
     if not file_recognized:
         raise ValidationFailedError(f"Plex part paths {parts} do not include deployed file {deployed_file_path}")
 
+    poster_overlay_res: dict[str, Any] = {"applied": False}
+    if target_sec_type == "movie" and (has_profanity_muting or has_nudity_blur):
+        try:
+            from .poster_overlay import apply_plex_poster_overlay
+
+            poster_overlay_res = apply_plex_poster_overlay(
+                plex_base_url=base,
+                plex_token=plex_token,
+                rating_key=str(rkey),
+                has_profanity_muting=has_profanity_muting,
+                has_nudity_blur=has_nudity_blur,
+            )
+        except Exception as _po_exc:
+            poster_overlay_res = {"applied": False, "error": str(_po_exc)}
+
     return {
         "plex_verified": True,
         "section_key": sec_key,
@@ -1773,6 +1788,7 @@ def update_and_verify_plex_edited_metadata(
         "old_title": cur_title,
         "new_title": verified_title,
         "parts": parts,
+        "poster_overlay": poster_overlay_res,
     }
 
 
