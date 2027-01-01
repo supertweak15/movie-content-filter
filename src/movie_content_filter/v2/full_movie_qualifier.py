@@ -2288,8 +2288,9 @@ def run_full_movie_qualification(
                         if nxt_idx >= len(chunks):
                             return
                         # Prefetch 1 chunk ahead whenever >= 4 GB RAM is free (keeps GPU fed continuously!)
+                        # Only prefetch if >= 6.0 GB RAM is free (keeps peak RAM lean on 100+ chunk movies)
                         avail_gb = psutil.virtual_memory().available / (1024 ** 3)
-                        if avail_gb < 4.0:
+                        if avail_gb < 6.0:
                             return
                         _, ns, ne = chunks[nxt_idx]
                         prefetch_idx = nxt_idx
@@ -2416,8 +2417,8 @@ def run_full_movie_qualification(
 
                         del frames, pts_ms
                         # Avoid stop-the-world GC + CUDA allocator teardown on every single chunk (210x/movie!);
-                        # run only every 10 chunks or when free RAM drops below 6 GB.
-                        if ((c_idx + 1) % 10 == 0) or (psutil.virtual_memory().available < 6 * 1024 ** 3):
+                        # run every 5 chunks or when free RAM drops below 8 GB to keep heavy-nudity movies lean.
+                        if ((c_idx + 1) % 5 == 0) or (psutil.virtual_memory().available < 8 * 1024 ** 3):
                             gc.collect()
                             torch.cuda.empty_cache()
 
