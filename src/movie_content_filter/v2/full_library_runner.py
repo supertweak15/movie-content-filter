@@ -430,11 +430,16 @@ class FullLibraryOrchestrator:
                 pass
             self._persistent_whisper = None
 
-    def _await_deploy_slot(self, max_inflight: int = 4) -> None:
+    def _await_deploy_slot(self, max_inflight: int = 6) -> None:
         """Keep at most ``max_inflight`` background renders/deploys queued so GPU never stalls."""
-        self._pending_deploy_futs = [f for f in self._pending_deploy_futs if not f.done()]
-        while len(self._pending_deploy_futs) >= max_inflight:
-            oldest = self._pending_deploy_futs.pop(0)
+        while True:
+            oldest: Future[None] | None = None
+            with self._lock:
+                self._pending_deploy_futs = [f for f in self._pending_deploy_futs if not f.done()]
+                if len(self._pending_deploy_futs) >= max_inflight:
+                    oldest = self._pending_deploy_futs.pop(0)
+            if oldest is None:
+                break
             oldest.result()
         if self._fatal_disk_error is not None:
             err = self._fatal_disk_error
@@ -442,8 +447,9 @@ class FullLibraryOrchestrator:
             raise err
 
     def _await_pending_deploy(self) -> None:
-        futs = list(self._pending_deploy_futs)
-        self._pending_deploy_futs.clear()
+        with self._lock:
+            futs = list(self._pending_deploy_futs)
+            self._pending_deploy_futs.clear()
         try:
             for fut in futs:
                 fut.result()
@@ -1092,7 +1098,12 @@ class FullLibraryOrchestrator:
                 continue
         return None
 
-    def process_one_job(self, row: sqlite3.Row) -> None:
+    def process_one_job(
+        self,
+        row: sqlite3.Row,
+        *,
+        whisper_client: PersistentWhisperClient | None = None,
+    ) -> None:
         job_id = int(row["job_id"])
         title = str(row["title"])
         media_type = str(row["media_type"])
@@ -1151,9 +1162,10 @@ class FullLibraryOrchestrator:
 
             # 0. Respect active Plex playback BEFORE starting GPU work
             self.wait_for_plex_idle(title, "Analysis")
-            prefetched_wav = self._consume_prefetched_wav(job_id) if run_prof else None
+            prefetched_wav = self._consume_prefetched_wav(job_id) if (run_prof and whisper_client is None) else None
             # Start extracting WAV for the NEXT queued Whisper item on CPU while GPU runs this item!
-            self._maybe_prefetch_next_wav(job_id)
+            if whisper_client is None:
+                self._maybe_prefetch_next_wav(job_id)
 
             # 1. Reuse existing valid SQLite analysis cache if present (skip when explicitly flagged for reprocess!)
             reused = None if force_fresh else self._find_reusable_cache(cache_db_path, source_fp, file_size)
@@ -1221,13 +1233,16 @@ class FullLibraryOrchestrator:
                 # release 100% of VRAM before any nudity-blur job!
                 active_whisper: PersistentWhisperClient | None = None
                 if run_prof and not run_blur:
-                    if self._persistent_whisper is None:
-                        self._persistent_whisper = PersistentWhisperClient(
-                            model=DEFAULT_WHISPER_MODEL,
-                            batch_size=DEFAULT_WHISPER_BATCH_SIZE,
-                            beam_size=DEFAULT_WHISPER_BEAM_SIZE,
-                        )
-                    active_whisper = self._persistent_whisper
+                    if whisper_client is not None:
+                        active_whisper = whisper_client
+                    else:
+                        if self._persistent_whisper is None:
+                            self._persistent_whisper = PersistentWhisperClient(
+                                model=DEFAULT_WHISPER_MODEL,
+                                batch_size=DEFAULT_WHISPER_BATCH_SIZE,
+                                beam_size=DEFAULT_WHISPER_BEAM_SIZE,
+                            )
+                        active_whisper = self._persistent_whisper
                 else:
                     self._shutdown_persistent_whisper()
 
@@ -1646,7 +1661,8 @@ class FullLibraryOrchestrator:
                         pass
                     self._bg_deploy_title = ""
 
-            self._pending_deploy_futs.append(self._deploy_pool.submit(_bg_finish_and_deploy))
+            with self._lock:
+                self._pending_deploy_futs.append(self._deploy_pool.submit(_bg_finish_and_deploy))
             handed_off_to_bg = True
             self.emit_dashboard(
                 state="RUNNING",
@@ -1717,12 +1733,70 @@ class FullLibraryOrchestrator:
             if max_items is not None and processed_count >= max_items:
                 break
             with self._lock:
-                row = self._conn.execute(
-                    "SELECT * FROM full_library_jobs WHERE status = 'QUEUED' ORDER BY priority ASC, job_id ASC LIMIT 1"
-                ).fetchone()
-            if row is None:
+                next_rows = self._conn.execute(
+                    "SELECT * FROM full_library_jobs WHERE status = 'QUEUED' ORDER BY priority ASC, job_id ASC LIMIT 2"
+                ).fetchall()
+            if not next_rows:
                 break
-            self.process_one_job(row)
+
+            # 2-Worker GPU Whisper Turbo Mode: when >=2 consecutive PROFANITY_ONLY jobs are queued,
+            # run 2 persistent faster-whisper workers concurrently (~8-10.5 GB VRAM, ~99% RTX 5070 GPU,
+            # ~2x throughput!) and drain/unload cleanly before any BOTH/BLUR_ONLY nudity job starts.
+            both_prof_only = (
+                len(next_rows) >= 2
+                and all(bool(r["run_profanity"]) and not bool(r["run_nudity_blur"]) for r in next_rows)
+                and (max_items is None or (processed_count + 2 <= max_items))
+            )
+            if both_prof_only:
+                self._cancel_or_cleanup_prefetched_wav()
+                if self._persistent_whisper is None:
+                    self._persistent_whisper = PersistentWhisperClient(
+                        model=DEFAULT_WHISPER_MODEL,
+                        batch_size=DEFAULT_WHISPER_BATCH_SIZE,
+                        beam_size=DEFAULT_WHISPER_BEAM_SIZE,
+                    )
+                w0 = self._persistent_whisper
+                w1 = PersistentWhisperClient(
+                    model=DEFAULT_WHISPER_MODEL,
+                    batch_size=DEFAULT_WHISPER_BATCH_SIZE,
+                    beam_size=DEFAULT_WHISPER_BEAM_SIZE,
+                )
+                count_lock = threading.Lock()
+
+                def _prof_worker_loop(wc: PersistentWhisperClient) -> None:
+                    nonlocal processed_count
+                    while True:
+                        with self._lock:
+                            if max_items is not None and processed_count >= max_items:
+                                return
+                            cand = self._conn.execute(
+                                "SELECT * FROM full_library_jobs WHERE status = 'QUEUED' ORDER BY priority ASC, job_id ASC LIMIT 1"
+                            ).fetchone()
+                            if cand is None or not bool(cand["run_profanity"]) or bool(cand["run_nudity_blur"]):
+                                return
+                            self._conn.execute(
+                                "UPDATE full_library_jobs SET status = 'RUNNING', updated_utc = ? WHERE job_id = ?",
+                                (utc_now_iso(), int(cand["job_id"])),
+                            )
+                            self._conn.commit()
+                        self.process_one_job(cand, whisper_client=wc)
+                        with count_lock:
+                            processed_count += 1
+
+                try:
+                    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="sv2-prof-gpu") as prof_pool:
+                        f0 = prof_pool.submit(_prof_worker_loop, w0)
+                        f1 = prof_pool.submit(_prof_worker_loop, w1)
+                        f0.result()
+                        f1.result()
+                finally:
+                    try:
+                        w1.close()
+                    except Exception:
+                        pass
+                continue
+
+            self.process_one_job(next_rows[0])
             processed_count += 1
 
         # Wait for the final background CPU/Disk deploy to finish cleanly before writing final summary!
