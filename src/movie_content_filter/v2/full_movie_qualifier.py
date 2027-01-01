@@ -376,6 +376,27 @@ def _check_memory_safety(stage: str) -> tuple[float, float]:
     return proc_gb, avail_gb
 
 
+_AUDIO_EXTRACT_LOCK = threading.Lock()
+
+
+def _resolve_asr_wav_path(qual_dir: Path, prof_dir: Path) -> Path:
+    """Stage temporary 16 kHz mono ASR WAV on fast local NVMe SSD when available.
+
+    Prevents simultaneous read+write head-seek thrashing when both source video
+    and cache live on the same spinning USB HDD (e.g. E:\\).
+    """
+    nvme_root = Path(os.environ.get("SAFEVISION_NVME_TEMP_DIR", r"C:\SafeVisionTemp"))
+    try:
+        if nvme_root.is_dir():
+            wav_dir = nvme_root / "asr_wav"
+            wav_dir.mkdir(parents=True, exist_ok=True)
+            safe_name = f"{qual_dir.name}_{os.getpid()}_{threading.get_ident()}.wav"
+            return wav_dir / safe_name
+    except Exception:
+        pass
+    return prof_dir / "temp_asr_16k_mono.wav"
+
+
 def _stage1_profanity_analyze_once(
     *,
     movie_path: Path,
@@ -392,7 +413,7 @@ def _stage1_profanity_analyze_once(
     t0 = time.perf_counter()
     prof_dir = qual_dir / "01-profanity"
     prof_dir.mkdir(parents=True, exist_ok=True)
-    asr_wav = prof_dir / "temp_asr_16k_mono.wav"
+    asr_wav = _resolve_asr_wav_path(qual_dir, prof_dir)
     out_json = prof_dir / "profanity-analyze-once.json"
     prog_json = prof_dir / "profanity-progress.json"
 
@@ -412,10 +433,11 @@ def _stage1_profanity_analyze_once(
             overall_pct=2.0,
             completed_movie_sec=0.0,
             eta_confidence="LOW",
-            latest_action=f"Extracting temporary 16 kHz mono WAV for faster-whisper {whisper_model}",
+            latest_action=f"Extracting temporary 16 kHz mono WAV to NVMe for faster-whisper {whisper_model}",
         )
         t_ext = time.perf_counter()
-        subprocess.run(build_asr_wav_ffmpeg_cmd(movie_path, asr_wav), check=True)
+        with _AUDIO_EXTRACT_LOCK:
+            subprocess.run(build_asr_wav_ffmpeg_cmd(movie_path, asr_wav), check=True)
         extract_sec = round(time.perf_counter() - t_ext, 3)
 
         emit_status(
