@@ -893,6 +893,50 @@ def _render_smart_segment_copy(
                         f"falling back to full NVENC"
                     )
         _ = validate_edited_media(src, out, ffmpeg_bin=ffmpeg_bin, ffprobe_bin=ffprobe_bin)
+        # Guard against Matroska A/V interleave skew (> 2 MB between first video & audio packets
+        # can cause players/Plex to drop audio and stutter near HEVC blur segment seams).
+        if out.suffix.lower() == ".mkv" and orig_probe["audio_count"] > 0:
+            try:
+                _vp = subprocess.check_output(
+                    [
+                        ffprobe_bin, "-v", "error", "-select_streams", "v:0",
+                        "-read_intervals", "0%+0.2",
+                        "-show_entries", "packet=pos", "-of", "csv=p=0", str(out),
+                    ],
+                    text=True,
+                    timeout=15.0,
+                ).splitlines()
+                _ap = subprocess.check_output(
+                    [
+                        ffprobe_bin, "-v", "error", "-select_streams", "a:0",
+                        "-read_intervals", "0%+0.2",
+                        "-show_entries", "packet=pos", "-of", "csv=p=0", str(out),
+                    ],
+                    text=True,
+                    timeout=15.0,
+                ).splitlines()
+                if _vp and _ap and _vp[0].strip().isdigit() and _ap[0].strip().isdigit():
+                    _skew_bytes = abs(int(_vp[0].strip()) - int(_ap[0].strip()))
+                    if _skew_bytes > 2 * 1024 * 1024:
+                        _reinterleaved = out.with_name(f"{out.stem}.sv_interleave{out.suffix}")
+                        _ri = subprocess.run(
+                            [
+                                ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-y",
+                                "-i", str(out), "-i", str(out),
+                                "-map", "0:v:0", "-map", "1:a?", "-map", "1:s?",
+                                "-c", "copy", "-max_interleave_delta", "0",
+                                str(_reinterleaved),
+                            ],
+                            capture_output=True,
+                            text=True,
+                            timeout=300.0,
+                        )
+                        if _ri.returncode == 0 and _reinterleaved.is_file() and _reinterleaved.stat().st_size >= out.stat().st_size * 0.98:
+                            os.replace(str(_reinterleaved), str(out))
+                        else:
+                            _reinterleaved.unlink(missing_ok=True)
+            except Exception:
+                pass
         splice_pts = [seg_s for kind, seg_s, _ in segments[1:] if kind == "BLUR" or seg_s > 0.5][:4]
         for sp_t in splice_pts:
             sp_chk = subprocess.run(
