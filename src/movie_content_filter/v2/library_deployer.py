@@ -847,7 +847,7 @@ def _render_smart_segment_copy(
                 mux_cmd += ["-c:a", "copy"]
         if keep_subs:
             mux_cmd += ["-c:s", "copy"]
-        mux_cmd += ["-avoid_negative_ts", "make_zero"]
+        mux_cmd += ["-avoid_negative_ts", "make_zero", "-max_interleave_delta", "0"]
         if out.suffix.lower() in {".mp4", ".m4v"}:
             mux_cmd += ["-movflags", "+faststart"]
         mux_cmd.append(str(out))
