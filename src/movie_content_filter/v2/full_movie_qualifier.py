@@ -2062,7 +2062,14 @@ def run_full_movie_qualification(
             "match_count": 0,
             "skipped": not run_profanity,
         }
-        overlap_s1_s2 = bool(run_profanity and run_nudity_blur)
+        # Default OFF on 12 GB GPUs: overlapping faster-whisper (~5 GB VRAM) with TRT model loading
+        # (~5 GB VRAM) pushes RTX 5070 into Windows shared-memory paging (turning ~6.5m into ~47m!).
+        # Running Whisper cleanly first and freeing 100% of its VRAM before loading TRT is ~7x faster.
+        overlap_s1_s2 = bool(
+            run_profanity
+            and run_nudity_blur
+            and os.environ.get("SAFEVISION_OVERLAP_S1_S2", "0").strip() == "1"
+        )
         prof_pool: ThreadPoolExecutor | None = None
         prof_future: Future[tuple[list[ProfanityEventRecord], dict[str, Any]]] | None = None
 

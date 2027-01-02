@@ -1385,14 +1385,16 @@ class FullLibraryOrchestrator:
                         )
                         return
 
-                # 2b. For PROFANITY_ONLY movies on USB HDD (E:), stage ONCE sequentially to NVMe SSD
-                #     so embedded-sub check, WAV extract (~3s), and audio-mute remux (~8s) run at NVMe speed!
-                if run_prof and not run_blur and media_type == "movie":
+                # 2b. For ALL movies on USB HDD (E:) — PROFANITY_ONLY, BOTH, and BLUR_ONLY — stage ONCE
+                #     sequentially to NVMe SSD so Stage 1 WAV extract, Stage 2 2-FPS scan, Stage 3 dense
+                #     decode, Phase 2 VLM frame grabs, and NVENC/remux render ALL run at NVMe speed!
+                if media_type == "movie":
                     staged_src = self._stage_usb_source_to_nvme(file_path, job_id, title)
                     if staged_src is not None:
                         work_file_path = staged_src
-                    # Immediately start pre-staging the next 2 queued E: movies while GPU Whisper runs!
-                    self._maybe_prestage_next_usb_sources(lookahead=2)
+                    if run_prof and not run_blur:
+                        # Immediately start pre-staging the next 2 queued E: movies while GPU Whisper runs!
+                        self._maybe_prestage_next_usb_sources(lookahead=2)
 
                 # 2c. Check embedded subtitles for non-R / non-TV-MA PROFANITY_ONLY candidates before spinning up Whisper
                 # (for R / NC-17 / TV-MA we always run faster-whisper directly, so skip the wasted full-file ffmpeg sub scan!)
@@ -1525,7 +1527,7 @@ class FullLibraryOrchestrator:
                         "--phase",
                         "1",
                         "--movie",
-                        str(file_path),
+                        str(work_file_path),
                         "--qual-dir",
                         str(qual_dir),
                     ]
@@ -1574,7 +1576,7 @@ class FullLibraryOrchestrator:
                             "--phase",
                             "2",
                             "--movie",
-                            str(file_path),
+                            str(work_file_path),
                             "--qual-dir",
                             str(qual_dir),
                         ]
@@ -1655,7 +1657,7 @@ class FullLibraryOrchestrator:
                     )
 
                 pre_rendered_res = render_full_edited_media(
-                    movie_path=file_path,
+                    movie_path=work_file_path,
                     cache_db_path=active_cache_db,
                     run_id=run_id,
                     output_path=render_out,
