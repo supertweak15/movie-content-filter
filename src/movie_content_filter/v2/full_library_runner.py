@@ -1201,11 +1201,7 @@ class FullLibraryOrchestrator:
                 ).fetchall()
                 to_submit: list[tuple[int, str, Path]] = []
                 for c in cands:
-                    if (
-                        str(c["media_type"]) == "movie"
-                        and bool(c["run_profanity"])
-                        and not bool(c["run_nudity_blur"])
-                    ):
+                    if str(c["media_type"]) in ("movie", "tv"):
                         jid = int(c["job_id"])
                         fp = Path(str(c["file_path"]))
                         if fp.drive.upper() == "E:" and fp.is_file() and jid not in self._prestage_futs:
@@ -1385,16 +1381,15 @@ class FullLibraryOrchestrator:
                         )
                         return
 
-                # 2b. For ALL movies on USB HDD (E:) — PROFANITY_ONLY, BOTH, and BLUR_ONLY — stage ONCE
-                #     sequentially to NVMe SSD so Stage 1 WAV extract, Stage 2 2-FPS scan, Stage 3 dense
-                #     decode, Phase 2 VLM frame grabs, and NVENC/remux render ALL run at NVMe speed!
-                if media_type == "movie":
+                # 2b. For ALL movies AND TV episodes on USB HDD (E:) — PROFANITY_ONLY, BOTH, and BLUR_ONLY —
+                #     stage ONCE sequentially to NVMe SSD so Stage 1 WAV extract, Stage 2 2-FPS scan,
+                #     Stage 3 dense decode, Phase 2 VLM frame grabs, and NVENC/remux render ALL run at NVMe speed!
+                if media_type in ("movie", "tv"):
                     staged_src = self._stage_usb_source_to_nvme(file_path, job_id, title)
                     if staged_src is not None:
                         work_file_path = staged_src
-                    if run_prof and not run_blur:
-                        # Immediately start pre-staging the next 2 queued E: movies while GPU Whisper runs!
-                        self._maybe_prestage_next_usb_sources(lookahead=2)
+                    # Immediately start pre-staging the next upcoming E: items while GPU runs!
+                    self._maybe_prestage_next_usb_sources(lookahead=2 if (run_prof and not run_blur) else 1)
 
                 # 2c. Check embedded subtitles for non-R / non-TV-MA PROFANITY_ONLY candidates before spinning up Whisper
                 # (for R / NC-17 / TV-MA we always run faster-whisper directly, so skip the wasted full-file ffmpeg sub scan!)
