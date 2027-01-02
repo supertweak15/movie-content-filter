@@ -426,6 +426,8 @@ class FullLibraryOrchestrator:
                 pass
         self._deploy_pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="sv2-deploy")
         self._audio_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sv2-wav-prefetch")
+        self._prestage_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sv2-nvme-prestage")
+        self._prestage_futs: dict[int, Future[Path | None]] = {}
         self._pending_deploy_futs: list[Future[None]] = []
         self._bg_deploy_title: str = ""
         self._fatal_disk_error: InsufficientDiskSpaceError | None = None
@@ -546,6 +548,7 @@ class FullLibraryOrchestrator:
         self._cancel_or_cleanup_prefetched_wav()
         self._deploy_pool.shutdown(wait=True)
         self._audio_pool.shutdown(wait=False)
+        self._prestage_pool.shutdown(wait=False)
         self._shutdown_persistent_whisper()
         with self._lock:
             self._conn.close()
@@ -1109,13 +1112,31 @@ class FullLibraryOrchestrator:
                 continue
         return None
 
-    def _stage_usb_source_to_nvme(self, src: Path, job_id: int, title: str) -> Path | None:
+    @staticmethod
+    def _fast_copy_16m(src: Path, dst: Path) -> None:
+        """Sequential 16 MB-buffered file copy (faster and far less chatty on USB HDDs than default shutil.copy2)."""
+        buf_size = 16 * 1024 * 1024
+        with src.open("rb") as fin, dst.open("wb") as fout:
+            shutil.copyfileobj(fin, fout, length=buf_size)
+
+    def _stage_usb_source_to_nvme(self, src: Path, job_id: int, title: str, *, silent: bool = False) -> Path | None:
         """Stage a source movie ONCE sequentially from USB HDD (e.g. E:\\) onto fast local NVMe SSD.
 
-        Eliminates double-reading (WAV extract + audio-mute remux) and USB drive-head thrashing
-        when multiple GPU Whisper workers and background deployers are active simultaneously.
+        Reuses a background pre-staged file if already queued/completed by ``_maybe_prestage_next_usb_sources``.
         Returns the NVMe-staged Path on success, or None to read directly from ``src``.
         """
+        # 1. Reuse already-submitted background pre-stage future for this job if present
+        if not silent:
+            with self._lock:
+                pfut = self._prestage_futs.pop(job_id, None)
+            if pfut is not None:
+                try:
+                    staged = pfut.result()
+                    if staged is not None and staged.is_file():
+                        return staged
+                except Exception:
+                    pass
+
         try:
             src_drive = src.drive.upper()
             tmp_drive = self._staged_src_dir.drive.upper()
@@ -1131,19 +1152,24 @@ class FullLibraryOrchestrator:
             if free_bytes < max(40 * (1024**3), fsize * 3):
                 return None
             dst = self._staged_src_dir / f"job_{job_id}_{src.name}"
+            if dst.is_file() and dst.stat().st_size == fsize:
+                return dst
             tmp = dst.with_name(dst.name + ".sv_stage_tmp")
-            self.emit_dashboard(
-                state="RUNNING",
-                stage="Staging Source to NVMe (1-Pass USB Read)",
-                current_item=title,
-                current_item_pct=3.0,
-                latest_action=f"Copying {fsize / (1024**3):.2f} GB sequentially from {src_drive} to NVMe SSD",
-            )
+            if not silent:
+                self.emit_dashboard(
+                    state="RUNNING",
+                    stage="Staging Source to NVMe (1-Pass USB Read)",
+                    current_item=title,
+                    current_item_pct=3.0,
+                    latest_action=f"Copying {fsize / (1024**3):.2f} GB sequentially from {src_drive} to NVMe SSD",
+                )
             with self._usb_stage_lock:
+                if dst.is_file() and dst.stat().st_size == fsize:
+                    return dst
                 # Re-check free space under lock before copying
                 if shutil.disk_usage(str(self._staged_src_dir)).free < max(35 * (1024**3), fsize * 2):
                     return None
-                shutil.copy2(str(src), str(tmp))
+                self._fast_copy_16m(src, tmp)
                 os.replace(str(tmp), str(dst))
             return dst
         except Exception as exc:
@@ -1152,9 +1178,44 @@ class FullLibraryOrchestrator:
                 tmp_cand.unlink(missing_ok=True)
             except OSError:
                 pass
-            with self._lock:
-                self.warnings.append(f"NVMe source staging skipped for {title}: {exc}")
+            if not silent:
+                with self._lock:
+                    self.warnings.append(f"NVMe source staging skipped for {title}: {exc}")
             return None
+
+    def _maybe_prestage_next_usb_sources(self, lookahead: int = 2) -> None:
+        """Keep up to ``lookahead`` upcoming PROFANITY_ONLY movies from E:\\ pre-staged on NVMe SSD
+        so GPU Whisper workers transition with 0.0s USB wait time."""
+        try:
+            with self._lock:
+                # Prune completed futures whose job_id is no longer QUEUED
+                cands = self._conn.execute(
+                    """
+                    SELECT job_id, title, file_path, media_type, run_profanity, run_nudity_blur
+                    FROM full_library_jobs
+                    WHERE status = 'QUEUED'
+                    ORDER BY priority ASC, job_id ASC
+                    LIMIT ?
+                    """,
+                    (lookahead,),
+                ).fetchall()
+                to_submit: list[tuple[int, str, Path]] = []
+                for c in cands:
+                    if (
+                        str(c["media_type"]) == "movie"
+                        and bool(c["run_profanity"])
+                        and not bool(c["run_nudity_blur"])
+                    ):
+                        jid = int(c["job_id"])
+                        fp = Path(str(c["file_path"]))
+                        if fp.drive.upper() == "E:" and fp.is_file() and jid not in self._prestage_futs:
+                            to_submit.append((jid, str(c["title"]), fp))
+                for jid, ttl, fp in to_submit:
+                    self._prestage_futs[jid] = self._prestage_pool.submit(
+                        self._stage_usb_source_to_nvme, fp, jid, ttl, silent=True
+                    )
+        except Exception:
+            pass
 
     def _copy_clean_movie_from_backup_to_movies_root(
         self,
@@ -1330,6 +1391,8 @@ class FullLibraryOrchestrator:
                     staged_src = self._stage_usb_source_to_nvme(file_path, job_id, title)
                     if staged_src is not None:
                         work_file_path = staged_src
+                    # Immediately start pre-staging the next 2 queued E: movies while GPU Whisper runs!
+                    self._maybe_prestage_next_usb_sources(lookahead=2)
 
                 # 2c. Check embedded subtitles for non-R / non-TV-MA PROFANITY_ONLY candidates before spinning up Whisper
                 # (for R / NC-17 / TV-MA we always run faster-whisper directly, so skip the wasted full-file ffmpeg sub scan!)

@@ -1725,6 +1725,9 @@ def _auto_match_plex_movie_if_unmatched(
     return req_xml("GET", f"{base}/library/metadata/{rkey}")
 
 
+_PLEX_API_LOCK = threading.Lock()
+
+
 def update_and_verify_plex_edited_metadata(
     *,
     plex_base_url: str,
@@ -1736,7 +1739,40 @@ def update_and_verify_plex_edited_metadata(
     fallback_year: str = "",
     has_profanity_muting: bool = True,
     has_nudity_blur: bool = True,
-    timeout_sec: float = 15.0,
+    timeout_sec: float = 60.0,
+) -> dict[str, Any]:
+    """Steps 12-13: Refresh Plex folder, update title to [Censored and Blurred] / [Censored] (locked), verify.
+
+    Serialized via ``_PLEX_API_LOCK`` so concurrent background deploy threads never overload
+    Plex's SQLite metadata DB or cause transient HTTP timeouts during library refreshes.
+    """
+    with _PLEX_API_LOCK:
+        return _update_and_verify_plex_edited_metadata_locked(
+            plex_base_url=plex_base_url,
+            plex_token=plex_token,
+            media_type=media_type,
+            deployed_file_path=deployed_file_path,
+            plex_rating_key=plex_rating_key,
+            fallback_title=fallback_title,
+            fallback_year=fallback_year,
+            has_profanity_muting=has_profanity_muting,
+            has_nudity_blur=has_nudity_blur,
+            timeout_sec=timeout_sec,
+        )
+
+
+def _update_and_verify_plex_edited_metadata_locked(
+    *,
+    plex_base_url: str,
+    plex_token: str,
+    media_type: str,
+    deployed_file_path: Path,
+    plex_rating_key: str | None,
+    fallback_title: str,
+    fallback_year: str = "",
+    has_profanity_muting: bool = True,
+    has_nudity_blur: bool = True,
+    timeout_sec: float = 60.0,
 ) -> dict[str, Any]:
     """Steps 12-13: Refresh Plex folder, update title to [Censored and Blurred] / [Censored] (locked), verify."""
     base = plex_base_url.rstrip("/")
@@ -1786,7 +1822,7 @@ def update_and_verify_plex_edited_metadata(
                 return True
         return False
 
-    for _attempt in range(18):
+    for _attempt in range(30):
         if rkey:
             try:
                 cand = _req_xml("GET", f"{base}/library/metadata/{rkey}")

@@ -154,7 +154,7 @@ def apply_plex_poster_overlay(
     has_profanity_muting: bool,
     has_nudity_blur: bool,
     backup_dir: Path = DEFAULT_POSTER_BACKUP_DIR,
-    timeout_sec: float = 20.0,
+    timeout_sec: float = 45.0,
 ) -> dict[str, Any]:
     """Download clean poster (or reuse cached clean backup), stamp badge, and upload to Plex."""
     kind = badge_kind_for_flags(
